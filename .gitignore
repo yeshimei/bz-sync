@@ -1,0 +1,39 @@
+# 依赖与构建产物
+node_modules/
+dist/
+/main.js
+*.map
+
+# 覆盖率 / 日志 / 系统垃圾
+coverage/
+*.log
+*.err
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 内部文档与过程产物
+AGENTS.md
+docs/*
+!docs/note-v*.md
+prototype/
+tmp/
+.scratch*
+*.patch
+
+# Obsidian 工作区状态
+.obsidian/
+
+# 密钥 / 凭据
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+*.secrets.json
+
+# 编辑器
+.vscode/
+.idea/
