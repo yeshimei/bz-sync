@@ -206,7 +206,26 @@ export class ReaderAdapter implements DataAdapter {
       records.set(id, book)
       order.push(id)
     }
-    if (records.size === 0 && books.length === 0) return []
+    if (books.length === 0) {
+      return [
+        {
+          key: 'bz-reader:books',
+          label: 'bz reader · 书架',
+          path,
+          format: 'json',
+          idField: 'id',
+          timestampField: 'updatedAt',
+          reloadPlugin: 'bz-reader',
+          records,
+          order,
+          valid: true,
+          fileHash: sha256(bytes),
+          mtime: stat.mtime,
+          mergeRecord: (base, local, remote) => ({ record: mergeReaderBook(base, local, remote), conflicts: [] }),
+          labelOf: bookLabel,
+        },
+      ]
+    }
     return [
       {
         key: 'bz-reader:books',

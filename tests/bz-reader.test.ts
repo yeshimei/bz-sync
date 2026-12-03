@@ -33,6 +33,15 @@ describe('bz reader adapter', () => {
     expect(sets[0]!.labelOf?.(sets[0]!.records.get('b2'), 'b2')).toBe('第二本')
   })
 
+  it('keeps an empty shelf as a collection so deletions can propagate', async () => {
+    const port = new MemoryPort({
+      'bz-reader/storage/bz-reader.json': JSON.stringify({ version: 1, schemaVersion: 4, books: [] }),
+    })
+    const sets = await new ReaderAdapter().detect(port, '.obsidian')
+    expect(sets).toHaveLength(1)
+    expect(sets[0]!.records.size).toBe(0)
+  })
+
   it('unions highlights and thoughts by id instead of overwriting the book', () => {
     const h = (id: string, comment: string, at: number) => ({ id, text: '原文', comment, createdAt: at })
     const base = book({ notes: { highlights: [h('h1', '旧', 10)], excerpts: [], bookmarks: [] } })
