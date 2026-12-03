@@ -57,7 +57,10 @@ function timeOf(item: JsonRecord | undefined, fields: string[]): number {
 
 function itemKey(item: JsonRecord, index: number): string {
   const id = item.id
-  return typeof id === 'string' ? id : `#${index}`
+  if (typeof id === 'string') return id
+  const start = item.start
+  if (typeof start === 'number') return `start:${start}`
+  return `#${index}`
 }
 
 /**
