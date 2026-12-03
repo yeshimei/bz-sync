@@ -1,0 +1,1353 @@
+/**
+ * 同步引擎：把「扫描 → 计划 → 搬运/合并 → 记账」这条链路串起来。
+ * 它不碰 UI，也不直接依赖 Obsidian；平台差异由 FilePort / http 注入。
+ */
+import { sha256 } from './hash'
+import { mergeTexts } from './merge3'
+import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from './record'
+import { normalizeVaultPath, shouldIgnore } from './path'
+import { planFiles, type PlanItem } from './planner'
+import {
+  emptyState,
+  mergeAgreement,
+  setLocalFile,
+  setLocalRecord,
+  setPeerBase,
+  toManifest,
+} from './state'
+import { isTextPath } from './text'
+import {
+  MAX_MERGE_BYTES,
+  type ConflictRecord,
+  type DataCollectionInfo,
+  type LedgerEntry,
+  type Manifest,
+  type PeerConfig,
+  type Settings,
+  type SyncReport,
+  type SyncState,
+} from './types'
+import type { JsonRecord } from './types'
+import { utf8Decode, utf8Encode } from './bytes'
+import type { DataRecordSet } from './adapters/bz-bill'
+import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
+import { BlobStore, ConflictStore, LedgerStore, UndoStore, type PluginStore } from '../platform/storage'
+import type { FilePort } from '../platform/file-port'
+import { parentDir } from '../platform/file-port'
+import { PeerClient, type HttpFn } from '../platform/client'
+
+export interface EngineDeps {
+  port: FilePort
+  store: PluginStore
+  configDir: string
+  settings: () => Settings
+  state: SyncState
+  saveState: () => Promise<void>
+  saveSettings: () => Promise<void>
+  http: HttpFn
+  isMobile: boolean
+  platform: 'desktop' | 'mobile'
+  deviceName: () => string
+  notify: (message: string, timeout?: number) => void
+  notifyConflicts?: (count: number) => void
+  reloadPlugin: (id: string) => Promise<void>
+  onStatus: () => void
+  log: (message: string) => void
+}
+
+export interface EngineStatus {
+  syncing: boolean
+  conflicts: number
+  lastSyncAt?: number
+  lastError?: string
+  peers: Array<{ peer: PeerConfig; syncing: boolean; lastSyncAt?: number }>
+}
+
+export class SyncEngine {
+  readonly deps: EngineDeps
+  readonly blobs: BlobStore
+  readonly conflicts: ConflictStore
+  readonly undo: UndoStore
+  readonly ledger: LedgerStore
+  private adapters: DataAdapter[] = [new BillAdapter()]
+  private dataSets = new Map<string, DataRecordSet>()
+  private dataPaths = new Set<string>()
+  private syncingPeers = new Set<string>()
+  private syncingAll = false
+  private lastError: string | undefined
+  private lastSyncAt: number | undefined
+  private refreshTimer: number | null = null
+  private pendingPaths = new Set<string>()
+  private syncTimer: number | null = null
+  private intervalTimer: number | null = null
+  private disposed = false
+
+  constructor(deps: EngineDeps) {
+    this.deps = deps
+    this.blobs = new BlobStore(deps.store)
+    this.conflicts = new ConflictStore(deps.store)
+    this.undo = new UndoStore(deps.store)
+    this.ledger = new LedgerStore(deps.store)
+  }
+
+  async init(): Promise<void> {
+    await this.conflicts.load()
+    await this.scanAll()
+    await this.gcBlobs()
+    this.startInterval()
+  }
+
+  /** 清理没有任何基线引用的旧内容，控制插件目录体积 */
+  async gcBlobs(): Promise<void> {
+    const keep = new Set<string>()
+    for (const meta of Object.values(this.deps.state.files)) {
+      if (meta.hash) keep.add(meta.hash)
+    }
+    for (const peer of Object.values(this.deps.state.peers)) {
+      for (const hash of Object.values(peer.files)) if (hash) keep.add(hash)
+      for (const bucket of Object.values(peer.data)) {
+        for (const hash of Object.values(bucket)) if (hash) keep.add(hash)
+      }
+    }
+    for (const bucket of Object.values(this.deps.state.data)) {
+      for (const hash of Object.values(bucket)) if (hash) keep.add(hash)
+    }
+    try {
+      await this.blobs.gc(keep)
+    } catch (error) {
+      this.deps.log(`blob gc failed: ${String(error)}`)
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    if (this.refreshTimer) window.clearTimeout(this.refreshTimer)
+    if (this.syncTimer) window.clearTimeout(this.syncTimer)
+    if (this.intervalTimer) window.clearInterval(this.intervalTimer)
+  }
+
+  status(): EngineStatus {
+    const settings = this.deps.settings()
+    return {
+      syncing: this.syncingAll || this.syncingPeers.size > 0,
+      conflicts: this.conflicts.openCount(),
+      lastSyncAt: this.lastSyncAt,
+      lastError: this.lastError,
+      peers: settings.peers.map((peer) => ({
+        peer,
+        syncing: this.syncingPeers.has(peer.id),
+        lastSyncAt: peer.lastSyncAt,
+      })),
+    }
+  }
+
+  listConflicts(): ConflictRecord[] {
+    return this.conflicts.list()
+  }
+
+  dataCollections(): DataCollectionInfo[] {
+    return [...this.dataSets.values()]
+      .map((set) => ({
+        key: set.key,
+        label: set.label,
+        path: set.path,
+        format: set.format,
+        idField: set.idField,
+        count: set.records.size,
+        reloadPlugin: set.reloadPlugin,
+      }))
+      .sort((a, b) => a.key.localeCompare(b.key))
+  }
+
+  manifest(): Manifest {
+    return toManifest(
+      this.deps.state,
+      this.deps.deviceName(),
+      this.deps.platform,
+      this.deps.platform === 'desktop',
+    )
+  }
+
+  // ───────────────────────────── 扫描 ─────────────────────────────
+
+  async scanAll(): Promise<void> {
+    await this.scanData()
+    const settings = this.deps.settings()
+    let changed = false
+    let entries
+    try {
+      entries = await this.deps.port.list()
+    } catch (error) {
+      this.deps.log(`scan list failed: ${String(error)}`)
+      return
+    }
+    const seen = new Set<string>()
+    // 数据集合文件与忽略项从文件清单里摘掉：不产生墓碑，也不参与文件同步
+    for (const path of Object.keys(this.deps.state.files)) {
+      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+        delete this.deps.state.files[path]
+        changed = true
+      }
+    }
+    for (const entry of entries) {
+      if (shouldIgnore(entry.path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+        continue
+      }
+      seen.add(entry.path)
+      const prev = this.deps.state.files[entry.path]
+      if (
+        prev &&
+        !prev.deleted &&
+        prev.size === entry.size &&
+        prev.mtime === entry.mtime &&
+        prev.hash
+      ) {
+        continue
+      }
+      try {
+        const bytes = await this.deps.port.read(entry.path)
+        setLocalFile(this.deps.state, entry.path, {
+          hash: sha256(bytes),
+          size: bytes.length,
+          mtime: entry.mtime,
+        })
+        await this.rememberText(entry.path, bytes)
+        changed = true
+      } catch {
+        /* 文件在扫描中被删 */
+      }
+    }
+    for (const path of Object.keys(this.deps.state.files)) {
+      const meta = this.deps.state.files[path]!
+      if (meta.deleted) continue
+      if (seen.has(path)) continue
+      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+      setLocalFile(this.deps.state, path, null)
+      changed = true
+    }
+    if (changed) await this.deps.saveState()
+  }
+
+  private async scanData(): Promise<void> {
+    const settings = this.deps.settings()
+    if (!settings.syncBillData) {
+      this.dataSets.clear()
+      this.dataPaths.clear()
+      return
+    }
+    const nextSets: DataRecordSet[] = []
+    for (const adapter of this.adapters) {
+      try {
+        const sets = await adapter.detect(this.deps.port, this.deps.configDir)
+        nextSets.push(...sets)
+      } catch (error) {
+        this.deps.log(`data detect failed (${adapter.id}): ${String(error)}`)
+      }
+    }
+    const nextPaths = new Set(nextSets.map((set) => set.path))
+    this.dataSets = new Map(nextSets.map((set) => [set.key, set]))
+    this.dataPaths = nextPaths
+    let changed = false
+    const nextKeys = new Set(nextSets.map((set) => set.key))
+    // 整份账本文件被删掉时，集合不会出现在 detect 结果里；这里补记删除，
+    // 否则 manifest 会一直带着已经不存在的记录，对端会推回来并撞上 collection-unknown。
+    for (const [key, meta] of Object.entries(this.deps.state.dataFiles)) {
+      if (nextKeys.has(key)) continue
+      const oldPath = meta.path ?? (key.startsWith('bz-bill:') ? `bz-bill/${key.slice('bz-bill:'.length)}` : '')
+      if (oldPath && (await this.deps.port.exists(oldPath))) continue
+      const ids = Object.keys(this.deps.state.data[key] ?? {})
+      if (ids.length === 0) continue
+      for (const id of ids) setLocalRecord(this.deps.state, key, id, null)
+      changed = true
+    }
+    for (const set of nextSets) {
+      if (!set.valid) continue
+      const prev = this.deps.state.dataFiles[set.key]
+      const hashes: Record<string, string> = {}
+      for (const [id, record] of set.records) {
+        const hash = hashRecord(record)
+        hashes[id] = hash
+        if (prev?.hash !== set.fileHash) {
+          const text = canonical(record)
+          if (text.length <= MAX_MERGE_BYTES) await this.blobs.putText(hash, text)
+        }
+      }
+      if (prev?.hash === set.fileHash && prev.mtime === set.mtime) {
+        continue
+      }
+      const prevHashes = this.deps.state.data[set.key] ?? {}
+      for (const id of Object.keys(prevHashes)) {
+        if (!(id in hashes)) setLocalRecord(this.deps.state, set.key, id, null)
+      }
+      for (const [id, hash] of Object.entries(hashes)) {
+        setLocalRecord(this.deps.state, set.key, id, hash)
+      }
+      this.deps.state.dataFiles[set.key] = { hash: set.fileHash, mtime: set.mtime, path: set.path }
+      changed = true
+    }
+    if (changed) await this.deps.saveState()
+  }
+
+  /** 文件系统事件：只刷受影响路径，再触发一次同步（去抖） */
+  noteChange(type: 'create' | 'modify' | 'delete' | 'rename', path: string, oldPath?: string): void {
+    if (this.disposed) return
+    if (type === 'rename' && oldPath) this.pendingPaths.add(normalizeVaultPath(oldPath))
+    this.pendingPaths.add(normalizeVaultPath(path))
+    if (this.refreshTimer) window.clearTimeout(this.refreshTimer)
+    this.refreshTimer = window.setTimeout(() => {
+      void this.flushRefresh()
+    }, 600)
+  }
+
+  private async flushRefresh(): Promise<void> {
+    const paths = [...this.pendingPaths]
+    this.pendingPaths.clear()
+    if (paths.length === 0) return
+    const settings = this.deps.settings()
+    let changed = false
+    let dataChanged = false
+    for (const path of paths) {
+      if (!path) continue
+      if (this.dataPaths.has(path)) dataChanged = true
+      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+      const st = await this.deps.port.stat(path)
+      if (!st) {
+        if (this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
+          setLocalFile(this.deps.state, path, null)
+          changed = true
+        }
+        continue
+      }
+      try {
+        const bytes = await this.deps.port.read(path)
+        setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: st.mtime })
+        await this.rememberText(path, bytes)
+        changed = true
+      } catch {
+        /* 文件又没了 */
+      }
+    }
+    if (dataChanged) {
+      await this.scanData()
+    }
+    if (changed) await this.deps.saveState()
+    this.deps.onStatus()
+    this.scheduleSync()
+  }
+
+  scheduleSync(delay = 1600): void {
+    if (this.disposed) return
+    const settings = this.deps.settings()
+    if (!settings.autoSync) return
+    if (this.syncTimer) window.clearTimeout(this.syncTimer)
+    this.syncTimer = window.setTimeout(() => {
+      void this.syncAll(false)
+    }, delay)
+  }
+
+  private startInterval(): void {
+    if (this.intervalTimer) window.clearInterval(this.intervalTimer)
+    const tick = (): void => {
+      if (this.disposed) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const settings = this.deps.settings()
+      if (!settings.autoSync) return
+      void this.syncAll(false)
+    }
+    this.intervalTimer = window.setInterval(tick, Math.max(10, this.deps.settings().syncIntervalSec) * 1000)
+  }
+
+  /** 设置里的间隔改了要重开定时器 */
+  restartInterval(): void {
+    this.startInterval()
+  }
+
+  // ───────────────────────────── 同步 ─────────────────────────────
+
+  async syncAll(manual: boolean): Promise<SyncReport[]> {
+    if (this.syncingAll) return []
+    this.syncingAll = true
+    this.deps.onStatus()
+    const reports: SyncReport[] = []
+    try {
+      const settings = this.deps.settings()
+      for (const peer of settings.peers) {
+        if (!peer.autoSync && !manual) continue
+        if (this.shouldInitiate(peer)) reports.push(await this.syncPeer(peer.id, manual))
+      }
+    } finally {
+      this.syncingAll = false
+      this.deps.onStatus()
+    }
+    return reports
+  }
+
+  /**
+   * 谁发起：客户端（配对时连出去的一方）总是它发起，服务端等它来；
+   * 这样两台设备不会同时开工，也不依赖设备 id 的大小。
+   */
+  shouldInitiate(peer: PeerConfig): boolean {
+    return peer.hasServer
+  }
+
+  async syncPeer(peerId: string, manual: boolean): Promise<SyncReport> {
+    const settings = this.deps.settings()
+    const peer = settings.peers.find((item) => item.id === peerId)
+    const at = Date.now()
+    const report: SyncReport = {
+      peerId,
+      ok: false,
+      pulled: 0,
+      pushed: 0,
+      deletedLocal: 0,
+      deletedRemote: 0,
+      merged: 0,
+      conflicts: 0,
+      at,
+    }
+    if (!peer) {
+      report.error = 'peer-missing'
+      return report
+    }
+    if (this.syncingPeers.has(peerId)) {
+      report.error = 'busy'
+      return report
+    }
+    this.syncingPeers.add(peerId)
+    this.deps.onStatus()
+    let client: PeerClient | null = null
+    try {
+      await this.scanAll()
+      if (!peer.address || !peer.token) throw new Error('peer-not-paired')
+      client = new PeerClient({
+        address: peer.address,
+        token: peer.token,
+        deviceId: this.deps.state.deviceId,
+        deviceName: this.deps.deviceName(),
+        platform: this.deps.platform,
+        encryption: settings.encryption,
+        http: this.deps.http,
+      })
+      const locked = await client.lock()
+      if (!locked) throw new Error('peer-busy')
+      try {
+        await this.flushPending(client, peer)
+        let remote = await client.state()
+        if (remote.protocol !== 1) throw new Error('protocol-mismatch')
+
+        const base = this.deps.state.peers[peerId]?.files ?? {}
+        const plans = planFiles(this.deps.state.files, remote.files, base)
+        const agreed: Record<string, string> = {}
+        let newConflicts = 0
+
+        for (const item of plans) {
+          const outcome = await this.applyFilePlan(client, peer, item, remote)
+          if (outcome.conflict) newConflicts += 1
+          if (outcome.hash !== undefined) agreed[item.path] = outcome.hash
+          if (outcome.counted) {
+            if (outcome.counted === 'pull') report.pulled += 1
+            else if (outcome.counted === 'push') report.pushed += 1
+            else if (outcome.counted === 'delete-local') report.deletedLocal += 1
+            else if (outcome.counted === 'delete-remote') report.deletedRemote += 1
+            else if (outcome.counted === 'merge') report.merged += 1
+          }
+        }
+
+        // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判
+        for (const [path, meta] of Object.entries(this.deps.state.files)) {
+          if (meta.deleted) {
+            if (base[path]) agreed[path] = ''
+            continue
+          }
+          const remoteMeta = remote.files[path]
+          if (remoteMeta && !remoteMeta.deleted && remoteMeta.hash === meta.hash) agreed[path] = meta.hash
+        }
+
+        const dataAgreed = await this.syncData(client, peer, remote)
+        newConflicts += dataAgreed.conflicts
+        report.conflicts = newConflicts
+
+        await client.commit({
+          peerId: this.deps.state.deviceId,
+          files: agreed,
+          data: dataAgreed.data,
+          dataDeleted: dataAgreed.deleted,
+        })
+
+        const merged = mergeAgreement(
+          this.deps.state.peers[peerId],
+          agreed,
+          dataAgreed.data,
+          dataAgreed.deleted,
+        )
+        setPeerBase(
+          this.deps.state,
+          peerId,
+          peer.name,
+          merged.files,
+          merged.data,
+          merged.dataDeleted,
+          Date.now(),
+        )
+        peer.lastSyncAt = Date.now()
+        peer.lastSeenAt = Date.now()
+        this.lastSyncAt = Date.now()
+        this.lastError = undefined
+        report.ok = true
+        await this.deps.saveState()
+        await this.deps.saveSettings()
+        await this.ledger.append({
+          at,
+          peerId,
+          peerName: peer.name,
+          action: 'sync-end',
+          result: report.conflicts > 0 ? 'conflict' : 'ok',
+          detail: `pull ${report.pulled} / push ${report.pushed} / merge ${report.merged} / conflict ${report.conflicts}`,
+        })
+        if (report.conflicts > 0 && settings.notifyOnConflict) {
+          this.deps.notifyConflicts?.(report.conflicts)
+        }
+      } finally {
+        await client.unlock()
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      report.error = message
+      this.lastError = message
+      await this.ledger.append({
+        at,
+        peerId,
+        peerName: peer.name,
+        action: 'error',
+        result: 'fail',
+        detail: message,
+      })
+    } finally {
+      this.syncingPeers.delete(peerId)
+      this.deps.onStatus()
+    }
+    return report
+  }
+
+  private async flushPending(client: PeerClient, peer: PeerConfig): Promise<void> {
+    const state = this.deps.state
+    const keep: typeof state.pendingPush = []
+    for (const entry of state.pendingPush) {
+      if (entry.peerId !== peer.id) {
+        keep.push(entry)
+        continue
+      }
+      try {
+        if (entry.kind === 'file') {
+          const meta = state.files[entry.path]
+          if (meta && !meta.deleted) {
+            const bytes = await this.deps.port.read(entry.path)
+            await client.putFile(entry.path, bytes)
+          } else {
+            await client.deleteFile(entry.path)
+          }
+        } else if (entry.collection && entry.id) {
+          const set = this.dataSets.get(entry.collection)
+          const record = set?.records.get(entry.id)
+          if (record) await client.putData(entry.collection, [{ id: entry.id, record }])
+          else await client.putData(entry.collection, [{ id: entry.id, record: null }])
+        }
+      } catch {
+        keep.push(entry)
+      }
+    }
+    state.pendingPush = keep
+  }
+
+  private async applyFilePlan(
+    client: PeerClient,
+    peer: PeerConfig,
+    item: PlanItem,
+    remote: Manifest,
+  ): Promise<{ hash?: string; counted?: string; conflict?: boolean }> {
+    const state = this.deps.state
+    try {
+      if (item.action === 'pull') {
+        const bytes = await client.download(item.path, item.remoteHash)
+        await this.deps.port.write(item.path, bytes)
+        setLocalFile(state, item.path, { hash: item.remoteHash, size: bytes.length, mtime: Date.now() })
+        await this.rememberText(item.path, bytes)
+        await this.ledger.append(this.entry(peer, 'pull', item.path, 'ok', bytes.length))
+        return { hash: item.remoteHash, counted: 'pull' }
+      }
+      if (item.action === 'delete-local') {
+        await this.trashFile(item.path)
+        setLocalFile(state, item.path, null)
+        await this.ledger.append(this.entry(peer, 'delete-local', item.path, 'ok'))
+        return { hash: '', counted: 'delete-local' }
+      }
+      if (item.action === 'push') {
+        const bytes = await this.deps.port.read(item.path)
+        const hash = sha256(bytes)
+        if (hash !== item.localHash) {
+          setLocalFile(state, item.path, { hash, size: bytes.length, mtime: Date.now() })
+          return {}
+        }
+        await client.putFile(item.path, bytes)
+        await this.ledger.append(this.entry(peer, 'push', item.path, 'ok', bytes.length))
+        return { hash: item.localHash, counted: 'push' }
+      }
+      if (item.action === 'delete-remote') {
+        await client.deleteFile(item.path)
+        await this.ledger.append(this.entry(peer, 'delete-remote', item.path, 'ok'))
+        return { hash: '', counted: 'delete-remote' }
+      }
+      if (item.action === 'merge') {
+        return await this.mergeFile(client, peer, item)
+      }
+      // conflict
+      const created = await this.createFileConflict(client, peer, item, remote)
+      return { conflict: created }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      await this.ledger.append(this.entry(peer, 'error', item.path, 'fail', undefined, message))
+      throw error
+    }
+  }
+
+  private async mergeFile(
+    client: PeerClient,
+    peer: PeerConfig,
+    item: PlanItem,
+  ): Promise<{ hash?: string; counted?: string; conflict?: boolean }> {
+    const localBytes = await this.deps.port.read(item.path)
+    const remoteBytes = await client.download(item.path, item.remoteHash)
+    const baseBytes = await this.blobs.get(item.baseHash)
+    const canMerge =
+      baseBytes !== null &&
+      isTextPath(item.path) &&
+      localBytes.length <= MAX_MERGE_BYTES &&
+      remoteBytes.length <= MAX_MERGE_BYTES &&
+      baseBytes.length <= MAX_MERGE_BYTES
+    if (!canMerge) {
+      const created = await this.createFileConflict(client, peer, item, undefined, localBytes, remoteBytes, baseBytes)
+      return { conflict: created }
+    }
+    const result = mergeTexts(utf8Decode(baseBytes), utf8Decode(localBytes), utf8Decode(remoteBytes))
+    if (result.clean) {
+      const out = utf8Encode(result.text)
+      await this.undo.push({ path: item.path, label: 'auto-merge', before: localBytes, after: out })
+      await this.deps.port.write(item.path, out)
+      setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
+      await this.rememberText(item.path, out)
+      await client.putFile(item.path, out)
+      await this.ledger.append(this.entry(peer, 'auto-merge', item.path, 'ok', out.length))
+      return { hash: sha256(out), counted: 'merge' }
+    }
+    const created = await this.createFileConflict(client, peer, item, undefined, localBytes, remoteBytes, baseBytes)
+    return { conflict: created }
+  }
+
+  private async createFileConflict(
+    client: PeerClient,
+    peer: PeerConfig,
+    item: PlanItem,
+    _remote?: Manifest,
+    localBytes?: Uint8Array,
+    remoteBytes?: Uint8Array,
+    baseBytes?: Uint8Array | null,
+  ): Promise<boolean> {
+    // 同一处冲突只留一条：轮询同步会反复看到同一个未解决冲突
+    if (this.hasOpenConflict('file', item.path, peer.id)) return false
+    const local = localBytes ?? (await this.readIfExists(item.path))
+    let right = remoteBytes
+    if (!right && item.remoteHash) {
+      try {
+        right = await client.download(item.path, item.remoteHash)
+      } catch {
+        right = undefined
+      }
+    }
+    const base = baseBytes ?? (item.baseHash ? await this.blobs.get(item.baseHash) : null)
+    await this.conflicts.add(
+      {
+        kind: 'file',
+        path: item.path,
+        label: item.path.slice(item.path.lastIndexOf('/') + 1),
+        reason: item.reason ?? 'both-modified',
+        peerId: peer.id,
+        peerName: peer.name,
+        localHash: item.localHash,
+        remoteHash: item.remoteHash,
+        baseHash: item.baseHash,
+        localSize: local?.length,
+        remoteSize: right?.length,
+        localMtime: this.deps.state.files[item.path]?.mtime,
+      },
+      { base: base ?? undefined, local: local ?? undefined, remote: right },
+    )
+    await this.ledger.append(this.entry(peer, 'conflict', item.path, 'conflict'))
+    return true
+  }
+
+  private hasOpenConflict(kind: 'file' | 'record', path: string, peerId: string, recordId?: string): boolean {
+    return this.conflicts.list().some(
+      (item) =>
+        item.status === 'open' &&
+        item.kind === kind &&
+        item.path === path &&
+        item.peerId === peerId &&
+        (recordId === undefined || item.recordId === recordId),
+    )
+  }
+
+  /** 本地已经没有这份账本时，按上次记下的路径重建一个空集合，用来接对端的记录或做冲突解决 */
+  private ensureDataSet(collection: string): DataRecordSet | undefined {
+    const existing = this.dataSets.get(collection)
+    if (existing) return existing
+    const path = this.deps.state.dataFiles[collection]?.path
+    if (!path) return undefined
+    const relative = path.startsWith('bz-bill/') ? path.slice('bz-bill/'.length) : path
+    const set: DataRecordSet = {
+      key: collection,
+      label: `bz bill · ${relative}`,
+      path,
+      format: 'jsonl',
+      idField: 'id',
+      timestampField: 'updatedAt',
+      reloadPlugin: 'bz-bill',
+      records: new Map(),
+      order: [],
+      valid: true,
+      fileHash: '',
+      mtime: 0,
+    }
+    this.dataSets.set(collection, set)
+    this.dataPaths.add(path)
+    return set
+  }
+
+  private entry(
+    peer: PeerConfig,
+    action: LedgerEntry['action'],
+    path: string,
+    result: LedgerEntry['result'],
+    bytes?: number,
+    detail?: string,
+  ): LedgerEntry {
+    return {
+      at: Date.now(),
+      peerId: peer.id,
+      peerName: peer.name,
+      action,
+      path,
+      result,
+      bytes,
+      detail,
+    }
+  }
+
+  private async readIfExists(path: string): Promise<Uint8Array | undefined> {
+    try {
+      return await this.deps.port.read(path)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 文本内容进基线库：下次三方合并要靠它当 base */
+  private async rememberText(path: string, bytes: Uint8Array): Promise<void> {
+    if (!isTextPath(path) || bytes.length > MAX_MERGE_BYTES) return
+    try {
+      await this.blobs.put(sha256(bytes), bytes)
+    } catch {
+      /* 存不下不影响本次同步 */
+    }
+  }
+
+  private async trashFile(path: string): Promise<void> {
+    const bytes = await this.readIfExists(path)
+    if (!bytes) return
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    await this.deps.store.writeBinary(`trash/${stamp}/${path}`, bytes)
+    await this.deps.port.remove(path)
+  }
+
+  // ───────────────────────────── 数据 ─────────────────────────────
+
+  private async syncData(
+    client: PeerClient,
+    peer: PeerConfig,
+    remote: Manifest,
+  ): Promise<{
+    data: Record<string, Record<string, string>>
+    deleted: Record<string, Record<string, number>>
+    conflicts: number
+  }> {
+    const settings = this.deps.settings()
+    const data: Record<string, Record<string, string>> = {}
+    const deleted: Record<string, Record<string, number>> = {}
+    let conflicts = 0
+    if (!settings.syncBillData) return { data, deleted, conflicts }
+
+    const base = this.deps.state.peers[peer.id]?.data ?? {}
+    const baseDeleted = this.deps.state.peers[peer.id]?.dataDeleted ?? {}
+    const touched = new Set<string>()
+
+    const keys = new Set<string>([
+      ...this.dataSets.keys(),
+      ...Object.keys(remote.data),
+      ...Object.keys(remote.dataDeleted),
+      ...Object.keys(base),
+      ...Object.keys(baseDeleted),
+      ...Object.keys(this.deps.state.dataDeleted),
+    ])
+    for (const key of keys) {
+      const existing = this.dataSets.get(key)
+      if (existing && !existing.valid) continue
+      // 本地整份删掉、对面还有记录时，也要为这个集合建一个空壳来接/做冲突
+      const set = existing ?? this.ensureDataSet(key)
+      if (!set) continue
+      const remoteBucket = remote.data[key] ?? {}
+      const remoteDeleted = remote.dataDeleted[key] ?? {}
+      const baseBucket = base[key] ?? {}
+      const baseDel = baseDeleted[key] ?? {}
+      const localDeleted = this.deps.state.dataDeleted[key] ?? {}
+      const ids = new Set<string>([
+        ...set.records.keys(),
+        ...Object.keys(remoteBucket),
+        ...Object.keys(baseBucket),
+        ...Object.keys(localDeleted),
+        ...Object.keys(remoteDeleted),
+      ])
+      const changed = new Set<string>()
+      const fetchIds: string[] = []
+
+      for (const id of ids) {
+        const record = set.records.get(id)
+        const l = record ? hashRecord(record) : ''
+        const r = remoteBucket[id] ?? ''
+        const b = baseBucket[id] ?? ''
+        const lDel = Boolean(localDeleted[id])
+        const rDel = Boolean(remoteDeleted[id])
+        const lh = lDel ? '' : l
+        const rh = rDel ? '' : r
+        if (lh === rh) {
+          if (lh === '') {
+            if (baseBucket[id] !== undefined || baseDel[id] || localDeleted[id] || rDel) {
+              deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+            }
+          } else {
+            data[key] = { ...(data[key] ?? {}), [id]: lh }
+          }
+          continue
+        }
+        if (lh === b) {
+          if (rh === '') {
+            await this.applyRemoteRecord(set, id, null)
+            changed.add(id)
+            deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+          } else {
+            fetchIds.push(id)
+          }
+          continue
+        }
+        if (rh === b) {
+          if (lh === '') {
+            await client.putData(key, [{ id, record: null }])
+            deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+          } else {
+            await client.putData(key, [{ id, record }])
+            data[key] = { ...(data[key] ?? {}), [id]: lh }
+          }
+          continue
+        }
+        // 两边都动
+        if (lh === '' || rh === '') {
+          if (this.hasOpenConflict('record', key, peer.id, id)) continue
+          const localRec = record ?? null
+          const remoteRec = rh ? await this.fetchRecord(client, key, id) : null
+          const baseRec = b ? await this.readBaseRecord(b) : undefined
+          await this.conflicts.add(
+            {
+              kind: 'record',
+              path: key,
+              recordId: id,
+              label: recordLabel(localRec ?? remoteRec ?? undefined, id),
+              reason: 'delete-modify',
+              peerId: peer.id,
+              peerName: peer.name,
+              localHash: lh,
+              remoteHash: rh,
+              baseHash: b,
+              fields: [],
+            },
+            {
+              base: baseRec ? utf8Encode(canonical(baseRec)) : undefined,
+              local: localRec ? utf8Encode(canonical(localRec)) : undefined,
+              remote: remoteRec ? utf8Encode(canonical(remoteRec)) : undefined,
+            },
+          )
+          conflicts += 1
+          continue
+        }
+        if (b === '') {
+          if (this.hasOpenConflict('record', key, peer.id, id)) continue
+          const remoteRec = await this.fetchRecord(client, key, id)
+          await this.conflicts.add(
+            {
+              kind: 'record',
+              path: key,
+              recordId: id,
+              label: recordLabel(record, id),
+              reason: 'add-add',
+              peerId: peer.id,
+              peerName: peer.name,
+              localHash: lh,
+              remoteHash: rh,
+              fields: [],
+            },
+            {
+              local: utf8Encode(canonical(record)),
+              remote: remoteRec ? utf8Encode(canonical(remoteRec)) : undefined,
+            },
+          )
+          conflicts += 1
+          continue
+        }
+        const remoteRec = await this.fetchRecord(client, key, id)
+        const baseRec = await this.readBaseRecord(b)
+        if (!remoteRec) continue
+        const merged = mergeRecord(baseRec, record ?? {}, remoteRec, set.timestampField)
+        if (merged.conflicts.length === 0) {
+          const hash = hashRecord(merged.record)
+          await this.applyRemoteRecord(set, id, merged.record)
+          await this.blobs.putText(hash, canonical(merged.record))
+          await client.putData(key, [{ id, record: merged.record }])
+          data[key] = { ...(data[key] ?? {}), [id]: hash }
+          changed.add(id)
+          await this.ledger.append(this.entry(peer, 'auto-merge', `${key}#${id}`, 'ok'))
+        } else if (!this.hasOpenConflict('record', key, peer.id, id)) {
+          await this.conflicts.add(
+            {
+              kind: 'record',
+              path: key,
+              recordId: id,
+              label: recordLabel(record, id),
+              reason: 'field-conflict',
+              peerId: peer.id,
+              peerName: peer.name,
+              localHash: lh,
+              remoteHash: rh,
+              baseHash: b,
+              fields: merged.conflicts,
+            },
+            {
+              base: baseRec ? utf8Encode(canonical(baseRec)) : undefined,
+              local: utf8Encode(canonical(record)),
+              remote: utf8Encode(canonical(remoteRec)),
+            },
+          )
+          conflicts += 1
+        }
+      }
+
+      if (fetchIds.length) {
+        const records = await client.getData(key, fetchIds)
+        for (const id of fetchIds) {
+          const rec = records[id]
+          if (rec && typeof rec === 'object') {
+            await this.applyRemoteRecord(set, id, rec as JsonRecord)
+            const hash = hashRecord(rec)
+            await this.blobs.putText(hash, canonical(rec))
+            data[key] = { ...(data[key] ?? {}), [id]: hash }
+            changed.add(id)
+            await this.ledger.append(this.entry(peer, 'pull', `${key}#${id}`, 'ok'))
+          }
+        }
+      }
+
+      if (changed.size > 0) {
+        touched.add(key)
+        const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+        if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+        // 重扫一遍，保证状态与磁盘一致（顺序 / 删除都会变）
+        await this.rescanCollection(key)
+      }
+    }
+
+    if (touched.size > 0) {
+      await this.deps.saveState()
+      if (settings.autoReloadBill) {
+        try {
+          await this.deps.reloadPlugin('bz-bill')
+        } catch (error) {
+          this.deps.log(`reload bz-bill failed: ${String(error)}`)
+        }
+      }
+    }
+    return { data, deleted, conflicts }
+  }
+
+  private async applyRemoteRecord(
+    set: DataRecordSet,
+    id: string,
+    record: JsonRecord | null,
+  ): Promise<void> {
+    if (record) {
+      set.records.set(id, record)
+      if (!set.order.includes(id)) set.order.push(id)
+    } else {
+      set.records.delete(id)
+      set.order = set.order.filter((item) => item !== id)
+    }
+  }
+
+  private async fetchRecord(client: PeerClient, collection: string, id: string): Promise<JsonRecord | null> {
+    const records = await client.getData(collection, [id])
+    const value = records[id]
+    return value && typeof value === 'object' ? (value as JsonRecord) : null
+  }
+
+  private async readBaseRecord(hash: string): Promise<JsonRecord | undefined> {
+    const text = await this.blobs.getText(hash)
+    if (!text) return undefined
+    try {
+      return JSON.parse(text) as JsonRecord
+    } catch {
+      return undefined
+    }
+  }
+
+  private async rescanCollection(key: string): Promise<void> {
+    const set = this.dataSets.get(key)
+    if (!set) return
+    try {
+      const bytes = await this.deps.port.read(set.path)
+      set.fileHash = sha256(bytes)
+      const st = await this.deps.port.stat(set.path)
+      set.mtime = st?.mtime ?? Date.now()
+      this.deps.state.dataFiles[key] = { hash: set.fileHash, mtime: set.mtime, path: set.path }
+      for (const [id, record] of set.records) {
+        const hash = hashRecord(record)
+        setLocalRecord(this.deps.state, key, id, hash)
+        await this.blobs.putText(hash, canonical(record))
+      }
+    } catch {
+      /* 文件被删 */
+    }
+  }
+
+  // ───────────────────────────── 冲突解决 ─────────────────────────────
+
+  async resolveFileConflict(
+    id: string,
+    choice: 'local' | 'remote' | 'merge',
+    merged?: Uint8Array,
+  ): Promise<void> {
+    const item = this.conflicts.find(id)
+    if (!item || item.kind !== 'file') return
+    const localBytes = await this.readIfExists(item.path)
+    const before = localBytes ?? new Uint8Array()
+    let out: Uint8Array | null = null
+    if (choice === 'local') {
+      out = localBytes ?? null
+    } else if (choice === 'remote') {
+      out = (await this.conflicts.content(id, 'remote')) ?? null
+    } else {
+      out = merged ?? null
+    }
+    if (out) {
+      await this.undo.push({ path: item.path, label: 'resolve', before, after: out })
+      await this.deps.port.write(item.path, out)
+      setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
+    } else {
+      await this.undo.push({ path: item.path, label: 'resolve', before })
+      await this.trashFile(item.path)
+      setLocalFile(this.deps.state, item.path, null)
+    }
+    this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path })
+    await this.conflicts.markResolved(id, choice)
+    await this.deps.saveState()
+    await this.ledger.append({
+      at: Date.now(),
+      peerId: item.peerId,
+      peerName: item.peerName,
+      action: 'resolve',
+      path: item.path,
+      result: 'ok',
+      detail: choice,
+    })
+    this.deps.onStatus()
+    void this.syncPeer(item.peerId, false)
+  }
+
+  async resolveRecordConflict(
+    id: string,
+    choices: Record<string, 'local' | 'remote'>,
+    side?: 'local' | 'remote',
+  ): Promise<void> {
+    const item = this.conflicts.find(id)
+    if (!item || item.kind !== 'record' || !item.recordId) return
+    const baseBytes = await this.conflicts.content(id, 'base')
+    const localBytes = await this.conflicts.content(id, 'local')
+    const remoteBytes = await this.conflicts.content(id, 'remote')
+    const parse = (bytes: Uint8Array | null): JsonRecord | undefined => {
+      if (!bytes) return undefined
+      try {
+        return JSON.parse(utf8Decode(bytes)) as JsonRecord
+      } catch {
+        return undefined
+      }
+    }
+    const base = parse(baseBytes)
+    const local = parse(localBytes)
+    const remote = parse(remoteBytes)
+    const set = this.dataSets.get(item.path) ?? this.ensureDataSet(item.path)
+    if (!set) return
+
+    // 一边删除、一边修改：没有字段可逐项选，只能决定「保留哪一边」
+    if (!local || !remote) {
+      const keep = side ?? (local ? 'local' : 'remote')
+      const record = keep === 'local' ? local : remote
+      if (record) {
+        set.records.set(item.recordId, record)
+        if (!set.order.includes(item.recordId)) set.order.push(item.recordId)
+      } else {
+        set.records.delete(item.recordId)
+        set.order = set.order.filter((id) => id !== item.recordId)
+      }
+      const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+      if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+      const hash = record ? hashRecord(record) : null
+      setLocalRecord(this.deps.state, item.path, item.recordId, hash)
+      if (record) await this.blobs.putText(hash!, canonical(record))
+      this.deps.state.pendingPush.push({
+        peerId: item.peerId,
+        kind: 'record',
+        path: item.path,
+        collection: item.path,
+        id: item.recordId,
+      })
+      await this.conflicts.markResolved(id, keep)
+      await this.deps.saveState()
+      if (this.deps.settings().autoReloadBill) {
+        try {
+          await this.deps.reloadPlugin('bz-bill')
+        } catch {
+          /* 插件可能没装 */
+        }
+      }
+      this.deps.onStatus()
+      void this.syncPeer(item.peerId, false)
+      return
+    }
+
+    const merged = resolveRecord(base, local, remote, set.timestampField, choices)
+    set.records.set(item.recordId, merged)
+    if (!set.order.includes(item.recordId)) set.order.push(item.recordId)
+    const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+    if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+    const hash = hashRecord(merged)
+    setLocalRecord(this.deps.state, item.path, item.recordId, hash)
+    await this.blobs.putText(hash, canonical(merged))
+    this.deps.state.pendingPush.push({
+      peerId: item.peerId,
+      kind: 'record',
+      path: item.path,
+      collection: item.path,
+      id: item.recordId,
+    })
+    await this.conflicts.markResolved(id, 'custom')
+    await this.deps.saveState()
+    if (this.deps.settings().autoReloadBill) {
+      try {
+        await this.deps.reloadPlugin('bz-bill')
+      } catch {
+        /* 插件可能没装 */
+      }
+    }
+    this.deps.onStatus()
+    void this.syncPeer(item.peerId, false)
+  }
+
+  async ignoreConflict(id: string): Promise<void> {
+    await this.conflicts.remove(id)
+    this.deps.onStatus()
+  }
+
+  async undoEntry(id: string): Promise<boolean> {
+    const entry = await this.undo.get(id)
+    if (!entry) return false
+    const before = this.undo.beforeBytes(entry)
+    await this.deps.port.write(entry.path, before)
+    setLocalFile(this.deps.state, entry.path, {
+      hash: sha256(before),
+      size: before.length,
+      mtime: Date.now(),
+    })
+    for (const peer of this.deps.settings().peers) {
+      this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path: entry.path })
+    }
+    await this.deps.store.remove(`undo/${id}.json`)
+    await this.deps.saveState()
+    this.deps.onStatus()
+    void this.syncAll(false)
+    return true
+  }
+
+  // ───────────────────────────── 服务端入口 ─────────────────────────────
+
+  async applyIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
+    const clean = normalizeVaultPath(path)
+    if (!clean) throw new Error('bad-path')
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    await this.deps.port.write(clean, bytes)
+    setLocalFile(this.deps.state, clean, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
+    await this.rememberText(clean, bytes)
+    await this.deps.saveState()
+  }
+
+  async applyIncomingDelete(path: string): Promise<void> {
+    const clean = normalizeVaultPath(path)
+    if (!clean) throw new Error('bad-path')
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    await this.trashFile(clean)
+    setLocalFile(this.deps.state, clean, null)
+    await this.deps.saveState()
+  }
+
+  incomingData(collection: string, ids: string[]): Record<string, unknown> {
+    const set = this.dataSets.get(collection)
+    const out: Record<string, unknown> = {}
+    for (const id of ids) out[id] = set?.records.get(id) ?? null
+    return out
+  }
+
+  async applyIncomingData(
+    collection: string,
+    entries: Array<{ id: string; record: unknown }>,
+  ): Promise<void> {
+    let set = this.dataSets.get(collection)
+    if (!set) {
+      // 对面把整份账本删了，后来又在冲突里选择保留本地记录：按原来的路径重建文件。
+      set = this.ensureDataSet(collection)
+      if (!set) throw new Error('collection-unknown')
+    }
+    for (const entry of entries) {
+      if (entry.record && typeof entry.record === 'object') {
+        set.records.set(entry.id, entry.record as JsonRecord)
+        if (!set.order.includes(entry.id)) set.order.push(entry.id)
+      } else {
+        set.records.delete(entry.id)
+        set.order = set.order.filter((id) => id !== entry.id)
+      }
+    }
+    const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+    if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+    for (const entry of entries) {
+      setLocalRecord(this.deps.state, collection, entry.id, entry.record ? hashRecord(entry.record) : null)
+    }
+    await this.rescanCollection(collection)
+    await this.deps.saveState()
+    if (this.deps.settings().autoReloadBill) {
+      try {
+        await this.deps.reloadPlugin('bz-bill')
+      } catch {
+        /* 没装就跳过 */
+      }
+    }
+  }
+
+  async ledgerTail(limit = 100): Promise<LedgerEntry[]> {
+    return this.ledger.tail(limit)
+  }
+
+  async listTrash(): Promise<Array<{ name: string; path: string; size: number; at: number }>> {
+    const names = await this.deps.store.list('trash')
+    const out: Array<{ name: string; path: string; size: number; at: number }> = []
+    for (const name of names.sort().reverse()) {
+      const rest = name.slice('trash/'.length)
+      const slash = rest.indexOf('/')
+      if (slash < 0) continue
+      const original = rest.slice(slash + 1)
+      const meta = await this.deps.port.stat(this.deps.store.pathOf(name))
+      out.push({ name, path: original, size: meta?.size ?? 0, at: meta?.mtime ?? 0 })
+    }
+    return out
+  }
+
+  async restoreTrash(name: string): Promise<string | null> {
+    const bytes = await this.deps.store.readBinary(name)
+    if (!bytes) return null
+    const rest = name.slice('trash/'.length)
+    const slash = rest.indexOf('/')
+    if (slash < 0) return null
+    const path = normalizeVaultPath(rest.slice(slash + 1))
+    if (!path) return null
+    await this.deps.port.mkdir(parentDir(path))
+    await this.deps.port.write(path, bytes)
+    setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
+    await this.rememberText(path, bytes)
+    for (const peer of this.deps.settings().peers) {
+      if (!peer.hasServer || !peer.address) continue
+      this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path })
+    }
+    await this.deps.saveState()
+    await this.deps.store.remove(name)
+    await this.ledger.append({
+      at: Date.now(),
+      peerId: '',
+      peerName: '',
+      action: 'push',
+      path,
+      result: 'ok',
+      bytes: bytes.length,
+      detail: 'restore',
+    })
+    this.deps.onStatus()
+    return path
+  }
+
+  async clearTrash(): Promise<number> {
+    const names = await this.deps.store.list('trash')
+    for (const name of names) await this.deps.store.remove(name)
+    return names.length
+  }
+
+  async clearLedger(): Promise<void> {
+    await this.ledger.clear()
+  }
+
+  conflictsFor(): number {
+    return this.conflicts.openCount()
+  }
+
+  /** 供服务端 commit：把对面报来的「已一致」写进基线 */
+  async recordPeerCommit(peerId: string, files: Record<string, string>, data: Record<string, Record<string, string>>, dataDeleted: Record<string, Record<string, number>>): Promise<void> {
+    const merged = mergeAgreement(this.deps.state.peers[peerId], files, data, dataDeleted)
+    setPeerBase(
+      this.deps.state,
+      peerId,
+      this.deps.state.peers[peerId]?.name ?? peerId,
+      merged.files,
+      merged.data,
+      merged.dataDeleted,
+      Date.now(),
+    )
+    const peer = this.deps.settings().peers.find((item) => item.id === peerId)
+    if (peer) {
+      peer.lastSyncAt = Date.now()
+      await this.deps.saveSettings()
+    }
+    await this.deps.saveState()
+  }
+
+  /** 新设备首同步：把题设为「空基线」的旧墓碑清掉，避免一上来就复活/删除 */
+  resetPeerBase(peerId: string): void {
+    delete this.deps.state.peers[peerId]
+  }
+
+  emptyStateFor(deviceId: string): SyncState {
+    return emptyState(deviceId)
+  }
+}

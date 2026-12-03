@@ -1,0 +1,302 @@
+/**
+ * 插件自己的落盘：状态、基线内容（按哈希寻址）、冲突、撤销、台账。
+ * 一律放在插件目录下，不进用户笔记区；手机与桌面同一套路径。
+ */
+import { randomHex } from '../core/crypto'
+import { toBase64, fromBase64, utf8Decode, utf8Encode } from '../core/bytes'
+import type { ConflictRecord, LedgerEntry } from '../core/types'
+import { parentDir, type FilePort } from './file-port'
+
+export class PluginStore {
+  private port: FilePort
+  private dir: string
+
+  constructor(port: FilePort, dir: string) {
+    this.port = port
+    this.dir = dir.replace(/\/+$/, '')
+  }
+
+  pathOf(name: string): string {
+    return `${this.dir}/${name}`
+  }
+
+  async readText(name: string): Promise<string | null> {
+    try {
+      return utf8Decode(await this.port.read(this.pathOf(name)))
+    } catch {
+      return null
+    }
+  }
+
+  async writeText(name: string, text: string): Promise<void> {
+    const path = this.pathOf(name)
+    await this.port.mkdir(parentDir(path))
+    await this.port.write(path, utf8Encode(text))
+  }
+
+  async readBinary(name: string): Promise<Uint8Array | null> {
+    try {
+      return await this.port.read(this.pathOf(name))
+    } catch {
+      return null
+    }
+  }
+
+  async writeBinary(name: string, bytes: Uint8Array): Promise<void> {
+    const path = this.pathOf(name)
+    await this.port.mkdir(parentDir(path))
+    await this.port.write(path, bytes)
+  }
+
+  async remove(name: string): Promise<void> {
+    try {
+      await this.port.remove(this.pathOf(name))
+    } catch {
+      /* 已经不在了：清理类调用不该因为缺文件失败 */
+    }
+  }
+
+  async exists(name: string): Promise<boolean> {
+    return this.port.exists(this.pathOf(name))
+  }
+
+  async list(prefix: string): Promise<string[]> {
+    const base = this.pathOf(prefix).replace(/\/+$/, '')
+    const entries = this.port.listDir
+      ? await this.port.listDir(base)
+      : (await this.port.list()).filter((entry) => entry.path === base || entry.path.startsWith(base + '/'))
+    return entries
+      .filter((entry) => entry.path === base || entry.path.startsWith(base + '/'))
+      .map((entry) => entry.path.slice(this.dir.length + 1))
+  }
+
+  async readJson<T>(name: string, fallback: T): Promise<T> {
+    const text = await this.readText(name)
+    if (!text) return fallback
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      return fallback
+    }
+  }
+
+  async writeJson(name: string, value: unknown): Promise<void> {
+    await this.writeText(name, JSON.stringify(value))
+  }
+}
+
+/** 基线内容库：内容按 SHA-256 寻址，天然去重；只存文本/记录，不存大二进制 */
+export class BlobStore {
+  private store: PluginStore
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async has(hash: string): Promise<boolean> {
+    return this.store.exists(`blobs/${hash}`)
+  }
+
+  async put(hash: string, bytes: Uint8Array): Promise<void> {
+    if (await this.has(hash)) return
+    await this.store.writeBinary(`blobs/${hash}`, bytes)
+  }
+
+  async get(hash: string): Promise<Uint8Array | null> {
+    if (!hash) return null
+    return this.store.readBinary(`blobs/${hash}`)
+  }
+
+  async putText(hash: string, text: string): Promise<void> {
+    await this.put(hash, utf8Encode(text))
+  }
+
+  async getText(hash: string): Promise<string | null> {
+    const bytes = await this.get(hash)
+    return bytes ? utf8Decode(bytes) : null
+  }
+
+  /** 清理不再被任何基线引用的内容（保守：只清没进 peers 的） */
+  async gc(keep: Set<string>): Promise<number> {
+    const names = await this.store.list('blobs')
+    let removed = 0
+    for (const name of names) {
+      const hash = name.slice('blobs/'.length)
+      if (!keep.has(hash)) {
+        await this.store.remove(name)
+        removed += 1
+      }
+    }
+    return removed
+  }
+}
+
+export class ConflictStore {
+  private store: PluginStore
+  private items: ConflictRecord[] = []
+  private loaded = false
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return
+    this.items = await this.store.readJson<ConflictRecord[]>('conflicts/index.json', [])
+    // 旧版本可能在轮询里重复登记同一处冲突：同一条只留最新的一条
+    const seen = new Set<string>()
+    this.items = this.items.filter((item) => {
+      if (item.status !== 'open') return true
+      const key = `${item.kind}|${item.path}|${item.recordId ?? ''}|${item.peerId}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    this.loaded = true
+  }
+
+  list(): ConflictRecord[] {
+    return [...this.items].sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  openCount(): number {
+    return this.items.filter((item) => item.status === 'open').length
+  }
+
+  find(id: string): ConflictRecord | undefined {
+    return this.items.find((item) => item.id === id)
+  }
+
+  private async save(): Promise<void> {
+    await this.store.writeJson('conflicts/index.json', this.items)
+  }
+
+  async add(
+    record: Omit<ConflictRecord, 'id' | 'createdAt' | 'status'>,
+    contents?: { base?: Uint8Array | null; local?: Uint8Array | null; remote?: Uint8Array | null },
+  ): Promise<ConflictRecord> {
+    await this.load()
+    const id = `${Date.now().toString(36)}-${randomHex(4)}`
+    const item: ConflictRecord = { ...record, id, createdAt: Date.now(), status: 'open' }
+    this.items.push(item)
+    if (contents?.base) await this.store.writeBinary(`conflicts/${id}/base`, contents.base)
+    if (contents?.local) await this.store.writeBinary(`conflicts/${id}/local`, contents.local)
+    if (contents?.remote) await this.store.writeBinary(`conflicts/${id}/remote`, contents.remote)
+    await this.save()
+    return item
+  }
+
+  async content(id: string, which: 'base' | 'local' | 'remote'): Promise<Uint8Array | null> {
+    return this.store.readBinary(`conflicts/${id}/${which}`)
+  }
+
+  async markResolved(id: string, resolution: ConflictRecord['resolution']): Promise<void> {
+    const item = this.find(id)
+    if (!item) return
+    item.status = 'resolved'
+    item.resolution = resolution
+    item.resolvedAt = Date.now()
+    await this.save()
+  }
+
+  async remove(id: string): Promise<void> {
+    this.items = this.items.filter((item) => item.id !== id)
+    await this.store.remove(`conflicts/${id}/base`)
+    await this.store.remove(`conflicts/${id}/local`)
+    await this.store.remove(`conflicts/${id}/remote`)
+    await this.save()
+  }
+
+  async clearResolved(): Promise<void> {
+    const resolved = this.items.filter((item) => item.status === 'resolved')
+    for (const item of resolved) await this.remove(item.id)
+  }
+}
+
+export interface UndoEntry {
+  id: string
+  at: number
+  path: string
+  label: string
+  before: string
+  after?: string
+}
+
+export class UndoStore {
+  private store: PluginStore
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async push(entry: { path: string; label: string; before: Uint8Array; after?: Uint8Array }): Promise<string> {
+    const id = `${Date.now().toString(36)}-${randomHex(3)}`
+    const item: UndoEntry = {
+      id,
+      at: Date.now(),
+      path: entry.path,
+      label: entry.label,
+      before: toBase64(entry.before),
+      after: entry.after ? toBase64(entry.after) : undefined,
+    }
+    await this.store.writeJson(`undo/${id}.json`, item)
+    const names = (await this.store.list('undo')).sort()
+    while (names.length > 20) {
+      const oldest = names.shift()
+      if (oldest) await this.store.remove(oldest)
+    }
+    return id
+  }
+
+  async list(): Promise<UndoEntry[]> {
+    const names = await this.store.list('undo')
+    const out: UndoEntry[] = []
+    for (const name of names.sort().reverse()) {
+      const item = await this.store.readJson<UndoEntry | null>(name, null)
+      if (item) out.push(item)
+    }
+    return out
+  }
+
+  async get(id: string): Promise<UndoEntry | null> {
+    return this.store.readJson<UndoEntry | null>(`undo/${id}.json`, null)
+  }
+
+  beforeBytes(entry: UndoEntry): Uint8Array {
+    return fromBase64(entry.before)
+  }
+}
+
+export class LedgerStore {
+  private store: PluginStore
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async append(entry: LedgerEntry): Promise<void> {
+    const existing = (await this.store.readText('ledger.jsonl')) ?? ''
+    const lines = existing ? existing.split('\n').filter(Boolean) : []
+    lines.push(JSON.stringify(entry))
+    const kept = lines.slice(-2000)
+    await this.store.writeText('ledger.jsonl', kept.join('\n') + '\n')
+  }
+
+  async tail(limit = 100): Promise<LedgerEntry[]> {
+    const text = (await this.store.readText('ledger.jsonl')) ?? ''
+    const lines = text.split('\n').filter(Boolean)
+    const out: LedgerEntry[] = []
+    for (const line of lines.slice(-limit)) {
+      try {
+        out.push(JSON.parse(line) as LedgerEntry)
+      } catch {
+        /* 跳过坏行 */
+      }
+    }
+    return out.reverse()
+  }
+
+  async clear(): Promise<void> {
+    await this.store.writeText('ledger.jsonl', '')
+  }
+}

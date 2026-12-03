@@ -1,0 +1,238 @@
+/** 设置页：本机、服务、设备、范围、维护，一页看完。 */
+import { PluginSettingTab, Setting, type Plugin } from 'obsidian'
+
+import { hasWebCrypto } from '../core/crypto'
+import { formatRelative, makeButton, makeCard } from './common'
+import { ConfirmModal, PairModal } from './center'
+import { TrashModal } from './trash'
+import type { SyncHost } from './host'
+
+export class SyncSettingTab extends PluginSettingTab {
+  private host: SyncHost
+
+  constructor(host: SyncHost, plugin: Plugin) {
+    super(host.app, plugin)
+    this.host = host
+  }
+
+  override display(): void {
+    const t = this.host.t
+    const el = this.containerEl
+    el.empty()
+    el.addClass('bz-sync-settings')
+
+    new Setting(el).setName(t('settings.local.heading')).setHeading()
+    new Setting(el)
+      .setName(t('settings.name.name'))
+      .setDesc(t('settings.name.desc'))
+      .addText((text) => {
+        text.setValue(this.host.settings.deviceName)
+        text.onChange((value) => {
+          this.host.settings.deviceName = value.trim() || this.host.settings.deviceName
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.statusbar.name'))
+      .setDesc(t('settings.statusbar.desc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.showStatusBar)
+        toggle.onChange((value) => {
+          this.host.settings.showStatusBar = value
+          void this.host.saveSettings()
+        })
+      })
+
+    const cryptoOk = hasWebCrypto()
+    new Setting(el)
+      .setName(t('settings.encrypt.name'))
+      .setDesc(t('settings.encrypt.desc') + (cryptoOk ? '' : ` · ${t('settings.encrypt.unsupported')}`))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.encryption && cryptoOk)
+        toggle.setDisabled(!cryptoOk)
+        toggle.onChange((value) => {
+          this.host.settings.encryption = value
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el).setName(t('settings.server.heading')).setHeading()
+    if (this.host.isMobile) {
+      el.createDiv({ text: t('settings.server.desktopOnly'), cls: 'bz-sync-muted bz-sync-note' })
+    } else {
+      new Setting(el)
+        .setName(t('settings.server.enable'))
+        .setDesc(t('settings.server.enableDesc'))
+        .addToggle((toggle) => {
+          toggle.setValue(this.host.settings.serverEnabled)
+          toggle.onChange((value) => {
+            this.host.settings.serverEnabled = value
+            void this.host.saveSettings().then(() => this.host.restartServer()).then(() => this.display())
+          })
+        })
+
+      if (this.host.settings.serverEnabled) {
+        new Setting(el)
+          .setName(t('settings.server.port'))
+          .addText((text) => {
+            text.inputEl.type = 'number'
+            text.setValue(String(this.host.settings.port))
+            text.onChange((value) => {
+              const port = Number.parseInt(value, 10)
+              if (Number.isFinite(port) && port > 0 && port < 65536) {
+                this.host.settings.port = port
+                void this.host.saveSettings()
+              }
+            })
+          })
+
+        const info = makeCard(el, 'bz-sync-server-card')
+        info.createDiv({ text: t('settings.server.addresses'), cls: 'bz-sync-section-title' })
+        info.createDiv({
+          text: this.host.addresses().join('  ·  ') || '—',
+          cls: 'bz-sync-mono bz-sync-addresses',
+        })
+        const codeRow = info.createDiv('bz-sync-code-row')
+        codeRow.createDiv({ text: this.host.ensurePairCode().code, cls: 'bz-sync-code' })
+        makeButton(codeRow, t('settings.server.refresh'), () => {
+          this.host.refreshPairCode()
+          this.display()
+        }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        info.createDiv({ text: t('settings.server.codeDesc'), cls: 'bz-sync-muted' })
+        if (this.host.serverError) {
+          info.createDiv({ text: t('settings.server.failed', { e: this.host.serverError }), cls: 'bz-sync-error' })
+        }
+      }
+    }
+
+    new Setting(el).setName(t('settings.peers.heading')).setHeading()
+    if (this.host.settings.peers.length === 0) {
+      el.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-muted bz-sync-note' })
+    }
+    for (const peer of this.host.settings.peers) {
+      const row = makeCard(el, 'bz-sync-peer-setting')
+      const main = row.createDiv('bz-sync-peer-main')
+      main.createDiv({ text: peer.name, cls: 'bz-sync-peer-name' })
+      if (peer.address) {
+        main.createDiv({ text: peer.address, cls: 'bz-sync-mono bz-sync-muted' })
+      }
+      main.createDiv({
+        text: t('settings.peers.lastSync', { t: formatRelative(peer.lastSyncAt, t) }),
+        cls: 'bz-sync-muted',
+      })
+      const actions = row.createDiv('bz-sync-actions')
+      if (peer.hasServer) {
+        makeButton(actions, t('settings.peers.sync'), () => void this.host.syncPeer(peer.id), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      } else {
+        actions.createSpan({ text: t('settings.peers.waiting'), cls: 'bz-sync-muted' })
+      }
+      makeButton(actions, t('settings.peers.remove'), () => {
+        new ConfirmModal(this.host, t('confirm.removePeer', { name: peer.name }), () => {
+          void this.host.removePeer(peer.id).then(() => this.display())
+        }).open()
+      }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small bz-sync-danger')
+    }
+    const addRow = el.createDiv('bz-sync-footer')
+    makeButton(addRow, t('settings.peers.add'), () => new PairModal(this.host).open(), 'bz-sync-btn bz-sync-btn-primary')
+
+    new Setting(el).setName(t('settings.scope.heading')).setHeading()
+    new Setting(el)
+      .setName(t('settings.scope.auto'))
+      .setDesc(t('settings.scope.autoDesc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.autoSync)
+        toggle.onChange((value) => {
+          this.host.settings.autoSync = value
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.notify'))
+      .setDesc(t('settings.scope.notifyDesc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.notifyOnConflict)
+        toggle.onChange((value) => {
+          this.host.settings.notifyOnConflict = value
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.interval'))
+      .addText((text) => {
+        text.inputEl.type = 'number'
+        text.setValue(String(this.host.settings.syncIntervalSec))
+        text.onChange((value) => {
+          const seconds = Number.parseInt(value, 10)
+          if (Number.isFinite(seconds) && seconds >= 10 && seconds <= 3600) {
+            this.host.settings.syncIntervalSec = seconds
+            void this.host.saveSettings()
+            this.host.engine.restartInterval()
+          }
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.exclude'))
+      .setDesc(t('settings.scope.excludeDesc'))
+      .addTextArea((area) => {
+        area.setValue(this.host.settings.excludeFolders.join('\n'))
+        area.inputEl.rows = 4
+        area.onChange((value) => {
+          this.host.settings.excludeFolders = value
+            .split('\n')
+            .map((line) => line.trim().replace(/^\/+|\/+$/g, ''))
+            .filter(Boolean)
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.data'))
+      .setDesc(t('settings.scope.dataDesc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.syncBillData)
+        toggle.onChange((value) => {
+          this.host.settings.syncBillData = value
+          void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.reload'))
+      .setDesc(t('settings.scope.reloadDesc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.autoReloadBill)
+        toggle.onChange((value) => {
+          this.host.settings.autoReloadBill = value
+          void this.host.saveSettings()
+        })
+      })
+
+    if (this.host.settings.syncBillData) {
+      const collections = this.host.engine.dataCollections()
+      if (collections.length > 0) {
+        const box = makeCard(el, 'bz-sync-collections')
+        box.createDiv({ text: t('settings.scope.collections'), cls: 'bz-sync-section-title' })
+        for (const collection of collections) {
+          const row = box.createDiv('bz-sync-collection-row')
+          row.createSpan({ text: `${collection.label} · ${collection.count}` })
+          row.createSpan({ text: collection.path, cls: 'bz-sync-muted bz-sync-mono' })
+        }
+      }
+    }
+
+    new Setting(el).setName(t('settings.maint.heading')).setHeading()
+    const maint = el.createDiv('bz-sync-footer')
+    makeButton(maint, t('settings.maint.rescan'), () => void this.host.rescan(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.conflicts'), () => this.host.openConflicts(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.logs'), () => this.host.openLogs(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.cleanConflicts'), () => void this.host.cleanResolved(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.trash'), () => new TrashModal(this.host).open(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.gc'), () => void this.host.gc(), 'bz-sync-btn bz-sync-btn-ghost')
+
+    el.createEl('p', { text: t('settings.about', { v: this.host.version }), cls: 'bz-sync-about' })
+  }
+}
