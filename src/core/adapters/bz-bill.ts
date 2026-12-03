@@ -24,6 +24,15 @@ export interface DataRecordSet {
   fileHash: string
   mtime: number
   error?: string
+  /** 自定义记录合并（bz reader 的笔记数组要按条并集，不能整字段覆盖） */
+  mergeRecord?: (
+    base: JsonRecord | undefined,
+    local: JsonRecord,
+    remote: JsonRecord,
+    timestampField?: string,
+  ) => { record: JsonRecord; conflicts: string[] }
+  /** 自定义记录标题（书的标题在 meta.title 里） */
+  labelOf?: (record: JsonRecord | undefined, id: string) => string
 }
 
 export interface DataAdapter {

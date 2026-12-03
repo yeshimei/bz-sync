@@ -31,6 +31,7 @@ import type { JsonRecord } from './types'
 import { utf8Decode, utf8Encode } from './bytes'
 import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
+import { ReaderAdapter } from './adapters/bz-reader'
 import { BlobStore, ConflictStore, LedgerStore, UndoStore, type PluginStore } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
@@ -69,7 +70,7 @@ export class SyncEngine {
   readonly conflicts: ConflictStore
   readonly undo: UndoStore
   readonly ledger: LedgerStore
-  private adapters: DataAdapter[] = [new BillAdapter()]
+  private adapters: DataAdapter[] = [new BillAdapter(), new ReaderAdapter()]
   private dataSets = new Map<string, DataRecordSet>()
   private dataPaths = new Set<string>()
   private syncingPeers = new Set<string>()
@@ -868,7 +869,7 @@ export class SyncEngine {
               kind: 'record',
               path: key,
               recordId: id,
-              label: recordLabel(localRec ?? remoteRec ?? undefined, id),
+              label: (set.labelOf ?? recordLabel)(localRec ?? remoteRec ?? undefined, id),
               reason: 'delete-modify',
               peerId: peer.id,
               peerName: peer.name,
@@ -894,7 +895,7 @@ export class SyncEngine {
               kind: 'record',
               path: key,
               recordId: id,
-              label: recordLabel(record, id),
+              label: (set.labelOf ?? recordLabel)(record, id),
               reason: 'add-add',
               peerId: peer.id,
               peerName: peer.name,
@@ -913,7 +914,7 @@ export class SyncEngine {
         const remoteRec = await this.fetchRecord(client, key, id)
         const baseRec = await this.readBaseRecord(b)
         if (!remoteRec) continue
-        const merged = mergeRecord(baseRec, record ?? {}, remoteRec, set.timestampField)
+        const merged = (set.mergeRecord ?? mergeRecord)(baseRec, record ?? {}, remoteRec, set.timestampField)
         if (merged.conflicts.length === 0) {
           const hash = hashRecord(merged.record)
           await this.applyRemoteRecord(set, id, merged.record)
@@ -928,7 +929,7 @@ export class SyncEngine {
               kind: 'record',
               path: key,
               recordId: id,
-              label: recordLabel(record, id),
+              label: (set.labelOf ?? recordLabel)(record, id),
               reason: 'field-conflict',
               peerId: peer.id,
               peerName: peer.name,
@@ -964,7 +965,7 @@ export class SyncEngine {
 
       if (changed.size > 0) {
         touched.add(key)
-        const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+        const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
         if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
         // 重扫一遍，保证状态与磁盘一致（顺序 / 删除都会变）
         await this.rescanCollection(key)
@@ -974,10 +975,17 @@ export class SyncEngine {
     if (touched.size > 0) {
       await this.deps.saveState()
       if (settings.autoReloadBill) {
-        try {
-          await this.deps.reloadPlugin('bz-bill')
-        } catch (error) {
-          this.deps.log(`reload bz-bill failed: ${String(error)}`)
+        const pluginIds = new Set<string>()
+        for (const key of touched) {
+          const plugin = this.dataSets.get(key)?.reloadPlugin
+          if (plugin) pluginIds.add(plugin)
+        }
+        for (const plugin of pluginIds) {
+          try {
+            await this.deps.reloadPlugin(plugin)
+          } catch (error) {
+            this.deps.log(`reload ${plugin} failed: ${String(error)}`)
+          }
         }
       }
     }
@@ -1112,7 +1120,7 @@ export class SyncEngine {
         set.records.delete(item.recordId)
         set.order = set.order.filter((id) => id !== item.recordId)
       }
-      const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+      const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
       if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
       const hash = record ? hashRecord(record) : null
       setLocalRecord(this.deps.state, item.path, item.recordId, hash)
@@ -1126,9 +1134,9 @@ export class SyncEngine {
       })
       await this.conflicts.markResolved(id, keep)
       await this.deps.saveState()
-      if (this.deps.settings().autoReloadBill) {
+      if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
         try {
-          await this.deps.reloadPlugin('bz-bill')
+          await this.deps.reloadPlugin(set.reloadPlugin)
         } catch {
           /* 插件可能没装 */
         }
@@ -1141,7 +1149,7 @@ export class SyncEngine {
     const merged = resolveRecord(base, local, remote, set.timestampField, choices)
     set.records.set(item.recordId, merged)
     if (!set.order.includes(item.recordId)) set.order.push(item.recordId)
-    const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+    const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
     if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
     const hash = hashRecord(merged)
     setLocalRecord(this.deps.state, item.path, item.recordId, hash)
@@ -1155,9 +1163,9 @@ export class SyncEngine {
     })
     await this.conflicts.markResolved(id, 'custom')
     await this.deps.saveState()
-    if (this.deps.settings().autoReloadBill) {
+    if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
       try {
-        await this.deps.reloadPlugin('bz-bill')
+        await this.deps.reloadPlugin(set.reloadPlugin)
       } catch {
         /* 插件可能没装 */
       }
@@ -1242,16 +1250,16 @@ export class SyncEngine {
         set.order = set.order.filter((id) => id !== entry.id)
       }
     }
-    const adapter = this.adapters.find((a) => a.id === 'bz-bill')
+    const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
     if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
     for (const entry of entries) {
       setLocalRecord(this.deps.state, collection, entry.id, entry.record ? hashRecord(entry.record) : null)
     }
     await this.rescanCollection(collection)
     await this.deps.saveState()
-    if (this.deps.settings().autoReloadBill) {
+    if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
       try {
-        await this.deps.reloadPlugin('bz-bill')
+        await this.deps.reloadPlugin(set.reloadPlugin)
       } catch {
         /* 没装就跳过 */
       }

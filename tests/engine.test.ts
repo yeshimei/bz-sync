@@ -284,4 +284,45 @@ describe('sync engine', () => {
     expect(report.ok).toBe(true)
     expect(text(a, bill)).toBe(changed)
   })
+
+  it('unions bz reader highlights from both devices', async () => {
+    const path = 'bz-reader/storage/bz-reader.json'
+    const make = (highlights: Array<Record<string, unknown>>) =>
+      JSON.stringify({
+        version: 1,
+        schemaVersion: 4,
+        books: [
+          {
+            id: 'b1',
+            meta: { title: '合并测试' },
+            notes: { highlights, excerpts: [], bookmarks: [] },
+            reading: { stats: { lastReadTime: 1 }, sessions: [] },
+            updatedAt: 100,
+          },
+        ],
+      })
+    await a.port.write(path, new TextEncoder().encode(make([{ id: 'h1', text: '原文', createdAt: 1 }])))
+    await b.port.write(path, new TextEncoder().encode(make([{ id: 'h1', text: '原文', createdAt: 1 }])))
+    await a.engine.scanAll()
+    await b.engine.scanAll()
+    await b.engine.syncPeer('device-a', true)
+
+    await a.port.write(
+      path,
+      new TextEncoder().encode(make([{ id: 'h1', text: '原文', createdAt: 1 }, { id: 'h2', text: '书房划线', createdAt: 2 }])),
+    )
+    await b.port.write(
+      path,
+      new TextEncoder().encode(make([{ id: 'h1', text: '原文', createdAt: 1 }, { id: 'h3', text: '客厅想法', createdAt: 3 }])),
+    )
+    await a.engine.scanAll()
+    await b.engine.scanAll()
+    const report = await b.engine.syncPeer('device-a', true)
+    expect(report.ok).toBe(true)
+    expect(report.conflicts).toBe(0)
+    for (const node of [a, b]) {
+      const data = JSON.parse(text(node, path)) as { books: Array<{ notes: { highlights: Array<{ id: string }> } }> }
+      expect(data.books[0]!.notes.highlights.map((item) => item.id).sort()).toEqual(['h1', 'h2', 'h3'])
+    }
+  })
 })
