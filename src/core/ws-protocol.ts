@@ -23,10 +23,40 @@ export interface WsHelloReply {
   hasServer: true
 }
 
+export interface WsPairHello {
+  t: 'pair-hello'
+  id: string
+}
+
+export interface WsPairHelloReply {
+  t: 'pair-hello'
+  id: string
+  ok: true
+  protocol: 2
+  pairId: string
+  publicKey: string
+  salt: string
+  expiresAt: number
+  deviceId: string
+  deviceName: string
+  platform: 'desktop' | 'mobile'
+}
+
+export interface WsPairHelloError {
+  t: 'pair-hello'
+  id: string
+  ok: false
+  error: string
+}
+
 export interface WsPair {
   t: 'pair'
+  op: 'pair'
   id: string
-  code: string
+  pairId: string
+  publicKey: string
+  proof: string
+  authMode: 'code' | 'qr'
   deviceId: string
   deviceName: string
   platform: 'desktop' | 'mobile'
@@ -70,6 +100,8 @@ export interface WsError {
 export interface WsRequest {
   t: 'req'
   id: string
+  nonce: string
+  ts: number
   body: string
 }
 
@@ -100,6 +132,9 @@ export interface WsPong {
 export type WsFrame =
   | WsHello
   | WsHelloReply
+  | WsPairHello
+  | WsPairHelloReply
+  | WsPairHelloError
   | WsPair
   | WsPairReply
   | WsPairError

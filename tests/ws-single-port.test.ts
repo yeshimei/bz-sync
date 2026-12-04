@@ -48,8 +48,6 @@ describe('ws attached to the http server', () => {
           for (const peer of Object.values(peers)) if (keyIdOf(peer.token) === key || peer.token === key) return peer
           return null
         },
-        acquireLock: () => true,
-        releaseLock: () => undefined,
       },
       0,
     )

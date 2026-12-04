@@ -6,10 +6,15 @@
  * 手机端不会加载本模块（main.ts 只在桌面端动态 import）。
  */
 import { utf8Decode, utf8Encode } from '../core/bytes'
-import { keyFromPairCode, keyFromToken, openValue, sealValue, timingSafeEqual } from '../core/crypto'
-import type { ApiRequest, PairResponse } from '../core/protocol'
-import { encodeWsFrame, parseWsFrame, WS_PATH, WS_PROTOCOL, type WsFrame, type WsPair } from '../core/ws-protocol'
+import { keyFromToken, openValue, sealValue } from '../core/crypto'
+import type { ApiRequest } from '../core/protocol'
+import { encodeWsFrame, parseWsFrame, WS_PATH, WS_PROTOCOL, type WsFrame } from '../core/ws-protocol'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
+import { answerPair, answerPairHello } from './ws-pair'
+import { PairRateLimiter } from './pair-rate-limit'
+import { PairSessionStore } from './pair-session'
+import { ReplayCache } from './replay-cache'
+import { listenWithFallback } from './listen'
 
 interface UpgradeRequestLike {
   url?: string
@@ -40,7 +45,11 @@ interface HttpModuleLike {
   createServer(handler: (req: unknown, res: unknown) => void): HttpServerLike
 }
 
-export type WsServerDeps = ApiDeps
+export type WsServerDeps = ApiDeps & {
+  pairSessions?: PairSessionStore
+  pairRateLimit?: PairRateLimiter
+  replayCache?: ReplayCache
+}
 
 export interface WsSyncServer {
   port: number
@@ -389,12 +398,23 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
   const conns = new Set<ConnState>()
   const pendingUploads = new Map<string, PendingUpload>()
   const peerLocks = new Map<string, number>()
-  const pairAttempts = new Map<string, { count: number; resetAt: number }>()
-  const PAIR_ATTEMPT_LIMIT = 10
-  const PAIR_ATTEMPT_WINDOW_MS = 60_000
+  const pairSessions = deps.pairSessions ?? new PairSessionStore()
+  const pairRateLimit = deps.pairRateLimit ?? new PairRateLimiter()
+  const replayCache = deps.replayCache ?? new ReplayCache()
+  const checkReplay = (
+    peerId: string,
+    nonce: string,
+    timestamp: number,
+  ): boolean =>
+    deps.checkReplay
+      ? deps.checkReplay(peerId, nonce, timestamp)
+      : replayCache.accept(peerId, nonce, timestamp)
 
   const sweep = (): void => {
     sweepApiState(pendingUploads, peerLocks, Date.now())
+    pairSessions.prune()
+    pairRateLimit.prune()
+    replayCache.prune()
   }
   const sweepTimer = setInterval(sweep, 60_000)
   ;(sweepTimer as unknown as { unref?: () => void }).unref?.()
@@ -419,45 +439,19 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
         conn.socket.send(encodeWsFrame({ t: 'pong', id: frame.id }))
         return
 
+      case 'pair-hello': {
+        const id = String((frame as { id?: string }).id || '').slice(0, 64)
+        const reply = await answerPairHello(deps, pairSessions, pairRateLimit, conn.remote, id)
+        conn.socket.send(reply.frame)
+        if (reply.close) conn.socket.close(reply.close.code, reply.close.reason)
+        return
+      }
+
       case 'pair': {
-        const pair = frame as WsPair
-        const id = String(pair.id || '').slice(0, 64)
-        const now = Date.now()
-        const attempt = pairAttempts.get(conn.remote)
-        if (attempt && now < attempt.resetAt && attempt.count >= PAIR_ATTEMPT_LIMIT) {
-          conn.socket.send(encodeWsFrame({ t: 'pair', id, ok: false, error: 'too-many-attempts' }))
-          conn.socket.close(4009, 'too-many-attempts')
-          return
-        }
-        if (attempt && now >= attempt.resetAt) pairAttempts.delete(conn.remote)
-        const current = deps.getPairCode()
-        if (!id || !current.code || now > current.expiresAt) {
-          conn.socket.send(encodeWsFrame({ t: 'pair', id, ok: false, error: 'pair-code-expired' }))
-          return
-        }
-        if (!timingSafeEqual(current.code, String(pair.code || ''))) {
-          const record = attempt && now < attempt.resetAt ? attempt : { count: 0, resetAt: now + PAIR_ATTEMPT_WINDOW_MS }
-          record.count += 1
-          pairAttempts.set(conn.remote, record)
-          conn.socket.send(encodeWsFrame({ t: 'pair', id, ok: false, error: 'pair-code-wrong' }))
-          return
-        }
-        pairAttempts.delete(conn.remote)
-        const info = await deps.pair({
-          deviceId: String(pair.deviceId || '').slice(0, 128),
-          deviceName: String(pair.deviceName || '').slice(0, 128),
-          platform: pair.platform === 'mobile' ? 'mobile' : 'desktop',
-        })
-        const payload: PairResponse = {
-          ok: true,
-          token: info.token,
-          peerId: info.peerId,
-          deviceId: deps.deviceId,
-          deviceName: deps.deviceName(),
-          platform: deps.platform,
-        }
-        const key = pair.enc && deps.encryption ? keyFromPairCode(current.code) : null
-        conn.socket.send(encodeWsFrame({ t: 'pair', id, ok: true, body: await sealValue(payload, key) }))
+        if (!('op' in frame) || frame.op !== 'pair') return
+        const reply = await answerPair(deps, pairSessions, pairRateLimit, conn.remote, frame)
+        conn.socket.send(reply.frame)
+        if (reply.close) conn.socket.close(reply.close.code, reply.close.reason)
         return
       }
 
@@ -502,6 +496,10 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
           return
         }
         const key = deps.encryption ? keyFromToken(conn.peer.token) : null
+        if (!checkReplay(conn.peer.id, String(frame.nonce || ''), Number(frame.ts || 0))) {
+          conn.socket.send(encodeWsFrame({ t: 'res', id: frame.id, ok: false, error: 'replay' }))
+          return
+        }
         let body: ApiRequest
         try {
           body = await openValue<ApiRequest>(frame.body, key)
@@ -605,38 +603,18 @@ export function startWsServer(deps: WsServerDeps & { http: unknown }, port: numb
   })
   const wsServer = attachWsServer(deps, server)
 
-  return new Promise<WsSyncServer>((resolve, reject) => {
-    let attempt = 0
-    const tryListen = (candidate: number): void => {
-      const onError = (error: { code?: string }): void => {
-        if (error.code === 'EADDRINUSE' && attempt < 5) {
-          attempt += 1
-          tryListen(candidate + 1)
-          return
-        }
-        reject(new Error(error.code ? `listen-failed: ${error.code}` : 'listen-failed'))
+  return listenWithFallback(server, port).then((actual) => ({
+    port: actual,
+    close: () => {
+      wsServer.close()
+      try {
+        server.closeAllConnections?.()
+        server.close()
+      } catch {
+        /* 已关闭 */
       }
-      server.once('error', onError)
-      server.listen(candidate, '0.0.0.0', () => {
-        server.removeListener('error', onError)
-        const address = server.address()
-        const actual = address && typeof address === 'object' ? address.port : candidate
-        resolve({
-          port: actual,
-          close: () => {
-            wsServer.close()
-            try {
-              server.closeAllConnections?.()
-              server.close()
-            } catch {
-              /* 已关闭 */
-            }
-          },
-        })
-      })
-    }
-    tryListen(port)
-  })
+    },
+  }))
 }
 
 /** 给设置页显示的 ws 地址。 */

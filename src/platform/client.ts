@@ -3,9 +3,19 @@
  * 传输走 Obsidian 的 requestUrl（不受 CORS 限制），请求体统一加密。
  */
 import { fromBase64, toBase64, utf8Encode } from '../core/bytes'
-import { keyFromPairCode, keyFromToken, openValue, sealValue } from '../core/crypto'
+import { keyFromToken, openValue, randomHex, sealValue } from '../core/crypto'
+import {
+  createPairKeyPair,
+  derivePairSecret,
+  makePairProof,
+  pairAuthKeyForCode,
+  pairAuthKeyForSecret,
+  pairSessionKey,
+  pairTranscript,
+} from '../core/pair-crypto'
 import { sha256 } from '../core/hash'
 import { CHUNK_BYTES, type Manifest, type Platform } from '../core/types'
+import type { PairHelloResponse, PairRequest, PairResponse } from '../core/protocol'
 
 export interface HttpRequest {
   url: string
@@ -78,16 +88,19 @@ function endpoint(address: string): string {
   return `http://${base}/api`
 }
 
-/** 配对：请求明文，响应里带令牌（用六位码派生的密钥加密） */
+/** 配对：ECDH 保护令牌，六位码/二维码秘密只做 HMAC 证明。 */
 export async function pairWithPeer(opts: {
   address: string
   code: string
+  /** 二维码里的高熵秘密；有它时不再用六位码 */
+  secret?: string
   deviceId: string
   deviceName: string
   platform: Platform
   encryption: boolean
   http: HttpFn
   timeoutMs?: number
+  expectedDeviceId?: string
 }): Promise<{
   token: string
   peerId: string
@@ -96,19 +109,48 @@ export async function pairWithPeer(opts: {
   platform: Platform
 }> {
   const timeout = opts.timeoutMs ?? 15_000
-  const body = JSON.stringify({
+  const helloText = await postJson(
+    opts.http,
+    endpoint(opts.address),
+    { 'Content-Type': 'text/plain; charset=utf-8' },
+    JSON.stringify({ op: 'pair-hello', protocol: 2 }),
+    timeout,
+  )
+  if (helloText.status >= 400) throw new SyncHttpError(`http-${helloText.status}`, helloText.status)
+  const hello = JSON.parse(helloText.text) as PairHelloResponse & { error?: string }
+  if (!hello.ok || hello.protocol !== 2) throw new SyncHttpError(hello.error || 'pair-hello-failed')
+  if (opts.expectedDeviceId && hello.deviceId && hello.deviceId !== opts.expectedDeviceId) {
+    throw new SyncHttpError('pair-device-mismatch')
+  }
+
+  const authMode: 'code' | 'qr' = opts.secret ? 'qr' : 'code'
+  const authKey = authMode === 'qr'
+    ? await pairAuthKeyForSecret(opts.secret!)
+    : await pairAuthKeyForCode(opts.code)
+  const keys = await createPairKeyPair()
+  const transcript = pairTranscript({
+    pairId: hello.pairId,
+    salt: hello.salt,
+    serverPublicKey: hello.publicKey,
+    clientPublicKey: keys.publicKey,
+    authMode,
+  })
+  const request: PairRequest = {
     op: 'pair',
-    code: opts.code,
+    pairId: hello.pairId,
+    publicKey: keys.publicKey,
+    proof: await makePairProof(authKey, transcript),
+    authMode,
     deviceId: opts.deviceId,
     deviceName: opts.deviceName,
     platform: opts.platform,
     enc: opts.encryption,
-  })
+  }
   const res = await postJson(
     opts.http,
     endpoint(opts.address),
     { 'Content-Type': 'text/plain; charset=utf-8' },
-    body,
+    JSON.stringify(request),
     timeout,
   )
   if (res.status === 403) {
@@ -122,15 +164,9 @@ export async function pairWithPeer(opts: {
     throw new SyncHttpError(codeKey, 403)
   }
   if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
-  const key = opts.encryption ? keyFromPairCode(opts.code) : null
-  const parsed = await openValue<{
-    ok: boolean
-    token: string
-    peerId: string
-    deviceId: string
-    deviceName: string
-    platform: Platform
-  }>(res.text, key)
+  const shared = await derivePairSecret(keys.privateKey, hello.publicKey)
+  const sessionKey = await pairSessionKey(shared, transcript)
+  const parsed = await openValue<PairResponse>(res.text, sessionKey)
   if (!parsed.ok || !parsed.token) throw new SyncHttpError('pair-rejected')
   return {
     token: parsed.token,
@@ -322,6 +358,8 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
     const keyHeader = this.opts.encryption
       ? sha256(utf8Encode(this.opts.token)).slice(0, 16)
       : this.opts.token
+    const nonce = randomHex(16)
+    const timestamp = String(Date.now())
     const res = await postJson(
       this.opts.http,
       endpoint(this.opts.address),
@@ -329,6 +367,8 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
         'Content-Type': 'text/plain; charset=utf-8',
         'X-BZ-Key': keyHeader,
         'X-BZ-Device': this.opts.deviceId,
+        'X-BZ-Nonce': nonce,
+        'X-BZ-Timestamp': timestamp,
       },
       body,
       this.opts.timeoutMs ?? 30_000,

@@ -2,15 +2,18 @@
  * 配对载荷：二维码与 obsidian:// 深链共用同一份结构。
  * 只做纯解析/校验，不碰 DOM、不碰网络，便于测试。
  */
+import { fromBase64 } from './bytes'
 import type { Platform } from './types'
 
-export const PAIR_PROTOCOL = 1
+export const PAIR_PROTOCOL = 2
 export const PAIR_ACTION = 'bz-sync-pair'
 
 export interface PairingPayload {
   v: number
   address: string
   code: string
+  /** 二维码里的 32 字节高熵秘密；手输六位码时为空 */
+  secret?: string
   deviceId: string
   deviceName: string
   platform: Platform
@@ -31,6 +34,7 @@ export function buildPairingLink(payload: PairingPayload): string {
   params.set('n', payload.deviceName)
   params.set('p', payload.platform)
   params.set('e', String(payload.expiresAt))
+  if (payload.secret) params.set('s', payload.secret)
   return `obsidian://${PAIR_ACTION}?${params.toString()}`
 }
 
@@ -61,6 +65,7 @@ export function parsePairingLink(input: string): PairingPayload | null {
     deviceName: get('n'),
     platform: get('p'),
     expiresAt: get('e'),
+    secret: get('s'),
   })
 }
 
@@ -80,6 +85,16 @@ export function normalizePayload(raw: Record<string, unknown>): PairingPayload |
   const platform = raw.platform ?? raw.p
   const expiresAt = Number(raw.expiresAt ?? raw.e ?? 0)
   const v = Number(raw.v ?? PAIR_PROTOCOL)
+  const rawSecret = textOf(raw.secret ?? raw.s)
+  let secret: string | undefined
+  if (rawSecret) {
+    try {
+      if (fromBase64(rawSecret).length !== 32) return null
+      secret = rawSecret
+    } catch {
+      return null
+    }
+  }
   if (!address || !/:\d{1,5}$/.test(address)) return null
   if (!/^\d{6}$/.test(code)) return null
   if (!deviceId) return null
@@ -88,6 +103,7 @@ export function normalizePayload(raw: Record<string, unknown>): PairingPayload |
     v: Number.isFinite(v) ? v : PAIR_PROTOCOL,
     address,
     code,
+    secret,
     deviceId,
     deviceName: deviceName || 'device',
     platform,

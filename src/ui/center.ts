@@ -2,6 +2,7 @@
 import { Modal, Setting } from 'obsidian'
 
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
+import { pairWithPeerWs } from '../platform/ws-client'
 import type { PeerConfig } from '../core/types'
 import { dot, formatRelative, makeButton, makeCard } from './common'
 import type { SyncHost } from './host'
@@ -221,15 +222,33 @@ export class PairModal extends Modal {
         this.setStatus(t('pair.already'), 'error')
         return
       }
-      const paired = await pairWithPeer({
-        address,
-        code: this.code,
-        deviceId: this.host.engine.deps.state.deviceId,
-        deviceName: this.host.settings.deviceName,
-        platform: this.host.isMobile ? 'mobile' : 'desktop',
-        encryption: this.host.settings.encryption,
-        http: this.host.engine.deps.http,
-      })
+      let paired: { token: string; peerId: string; deviceId: string; deviceName: string; platform: 'desktop' | 'mobile' }
+      let transport: 'ws' | 'http' = 'ws'
+      try {
+        paired = await pairWithPeerWs({
+          address,
+          code: this.code,
+          deviceId: this.host.engine.deps.state.deviceId,
+          deviceName: this.host.settings.deviceName,
+          platform: this.host.isMobile ? 'mobile' : 'desktop',
+          encryption: this.host.settings.encryption,
+          expectedDeviceId: hello.deviceId,
+        })
+      } catch (error) {
+        const code = error instanceof SyncHttpError ? error.code : ''
+        if (!['network', 'timeout', 'ws-unavailable', 'closed'].includes(code)) throw error
+        paired = await pairWithPeer({
+          address,
+          code: this.code,
+          deviceId: this.host.engine.deps.state.deviceId,
+          deviceName: this.host.settings.deviceName,
+          platform: this.host.isMobile ? 'mobile' : 'desktop',
+          encryption: this.host.settings.encryption,
+          expectedDeviceId: hello.deviceId,
+          http: this.host.engine.deps.http,
+        })
+        transport = 'http'
+      }
       const peer: PeerConfig = {
         id: paired.peerId,
         name: paired.deviceName,
@@ -238,6 +257,7 @@ export class PairModal extends Modal {
         platform: paired.platform,
         hasServer: true,
         autoSync: true,
+        transport,
       }
       await this.host.addPeer(peer)
       this.host.notify(t('pair.success', { name: paired.deviceName }))

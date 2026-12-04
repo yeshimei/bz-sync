@@ -1,5 +1,5 @@
 /** 配对二维码弹窗：桌面展示，手机用系统相机扫完直接跳回 Obsidian 完成配对。 */
-import { Modal } from 'obsidian'
+import { Modal, Setting } from 'obsidian'
 
 import { qrElement } from '../platform/qr-code'
 import { makeButton, makeCard } from './common'
@@ -7,10 +7,12 @@ import type { SyncHost } from './host'
 
 export class PairQrModal extends Modal {
   private host: SyncHost
+  private address = ''
 
   constructor(host: SyncHost) {
     super(host.app)
     this.host = host
+    this.address = host.addresses()[0] ?? ''
   }
 
   override onOpen(): void {
@@ -30,7 +32,23 @@ export class PairQrModal extends Modal {
     el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
     el.createDiv({ text: t('pair.qrDesc'), cls: 'bz-sync-muted bz-sync-note' })
 
-    const link = this.host.pairLink()
+    const addresses = this.host.addresses()
+    if (!this.address || !addresses.includes(this.address)) this.address = addresses[0] ?? ''
+    if (addresses.length > 1) {
+      new Setting(el)
+        .setName(t('pair.qrAddress'))
+        .setDesc(t('pair.qrAddressDesc'))
+        .addDropdown((dropdown) => {
+          for (const address of addresses) dropdown.addOption(address, address)
+          dropdown.setValue(this.address)
+          dropdown.onChange((value) => {
+            this.address = value
+            this.render()
+          })
+        })
+    }
+
+    const link = this.host.pairLink(this.address)
     const card = makeCard(el, 'bz-sync-qr-card')
     const qrBox = card.createDiv('bz-sync-qr-box')
     qrBox.appendChild(qrElement(link))
@@ -43,7 +61,7 @@ export class PairQrModal extends Modal {
       this.render()
     }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
 
-    card.createDiv({ text: this.host.addresses().join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
+    card.createDiv({ text: this.address || addresses.join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
     card.createDiv({ text: t('pair.qrHint'), cls: 'bz-sync-muted' })
 
     const footer = el.createDiv('bz-sync-footer')

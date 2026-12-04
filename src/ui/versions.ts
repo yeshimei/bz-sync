@@ -64,6 +64,8 @@ export class VersionsModal extends Modal {
         return this.host.t('versions.source.push')
       case 'merge':
         return this.host.t('versions.source.merge')
+      case 'delete':
+        return this.host.t('versions.source.delete')
       default:
         return this.host.t('versions.source.snapshot')
     }

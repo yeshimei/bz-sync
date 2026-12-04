@@ -26,14 +26,25 @@ export interface ApiDeps {
   encryption: boolean
   getManifest(): Manifest
   readFile(path: string): Promise<Uint8Array>
+  /** 可选：服务端缓存整文件与哈希，避免每个分块都重读/重算 */
+  readFileCached?(path: string): Promise<{ bytes: Uint8Array; hash: string }>
   writeFile(path: string, bytes: Uint8Array): Promise<void>
   deleteFile(path: string): Promise<void>
   getData(collection: string, ids: string[]): Promise<Record<string, unknown>>
   putData(collection: string, entries: Array<{ id: string; record: unknown }>): Promise<void>
   commit(peerId: string, req: CommitRequest): Promise<void>
-  getPairCode(): { code: string; expiresAt: number }
+  getPairCode(): { code: string; expiresAt: number; secret?: string }
   pair(info: PairInfo): Promise<PairResult>
   findPeerByKey(key: string, encrypted: boolean): { id: string; token: string } | null
+  /** 全局同步锁；不传时退回旧的 per-connection 锁表 */
+  syncLock?: {
+    acquire(peerId: string): boolean
+    touch(peerId: string): void
+    release(peerId: string): void
+  }
+  /** 请求 nonce/时间戳去重；不传时不检查（测试/独立使用） */
+  checkReplay?(peerId: string, nonce: string, timestamp: number): boolean
+  maxUploadBytes?(): number
   log?(message: string): void
 }
 
@@ -65,6 +76,7 @@ export async function handleApiRequest(
   ctx: ApiContext,
   body: ApiRequest,
 ): Promise<unknown> {
+  deps.syncLock?.touch(ctx.peerId)
   switch (body.op) {
     case 'ping':
       return { ok: true, deviceId: deps.deviceId, at: Date.now() }
@@ -73,7 +85,11 @@ export async function handleApiRequest(
       return { ok: true, manifest: deps.getManifest() }
 
     case 'file-get': {
-      const all = await deps.readFile(body.path)
+      const cached = deps.readFileCached
+        ? await deps.readFileCached(body.path)
+        : null
+      const all = cached?.bytes ?? (await deps.readFile(body.path))
+      const hash = cached?.hash ?? sha256(all)
       const offset = Math.max(0, Number(body.offset) || 0)
       const length = Math.max(0, Number(body.length) || all.length)
       const slice = all.subarray(offset, Math.min(all.length, offset + length))
@@ -81,7 +97,7 @@ export async function handleApiRequest(
         ok: true,
         data: toBase64(slice),
         total: all.length,
-        hash: sha256(all),
+        hash,
       }
     }
 
@@ -95,7 +111,8 @@ export async function handleApiRequest(
 
     case 'file-put': {
       const total = Number(body.total) || 0
-      if (total > MAX_UPLOAD_BYTES) return { ok: false, error: 'file-too-large' }
+      const maxBytes = deps.maxUploadBytes?.() ?? MAX_UPLOAD_BYTES
+      if (total > maxBytes) return { ok: false, error: 'file-too-large' }
       const chunk = fromBase64(String(body.data || ''))
       const uploadKey = `${ctx.peerId}:${body.path}`
       const hash = String(body.hash || '')
@@ -139,6 +156,7 @@ export async function handleApiRequest(
       return { ok: true }
 
     case 'lock': {
+      if (deps.syncLock) return deps.syncLock.acquire(ctx.peerId) ? { ok: true } : { ok: false, error: 'busy' }
       const now = Date.now()
       const held = ctx.locks.get(ctx.peerId) ?? 0
       if (held && now - held < LOCK_TTL_MS) return { ok: false, error: 'busy' }
@@ -146,9 +164,11 @@ export async function handleApiRequest(
       return { ok: true }
     }
 
-    case 'unlock':
-      ctx.locks.delete(ctx.peerId)
+    case 'unlock': {
+      if (deps.syncLock) deps.syncLock.release(ctx.peerId)
+      else ctx.locks.delete(ctx.peerId)
       return { ok: true }
+    }
 
     default:
       return { ok: false, error: 'unknown-op' }

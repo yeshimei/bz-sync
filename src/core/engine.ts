@@ -38,7 +38,6 @@ import { BlobStore, ConflictStore, LedgerStore, UndoStore, VersionStore, type Pl
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
 import { PeerClient, type HttpFn, type PeerTransport } from '../platform/client'
-import { WsPeerClient } from '../platform/ws-client'
 
 export interface EngineDeps {
   port: FilePort
@@ -49,10 +48,22 @@ export interface EngineDeps {
   saveState: () => Promise<void>
   saveSettings: () => Promise<void>
   http: HttpFn
+  /** 由 main 注入 WS 客户端，core 不直接依赖浏览器 WebSocket */
+  createWsClient?: (opts: {
+    address: string
+    token: string
+    deviceId: string
+    deviceName: string
+    platform: 'desktop' | 'mobile'
+    encryption: boolean
+    timeoutMs: number
+    reconnect: false
+  }) => PeerTransport
   isMobile: boolean
   platform: 'desktop' | 'mobile'
   deviceName: () => string
   notify: (message: string, timeout?: number) => void
+  translate?: (key: string, vars?: Record<string, string | number>) => string
   notifyConflicts?: (count: number) => void
   reloadPlugin: (id: string) => Promise<void>
   onStatus: () => void
@@ -427,105 +438,18 @@ export class SyncEngine {
     try {
       await this.scanAll()
       if (!peer.address || !peer.token) throw new Error('peer-not-paired')
-      client = this.makePeerClient(peer, settings.encryption)
-      const locked = await client.lock()
-      if (!locked) throw new Error('peer-busy')
+      const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
       try {
-        await this.flushPending(client, peer)
-        let remote = await client.state()
-        if (remote.protocol !== 1) throw new Error('protocol-mismatch')
-
-        const base = this.deps.state.peers[peerId]?.files ?? {}
-        const plans = planFiles(this.deps.state.files, remote.files, base)
-        const deleteGuard = checkDeleteGuard({
-          deletes: plans.filter((item) => item.action === 'delete-local').length,
-          localFiles: Object.keys(this.deps.state.files).length,
-          percent: settings.deleteGuardPercent,
-          min: settings.deleteGuardMin,
-        })
-        if (deleteGuard.blocked && !manual) {
-          report.error = 'delete-guard'
-          this.deps.notify(
-            `远端准备删除 ${deleteGuard.deletes} 个本地文件（${Math.round(deleteGuard.ratio)}%），自动同步已暂停；请手动同步确认一次。`,
-            8000,
-          )
-          return report
-        }
-        if (deleteGuard.blocked && manual) {
-          this.deps.notify(`已确认删除 ${deleteGuard.deletes} 个本地文件`, 5000)
-        }
-        const agreed: Record<string, string> = {}
-        let newConflicts = 0
-
-        for (const item of plans) {
-          const outcome = await this.applyFilePlan(client, peer, item, remote)
-          if (outcome.conflict) newConflicts += 1
-          if (outcome.hash !== undefined) agreed[item.path] = outcome.hash
-          if (outcome.counted) {
-            if (outcome.counted === 'pull') report.pulled += 1
-            else if (outcome.counted === 'push') report.pushed += 1
-            else if (outcome.counted === 'delete-local') report.deletedLocal += 1
-            else if (outcome.counted === 'delete-remote') report.deletedRemote += 1
-            else if (outcome.counted === 'merge') report.merged += 1
-          }
-        }
-
-        // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判
-        for (const [path, meta] of Object.entries(this.deps.state.files)) {
-          if (meta.deleted) {
-            if (base[path]) agreed[path] = ''
-            continue
-          }
-          const remoteMeta = remote.files[path]
-          if (remoteMeta && !remoteMeta.deleted && remoteMeta.hash === meta.hash) agreed[path] = meta.hash
-        }
-
-        const dataAgreed = await this.syncData(client, peer, remote)
-        newConflicts += dataAgreed.conflicts
-        report.conflicts = newConflicts
-
-        await client.commit({
-          peerId: this.deps.state.deviceId,
-          files: agreed,
-          data: dataAgreed.data,
-          dataDeleted: dataAgreed.deleted,
-        })
-
-        const merged = mergeAgreement(
-          this.deps.state.peers[peerId],
-          agreed,
-          dataAgreed.data,
-          dataAgreed.deleted,
-        )
-        setPeerBase(
-          this.deps.state,
-          peerId,
-          peer.name,
-          merged.files,
-          merged.data,
-          merged.dataDeleted,
-          Date.now(),
-        )
-        peer.lastSyncAt = Date.now()
-        peer.lastSeenAt = Date.now()
-        this.lastSyncAt = Date.now()
-        this.lastError = undefined
-        report.ok = true
-        await this.deps.saveState()
+        client = this.makePeerClient(peer, settings.encryption, primary)
+        await this.runPeerSync(peer, client, report, settings, at, manual)
+      } catch (error) {
+        if (primary !== 'ws' || !this.isTransportFailure(error)) throw error
+        client?.close?.()
+        client = this.makePeerClient(peer, settings.encryption, 'http')
+        this.resetReport(report)
+        await this.runPeerSync(peer, client, report, settings, at, manual)
+        peer.transport = 'http'
         await this.deps.saveSettings()
-        await this.ledger.append({
-          at,
-          peerId,
-          peerName: peer.name,
-          action: 'sync-end',
-          result: report.conflicts > 0 ? 'conflict' : 'ok',
-          detail: `pull ${report.pulled} / push ${report.pushed} / merge ${report.merged} / conflict ${report.conflicts}`,
-        })
-        if (report.conflicts > 0 && settings.notifyOnConflict) {
-          this.deps.notifyConflicts?.(report.conflicts)
-        }
-      } finally {
-        await client.unlock()
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -540,14 +464,147 @@ export class SyncEngine {
         detail: message,
       })
     } finally {
+      client?.close?.()
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
     }
     return report
   }
 
-  /** 按 peer 配置选择传输：新配对的手机默认走 WS，老配置继续走 HTTP。 */
-  private makePeerClient(peer: PeerConfig, encryption: boolean): PeerTransport {
+  private resetReport(report: SyncReport): void {
+    report.ok = false
+    report.pulled = 0
+    report.pushed = 0
+    report.deletedLocal = 0
+    report.deletedRemote = 0
+    report.merged = 0
+    report.conflicts = 0
+    report.error = undefined
+  }
+
+  private async runPeerSync(
+    peer: PeerConfig,
+    client: PeerTransport,
+    report: SyncReport,
+    settings: Settings,
+    at: number,
+    manual: boolean,
+  ): Promise<void> {
+    const locked = await client.lock()
+    if (!locked) throw new Error('peer-busy')
+    try {
+      await this.flushPending(client, peer)
+      const remote = await client.state()
+      if (remote.protocol !== 1) throw new Error('protocol-mismatch')
+
+      const base = this.deps.state.peers[peer.id]?.files ?? {}
+      const plans = planFiles(this.deps.state.files, remote.files, base)
+      const deleteGuard = checkDeleteGuard({
+        deletes: plans.filter((item) => item.action === 'delete-local').length,
+        localFiles: Object.keys(this.deps.state.files).length,
+        percent: settings.deleteGuardPercent,
+        min: settings.deleteGuardMin,
+      })
+      if (deleteGuard.blocked && !manual) {
+        report.error = 'delete-guard'
+        this.deps.notify(
+          this.deps.translate?.('toast.deleteGuard', {
+            n: deleteGuard.deletes,
+            p: Math.round(deleteGuard.ratio),
+          }) ??
+            `远端准备删除 ${deleteGuard.deletes} 个本地文件（${Math.round(deleteGuard.ratio)}%），自动同步已暂停；请手动同步确认一次。`,
+          8000,
+        )
+        return
+      }
+      if (deleteGuard.blocked && manual) {
+        this.deps.notify(
+          this.deps.translate?.('toast.deleteConfirmed', { n: deleteGuard.deletes }) ??
+            `已确认删除 ${deleteGuard.deletes} 个本地文件`,
+          5000,
+        )
+      }
+      const agreed: Record<string, string> = {}
+      let newConflicts = 0
+
+      for (const item of plans) {
+        const outcome = await this.applyFilePlan(client, peer, item, remote)
+        if (outcome.conflict) newConflicts += 1
+        if (outcome.hash !== undefined) agreed[item.path] = outcome.hash
+        if (outcome.counted) {
+          if (outcome.counted === 'pull') report.pulled += 1
+          else if (outcome.counted === 'push') report.pushed += 1
+          else if (outcome.counted === 'delete-local') report.deletedLocal += 1
+          else if (outcome.counted === 'delete-remote') report.deletedRemote += 1
+          else if (outcome.counted === 'merge') report.merged += 1
+        }
+      }
+
+      // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判
+      for (const [path, meta] of Object.entries(this.deps.state.files)) {
+        if (meta.deleted) {
+          if (base[path]) agreed[path] = ''
+          continue
+        }
+        const remoteMeta = remote.files[path]
+        if (remoteMeta && !remoteMeta.deleted && remoteMeta.hash === meta.hash) agreed[path] = meta.hash
+      }
+
+      const dataAgreed = await this.syncData(client, peer, remote)
+      newConflicts += dataAgreed.conflicts
+      report.conflicts = newConflicts
+
+      await client.commit({
+        peerId: this.deps.state.deviceId,
+        files: agreed,
+        data: dataAgreed.data,
+        dataDeleted: dataAgreed.deleted,
+      })
+
+      const merged = mergeAgreement(
+        this.deps.state.peers[peer.id],
+        agreed,
+        dataAgreed.data,
+        dataAgreed.deleted,
+      )
+      setPeerBase(
+        this.deps.state,
+        peer.id,
+        peer.name,
+        merged.files,
+        merged.data,
+        merged.dataDeleted,
+        Date.now(),
+      )
+      peer.lastSyncAt = Date.now()
+      peer.lastSeenAt = Date.now()
+      this.lastSyncAt = Date.now()
+      this.lastError = undefined
+      report.ok = true
+      await this.deps.saveState()
+      await this.deps.saveSettings()
+      await this.ledger.append({
+        at,
+        peerId: peer.id,
+        peerName: peer.name,
+        action: 'sync-end',
+        result: report.conflicts > 0 ? 'conflict' : 'ok',
+        detail: `pull ${report.pulled} / push ${report.pushed} / merge ${report.merged} / conflict ${report.conflicts}`,
+      })
+      if (report.conflicts > 0 && settings.notifyOnConflict) {
+        this.deps.notifyConflicts?.(report.conflicts)
+      }
+    } finally {
+      await client.unlock()
+    }
+  }
+
+  /** 按 peer 配置选择传输：WS 失败时由调用方回退 HTTP。 */
+  private makePeerClient(
+    peer: PeerConfig,
+    encryption: boolean,
+    transport: 'ws' | 'http',
+  ): PeerTransport {
     const base = {
       address: peer.address,
       token: peer.token,
@@ -555,12 +612,18 @@ export class SyncEngine {
       deviceName: this.deps.deviceName(),
       platform: this.deps.platform,
       encryption,
-      timeoutMs: peer.transport === 'ws' ? 20_000 : 30_000,
+      timeoutMs: transport === 'ws' ? 20_000 : 30_000,
     }
-    if (peer.transport === 'ws') {
-      return new WsPeerClient({ ...base, reconnect: false })
+    if (transport === 'ws') {
+      if (!this.deps.createWsClient) throw new Error('ws-unavailable')
+      return this.deps.createWsClient({ ...base, reconnect: false })
     }
     return new PeerClient({ ...base, http: this.deps.http })
+  }
+
+  private isTransportFailure(error: unknown): boolean {
+    const code = (error as { code?: string })?.code ?? (error instanceof Error ? error.message : '')
+    return ['network', 'timeout', 'closed', 'not-connected', 'ws-unavailable'].includes(code)
   }
 
   private async flushPending(client: PeerTransport, peer: PeerConfig): Promise<void> {
@@ -639,6 +702,7 @@ export class SyncEngine {
           setLocalFile(state, item.path, { hash, size: bytes.length, mtime: Date.now() })
           return {}
         }
+        await this.snapshotFile(item.path, bytes, 'push')
         await client.putFile(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'push', item.path, 'ok', bytes.length))
         return { hash: item.localHash, counted: 'push' }
@@ -816,6 +880,7 @@ export class SyncEngine {
   private async trashFile(path: string): Promise<void> {
     const bytes = await this.readIfExists(path)
     if (!bytes) return
+    await this.snapshotFile(path, bytes, 'delete')
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     await this.deps.store.writeBinary(`trash/${stamp}/${path}`, bytes)
     await this.deps.port.remove(path)

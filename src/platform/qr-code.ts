@@ -38,17 +38,3 @@ export function qrElement(text: string, size = 240): SVGSVGElement {
   }
   return svg
 }
-
-export function qrSvg(text: string, cellSize = 6, margin = 3): string {
-  const qr = qrcode(0, 'M')
-  qr.addData(text)
-  qr.make()
-  return qr.createSvgTag({ cellSize, margin, scalable: true })
-}
-
-export function qrDataUrl(text: string, cellSize = 6, margin = 3): string {
-  const qr = qrcode(0, 'M')
-  qr.addData(text)
-  qr.make()
-  return qr.createDataURL(cellSize, margin)
-}

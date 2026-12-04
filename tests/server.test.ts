@@ -67,8 +67,6 @@ describe('sync server + client', () => {
           }
           return null
         },
-        acquireLock: () => true,
-        releaseLock: () => {},
       },
       0,
     )
@@ -147,8 +145,6 @@ describe('sync server + client', () => {
         getPairCode: () => ({ code: '111111', expiresAt: Date.now() + 60_000 }),
         pair: async () => ({ token: 'x'.repeat(64), peerId: 'p' }),
         findPeerByKey: () => null,
-        acquireLock: () => true,
-        releaseLock: () => {},
       },
       0,
     )

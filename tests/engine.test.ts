@@ -8,7 +8,8 @@ import type { Settings, SyncState } from '../src/core/types'
 import { MemoryPort } from './helpers/memory-port'
 import { PluginStore } from '../src/platform/storage'
 import { keyIdOf, startSyncServer, type SyncServer } from '../src/platform/server'
-import type { HttpFn } from '../src/platform/client'
+import type { HttpFn, PeerTransport } from '../src/platform/client'
+import { SyncHttpError } from '../src/platform/client'
 import { sha256 } from '../src/core/hash'
 
 const httpFn: HttpFn = async (req) => {
@@ -76,14 +77,12 @@ class Node {
           }
           return null
         },
-        acquireLock: () => true,
-        releaseLock: () => {},
       },
       0,
     )
   }
 
-  addPeer(peer: { id: string; name: string; address: string; token: string; platform: 'desktop' | 'mobile'; hasServer: boolean }): void {
+  addPeer(peer: { id: string; name: string; address: string; token: string; platform: 'desktop' | 'mobile'; hasServer: boolean; transport?: 'ws' | 'http' }): void {
     this.settings.peers.push({ ...peer, autoSync: true })
     this.state.peers[peer.id] = { name: peer.name, files: {}, data: {}, dataDeleted: {} }
   }
@@ -134,6 +133,40 @@ describe('sync engine', () => {
     expect(report.ok).toBe(true)
     expect(report.pushed).toBe(1)
     expect(text(a, 'notes/a.md')).toBe('line1\nline2 changed\n')
+  })
+
+  it('snapshots a deleted local file into version history', async () => {
+    await b.engine.syncPeer('device-a', true)
+    await a.port.remove('notes/a.md')
+    await a.engine.scanAll()
+
+    const report = await b.engine.syncPeer('device-a', true)
+    expect(report.ok).toBe(true)
+    expect(report.deletedLocal).toBe(1)
+    const versions = b.engine.versions.list('notes/a.md')
+    expect(versions.some((item) => item.source === 'delete')).toBe(true)
+  })
+
+  it('falls back to HTTP and closes the failed WS client', async () => {
+    let closed = 0
+    const fake = {
+      lock: async () => {
+        throw new SyncHttpError('network')
+      },
+      close: () => {
+        closed += 1
+      },
+    } as unknown as PeerTransport
+    b.engine.deps.createWsClient = () => fake
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    peer.transport = 'ws'
+
+    const report = await b.engine.syncPeer('device-a', false)
+    expect(report.ok).toBe(true)
+    expect(report.pulled).toBe(1)
+    expect(closed).toBe(1)
+    expect(peer.transport).toBe('http')
+    expect(text(b, 'notes/a.md')).toBe('line1\nline2\n')
   })
 
   it('auto-merges non-overlapping edits', async () => {

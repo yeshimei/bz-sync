@@ -59,7 +59,7 @@ export interface VersionEntry {
   size: number
   mtime: number
   at: number
-  source: 'pull' | 'push' | 'merge' | 'snapshot'
+  source: 'pull' | 'push' | 'merge' | 'snapshot' | 'delete'
 }
 
 export interface PeerConfig {

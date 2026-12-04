@@ -3,7 +3,8 @@ import { concatBytes, fromBase64, toBase64, utf8Encode } from './bytes'
 import { sha256 } from './hash'
 
 function webCrypto(): Crypto | undefined {
-  return typeof window !== 'undefined' ? window.crypto : undefined
+  if (typeof window !== 'undefined' && window.crypto) return window.crypto
+  return (globalThis as unknown as { crypto?: Crypto }).crypto
 }
 
 export function hasWebCrypto(): boolean {
@@ -12,12 +13,9 @@ export function hasWebCrypto(): boolean {
 
 export function randomBytes(length: number): Uint8Array {
   const out = new Uint8Array(length)
-  if (webCrypto()?.getRandomValues) {
-    webCrypto()!.getRandomValues(out)
-    return out
-  }
-  // 极端兜底：没有 WebCrypto 的环境也不至于同步直接失败（安全性由令牌兜住）
-  for (let i = 0; i < length; i += 1) out[i] = Math.floor(Math.random() * 256)
+  const c = webCrypto()
+  if (!c?.getRandomValues) throw new Error('webcrypto-unavailable')
+  c.getRandomValues(out)
   return out
 }
 

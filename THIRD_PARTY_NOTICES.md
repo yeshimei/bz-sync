@@ -1,14 +1,15 @@
-# 第三方组件声明
+# Third-party notices
 
-本插件分发的 `main.js` 内含以下第三方代码。按各自许可证要求保留版权与许可声明。
+bz sync is distributed under the MIT License (see `LICENSE`).
 
-## qrcode-generator
+## qrcode-generator 2.0.4
 
-- 版本：2.0.4
-- 许可证：MIT
-- 版权：Copyright (c) 2009 Kazuhiko Arase
-- 用途：离线生成配对二维码的模块矩阵，运行时不访问网络。
-- 项目：https://github.com/kazuhikoarase/qrcode-generator
+- Copyright (c) Kazuhiko Arase
+- License: MIT
+- Source: https://github.com/kazuhikoarase/qrcode-generator
+- Use: renders the pairing QR code in the desktop UI.
+
+The library is bundled into `main.js` at build time. Its MIT notice is reproduced here to satisfy the license's notice requirement.
 
 ```
 MIT License
@@ -34,6 +35,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Obsidian API
+## Obsidian API typings
 
-`obsidian` 仅作为开发期类型与运行时外部依赖，不随本插件打包；其使用受 Obsidian 官方开发者条款约束。
+- `obsidian` is used as a development-time type/API package. It is provided by the Obsidian host at runtime and is not redistributed in this plugin.

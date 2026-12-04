@@ -6,15 +6,21 @@
  * 这样局域网抓包看不到明文令牌，也看不到路径与内容。
  */
 import { utf8Decode, utf8Encode } from '../core/bytes'
-import { keyFromPairCode, keyFromToken, openValue, sealValue, timingSafeEqual } from '../core/crypto'
+import { keyFromToken, openValue, sealValue } from '../core/crypto'
 import { sha256 } from '../core/hash'
-import type { ApiRequest, HelloResponse, PairResponse } from '../core/protocol'
+import type { ApiRequest, HelloResponse } from '../core/protocol'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
+import { beginPair, finishPair } from './pair-server'
+import { PairRateLimiter } from './pair-rate-limit'
+import { PairSessionStore } from './pair-session'
+import { ReplayCache } from './replay-cache'
+import { listenWithFallback } from './listen'
 
 /** 只声明用到的 Node http 形状；运行时由桌面端 require('http') 注入 */
 interface HttpRequestLike {
   method?: string
   headers: Record<string, string | string[] | undefined>
+  socket?: { remoteAddress?: string }
   on(event: 'data', cb: (chunk: Uint8Array) => void): void
   on(event: 'end', cb: () => void): void
   on(event: 'error', cb: (error: Error) => void): void
@@ -40,8 +46,10 @@ interface HttpModuleLike {
 
 export interface ServerDeps extends ApiDeps {
   http: unknown
-  acquireLock(peerId: string): boolean
-  releaseLock(peerId: string): void
+  /** HTTP / WS 共用同一份配对会话、限速和重放缓存 */
+  pairSessions?: PairSessionStore
+  pairRateLimit?: PairRateLimiter
+  replayCache?: ReplayCache
 }
 
 export interface SyncServer {
@@ -94,6 +102,18 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   }
   const pending = new Map<string, PendingUpload>()
   const locks = new Map<string, number>()
+  const pairSessions = deps.pairSessions ?? new PairSessionStore()
+  const pairRateLimit = deps.pairRateLimit ?? new PairRateLimiter()
+  const replayCache = deps.replayCache ?? new ReplayCache()
+  const remoteOf = (req: HttpRequestLike): string => req.socket?.remoteAddress ?? 'unknown'
+  const checkReplay = (
+    peerId: string,
+    nonce: string,
+    timestamp: number,
+  ): boolean =>
+    deps.checkReplay
+      ? deps.checkReplay(peerId, nonce, timestamp)
+      : replayCache.accept(peerId, nonce, timestamp)
 
   const server = httpModule.createServer((req: HttpRequestLike, res: HttpResponseLike) => {
     void (async () => {
@@ -124,32 +144,35 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
           return
         }
 
+        if (parsed.op === 'pair-hello') {
+          const remote = remoteOf(req)
+          if (!pairRateLimit.allowed(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
+            return
+          }
+          const hello = await beginPair(deps, pairSessions)
+          if (!hello.ok) {
+            send(res, 403, JSON.stringify({ ok: false, error: hello.error }))
+            return
+          }
+          send(res, 200, JSON.stringify(hello.value))
+          return
+        }
+
         if (parsed.op === 'pair') {
-          const now = Date.now()
-          const current = deps.getPairCode()
-          if (!current.code || now > current.expiresAt) {
-            send(res, 403, JSON.stringify({ ok: false, error: 'pair-code-expired' }))
+          const remote = remoteOf(req)
+          if (!pairRateLimit.allowed(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
-          if (!timingSafeEqual(current.code, String(parsed.code || ''))) {
-            send(res, 403, JSON.stringify({ ok: false, error: 'pair-code-wrong' }))
+          const paired = await finishPair(deps, pairSessions, parsed)
+          if (!paired.ok) {
+            pairRateLimit.fail(remote)
+            send(res, 403, JSON.stringify({ ok: false, error: paired.error }))
             return
           }
-          const info = await deps.pair({
-            deviceId: String(parsed.deviceId || ''),
-            deviceName: String(parsed.deviceName || ''),
-            platform: parsed.platform === 'mobile' ? 'mobile' : 'desktop',
-          })
-          const payload: PairResponse = {
-            ok: true,
-            token: info.token,
-            peerId: info.peerId,
-            deviceId: deps.deviceId,
-            deviceName: deps.deviceName(),
-            platform: deps.platform,
-          }
-          const key = parsed.enc && deps.encryption ? keyFromPairCode(current.code) : null
-          send(res, 200, await sealValue(payload, key))
+          pairRateLimit.success(remote)
+          send(res, 200, await sealValue(paired.payload, paired.key))
           return
         }
 
@@ -160,6 +183,12 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
           return
         }
         const key = deps.encryption ? keyFromToken(peer.token) : null
+        const nonce = String(req.headers['x-bz-nonce'] || '')
+        const timestamp = Number(req.headers['x-bz-timestamp'] || 0)
+        if (!checkReplay(peer.id, nonce, timestamp)) {
+          send(res, 409, JSON.stringify({ ok: false, error: 'replay' }))
+          return
+        }
         let body: ApiRequest
         try {
           body = await openValue<ApiRequest>(text, key)
@@ -183,42 +212,27 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
     })()
   })
 
-  return new Promise<SyncServer>((resolve, reject) => {
-    let attempt = 0
-    const tryListen = (candidate: number): void => {
-      const onError = (error: { code?: string }): void => {
-        if (error.code === 'EADDRINUSE' && attempt < 5) {
-          attempt += 1
-          tryListen(candidate + 1)
-          return
+  return listenWithFallback(server, port).then((actual) => {
+    // 清理超时未完成的半截上传与过期锁
+    const timer = window.setInterval(() => {
+      sweepApiState(pending, locks, Date.now())
+      pairSessions.prune()
+      pairRateLimit.prune()
+      replayCache.prune()
+    }, 60_000)
+    return {
+      port: actual,
+      raw: server,
+      close: () => {
+        window.clearInterval(timer)
+        try {
+          ;(server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.()
+          server.close()
+        } catch {
+          /* 已关闭 */
         }
-        reject(new Error(error.code ? `listen-failed: ${error.code}` : 'listen-failed'))
-      }
-      server.once('error', onError)
-      server.listen(candidate, '0.0.0.0', () => {
-        server.removeListener('error', onError)
-        const address = server.address()
-        const actual = address && typeof address === 'object' ? address.port : candidate
-        // 清理超时未完成的半截上传与过期锁
-        const timer = window.setInterval(() => {
-          sweepApiState(pending, locks, Date.now())
-        }, 60_000)
-        resolve({
-          port: actual,
-          raw: server,
-          close: () => {
-            window.clearInterval(timer)
-            try {
-              ;(server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.()
-              server.close()
-            } catch {
-              /* 已关闭 */
-            }
-          },
-        })
-      })
-    }
-    tryListen(port)
+      },
+    } satisfies SyncServer
   })
 }
 

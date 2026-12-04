@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { buildPairingLink, checkPairing, normalizePayload, parsePairingLink } from '../src/core/pairing'
 
 const payload = {
-  v: 1,
+  v: 2,
   address: '192.168.1.5:8747',
   code: '123456',
   deviceId: 'desk-1',
@@ -30,10 +30,16 @@ describe('pairing link', () => {
     expect(normalizePayload({ ...payload, address: '192.168.1.5' })).toBeNull()
   })
 
+  it('rejects a malformed QR secret instead of downgrading to the code', () => {
+    expect(normalizePayload({ ...payload, secret: 'not-base64' })).toBeNull()
+    const secret = btoa(String.fromCharCode(...new Uint8Array(32).fill(1)))
+    expect(normalizePayload({ ...payload, secret })?.secret).toBe(secret)
+  })
+
   it('checks expiry, self and protocol', () => {
     expect(checkPairing(payload, { now: 1_700_000_000_000, selfDeviceId: 'phone' })).toBe('ok')
     expect(checkPairing(payload, { now: 1_900_000_000_000, selfDeviceId: 'phone' })).toBe('expired')
     expect(checkPairing(payload, { now: 1_700_000_000_000, selfDeviceId: 'desk-1' })).toBe('self')
-    expect(checkPairing({ ...payload, v: 2 }, { now: 1_700_000_000_000, selfDeviceId: 'phone' })).toBe('version')
+    expect(checkPairing({ ...payload, v: 1 }, { now: 1_700_000_000_000, selfDeviceId: 'phone' })).toBe('version')
   })
 })

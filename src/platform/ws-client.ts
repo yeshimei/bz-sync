@@ -4,11 +4,20 @@
  * 和 HTTP 客户端共享 BasePeerClient 的全部方法，只把「一问一答」换成帧。
  * 断线自动重连，重连后未完成的调用会明确失败，不会悄悄挂住。
  */
-import { keyFromPairCode, keyFromToken, openValue, sealValue } from '../core/crypto'
+import { keyFromToken, openValue, randomHex, sealValue } from '../core/crypto'
+import {
+  createPairKeyPair,
+  derivePairSecret,
+  makePairProof,
+  pairAuthKeyForCode,
+  pairAuthKeyForSecret,
+  pairSessionKey,
+  pairTranscript,
+} from '../core/pair-crypto'
 import { sha256 } from '../core/hash'
 import { utf8Encode } from '../core/bytes'
-import { CHUNK_BYTES, type Manifest, type Platform } from '../core/types'
-import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame } from '../core/ws-protocol'
+import { type Manifest, type Platform } from '../core/types'
+import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame, type WsPair } from '../core/ws-protocol'
 import {
   BasePeerClient,
   SyncHttpError,
@@ -25,12 +34,15 @@ export interface WsClientOptions extends BaseClientOptions {
 export interface WsPairOptions {
   address: string
   code: string
+  /** 二维码里的高熵秘密；有它时不再用六位码 */
+  secret?: string
   deviceId: string
   deviceName: string
   platform: Platform
   encryption: boolean
   path?: string
   timeoutMs?: number
+  expectedDeviceId?: string
 }
 
 function wsEndpoint(address: string, path: string): string {
@@ -153,6 +165,13 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.connectReject = null
     if (reject) reject(new SyncHttpError(code))
     this.rejectAllCalls(code)
+    const socket = this.socket
+    this.socket = null
+    try {
+      socket?.close()
+    } catch {
+      /* 已断开 */
+    }
   }
 
   private rejectAllCalls(code: string): void {
@@ -211,6 +230,8 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     const key = this.opts.encryption ? keyFromToken(this.opts.token) : null
     const body = await sealValue(payload, key)
     const id = `w${++this.seq}`
+    const nonce = randomHex(16)
+    const ts = Date.now()
     const timeout = this.opts.timeoutMs ?? 30_000
 
     return new Promise<T>((resolve, reject) => {
@@ -225,7 +246,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         timer,
       })
       try {
-        socket.send(encodeWsFrame({ t: 'req', id, body }))
+        socket.send(encodeWsFrame({ t: 'req', id, nonce, ts, body }))
       } catch {
         this.pendingCalls.delete(id)
         clearTimeout(timer)
@@ -238,7 +259,13 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.closedByUser = true
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
+    if (this.connectTimer) clearTimeout(this.connectTimer)
+    this.connectTimer = null
     this.authed = false
+    const reject = this.connectReject
+    this.connectResolve = null
+    this.connectReject = null
+    if (reject) reject(new SyncHttpError('closed'))
     this.rejectAllCalls('closed')
     try {
       this.socket?.close()
@@ -246,6 +273,10 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
       /* 已断开 */
     }
     this.socket = null
+  }
+
+  get connected(): boolean {
+    return this.authed && this.socket?.readyState === 1
   }
 }
 
@@ -257,7 +288,7 @@ export interface WsPairResult {
   platform: Platform
 }
 
-/** 经 WebSocket 配对：二维码/六位码只在这一个明文帧里出现，响应用码派生密钥加密。 */
+/** 经 WebSocket 配对：先取临时 ECDH 公钥，再用六位码/二维码秘密做 HMAC 证明。 */
 export async function pairWithPeerWs(opts: WsPairOptions): Promise<WsPairResult> {
   const timeout = opts.timeoutMs ?? 15_000
   const url = wsEndpoint(opts.address, opts.path ?? WS_PATH)
@@ -267,6 +298,7 @@ export async function pairWithPeerWs(opts: WsPairOptions): Promise<WsPairResult>
     let settled = false
     let socket: WebSocket | null = null
     let timer: ReturnType<typeof setTimeout> | null = null
+    let sessionKey: Uint8Array | null = null
     const finish = (error: Error | null, value?: WsPairResult): void => {
       if (settled) return
       settled = true
@@ -292,50 +324,98 @@ export async function pairWithPeerWs(opts: WsPairOptions): Promise<WsPairResult>
     }
 
     socket.onopen = () => {
-      socket?.send(
-        encodeWsFrame({
-          t: 'pair',
-          id,
-          code: opts.code,
-          deviceId: opts.deviceId,
-          deviceName: opts.deviceName,
-          platform: opts.platform,
-          enc: opts.encryption,
-        }),
-      )
+      socket?.send(encodeWsFrame({ t: 'pair-hello', id }))
     }
 
     socket.onmessage = (event: MessageEvent) => {
       const frame = parseWsFrame(String(event.data))
-      if (!frame || frame.t !== 'pair' || frame.id !== id || !('ok' in frame)) return
-      if (!frame.ok) {
-        finish(new SyncHttpError(frame.error || 'pair-rejected'))
+      if (!frame || !('id' in frame) || frame.id !== id) return
+
+      if (frame.t === 'pair-hello') {
+        if (!('ok' in frame)) return
+        if (!frame.ok) {
+          finish(new SyncHttpError(frame.error || 'pair-hello-failed'))
+          return
+        }
+        if (frame.protocol !== 2) {
+          finish(new SyncHttpError('pair-protocol-mismatch'))
+          return
+        }
+        if (opts.expectedDeviceId && frame.deviceId !== opts.expectedDeviceId) {
+          finish(new SyncHttpError('pair-device-mismatch'))
+          return
+        }
+        void (async () => {
+          try {
+            const authMode: 'code' | 'qr' = opts.secret ? 'qr' : 'code'
+            const authKey = authMode === 'qr'
+              ? await pairAuthKeyForSecret(opts.secret!)
+              : await pairAuthKeyForCode(opts.code)
+            const keys = await createPairKeyPair()
+            const transcript = pairTranscript({
+              pairId: frame.pairId,
+              salt: frame.salt,
+              serverPublicKey: frame.publicKey,
+              clientPublicKey: keys.publicKey,
+              authMode,
+            })
+            const shared = await derivePairSecret(keys.privateKey, frame.publicKey)
+            sessionKey = await pairSessionKey(shared, transcript)
+            const request: WsPair = {
+              t: 'pair',
+              op: 'pair',
+              id,
+              pairId: frame.pairId,
+              publicKey: keys.publicKey,
+              proof: await makePairProof(authKey, transcript),
+              authMode,
+              deviceId: opts.deviceId,
+              deviceName: opts.deviceName,
+              platform: opts.platform,
+              enc: opts.encryption,
+            }
+            socket?.send(encodeWsFrame(request))
+          } catch (error) {
+            finish(error instanceof Error ? error : new SyncHttpError('pair-failed'))
+          }
+        })()
         return
       }
-      const key = opts.encryption ? keyFromPairCode(opts.code) : null
-      void openValue<{
-        ok: boolean
-        token: string
-        peerId: string
-        deviceId: string
-        deviceName: string
-        platform: Platform
-      }>(frame.body, key).then(
-        (parsed) => {
-          if (!parsed.ok || !parsed.token) {
-            finish(new SyncHttpError('pair-rejected'))
-            return
-          }
-          finish(null, {
-            token: parsed.token,
-            peerId: parsed.peerId,
-            deviceId: parsed.deviceId,
-            deviceName: parsed.deviceName,
-            platform: parsed.platform,
-          })
-        },
-        () => finish(new SyncHttpError('bad-envelope')),
-      )
+
+      if (frame.t === 'pair') {
+        if (!('ok' in frame)) return
+        if (!frame.ok) {
+          finish(new SyncHttpError(frame.error || 'pair-rejected'))
+          return
+        }
+        if (!sessionKey) {
+          finish(new SyncHttpError('bad-pair-state'))
+          return
+        }
+        void openValue<{
+          ok: boolean
+          token: string
+          peerId: string
+          deviceId: string
+          deviceName: string
+          platform: Platform
+        }>(frame.body, sessionKey).then(
+          (parsed) => {
+            if (!parsed.ok || !parsed.token) {
+              finish(new SyncHttpError('pair-rejected'))
+              return
+            }
+            finish(null, {
+              token: parsed.token,
+              peerId: parsed.peerId,
+              deviceId: parsed.deviceId,
+              deviceName: parsed.deviceName,
+              platform: parsed.platform,
+            })
+          },
+          () => finish(new SyncHttpError('bad-envelope')),
+        )
+      }
     }
 
     socket.onerror = () => finish(new SyncHttpError('network'))
@@ -388,11 +468,6 @@ export async function helloPeerWs(opts: {
     socket.onerror = () => finish(new SyncHttpError('network'))
     socket.onclose = () => finish(new SyncHttpError('closed'))
   })
-}
-
-/** 供引擎/设置页统一选择传输；HTTP 仍作为兜底保留。 */
-export function makeWsClient(opts: WsClientOptions): WsPeerClient {
-  return new WsPeerClient(opts)
 }
 
 export type { Manifest, CommitPayload, WsFrame }

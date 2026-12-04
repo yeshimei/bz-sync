@@ -13,13 +13,19 @@ import {
 
 import { emptyState } from './core/state'
 import { newDeviceId, normalizeSettings, defaultSettings, DEFAULT_PORT } from './core/settings'
-import { randomHex, sixDigitCode } from './core/crypto'
+import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
+import { toBase64 } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
+import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { startSyncServer, lanAddresses, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { PairSessionStore } from './platform/pair-session'
+import { PairRateLimiter } from './platform/pair-rate-limit'
+import { ReplayCache } from './platform/replay-cache'
+import { SyncLock } from './platform/sync-lock'
 import { pairWithPeer } from './platform/client'
-import { pairWithPeerWs } from './platform/ws-client'
+import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
 import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
 import { PairQrModal } from './ui/pair-qr'
@@ -49,7 +55,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private store!: PluginStore
   private port!: VaultPort
   private statusBarEl: HTMLElement | null = null
-  private pairCode: { code: string; expiresAt: number } | null = null
+  private pairCode: { code: string; expiresAt: number; secret?: string } | null = null
+  private readonly pairSessions = new PairSessionStore()
+  private readonly pairRateLimit = new PairRateLimiter()
+  private readonly replayCache = new ReplayCache()
+  private readonly syncLock = new SyncLock()
+  private readonly fileCache = new Map<string, { mtime: number; size: number; hash: string; bytes: Uint8Array }>()
+  private fileCacheBytes = 0
   private engineReady = false
   private starting = false
   private lang: Lang = 'zh'
@@ -92,6 +104,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       platform: this.isMobile ? 'mobile' : 'desktop',
       deviceName: () => this.settings.deviceName,
       notify: (message, timeout) => new Notice(message, timeout),
+      translate: (key, vars) => this.t(key as I18nKey, vars),
+      createWsClient: (opts) => new WsPeerClient(opts),
       notifyConflicts: (count) => this.notify(this.t('toast.conflict', { n: count }), 6000),
       reloadPlugin: async (id) => {
         const plugins = (this.app as unknown as { plugins: { disablePlugin(id: string): Promise<void>; enablePlugin(id: string): Promise<void> } }).plugins
@@ -290,7 +304,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const reports = await this.engine.syncAll(true)
     const failed = reports.find((report) => report.error)
     if (failed?.error) {
-      this.notify(this.t('toast.syncFailed', { e: failed.error }), 7000)
+      this.notify(this.syncErrorText(failed.error), 7000)
     } else if (reports.length > 0) {
       this.notify(this.t('toast.syncDone'))
     }
@@ -299,9 +313,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   async syncPeer(id: string): Promise<void> {
     const report = await this.engine.syncPeer(id, true)
-    if (report.error) this.notify(this.t('toast.syncFailed', { e: report.error }), 7000)
+    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
     else this.notify(this.t('toast.syncDone'))
     this.updateStatus()
+  }
+
+  private syncErrorText(code: string): string {
+    if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
+    return this.t('toast.syncFailed', { e: code })
   }
 
   async addPeer(peer: PeerConfig): Promise<void> {
@@ -324,13 +343,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   // ───────────────────────────── 服务与配对 ─────────────────────────────
 
-  ensurePairCode(): { code: string; expiresAt: number } {
+  ensurePairCode(): { code: string; expiresAt: number; secret?: string } {
     if (!this.pairCode || Date.now() > this.pairCode.expiresAt) return this.refreshPairCode()
     return this.pairCode
   }
 
-  refreshPairCode(): { code: string; expiresAt: number } {
-    this.pairCode = { code: sixDigitCode(), expiresAt: Date.now() + 10 * 60_000 }
+  refreshPairCode(): { code: string; expiresAt: number; secret?: string } {
+    this.pairCode = {
+      code: sixDigitCode(),
+      secret: toBase64(randomBytes(32)),
+      expiresAt: Date.now() + 10 * 60_000,
+    }
     return this.pairCode
   }
 
@@ -345,13 +368,59 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return list.map((ip) => `${ip}:${port}`)
   }
 
+  private cleanVaultPath(path: string): string {
+    const clean = normalizeVaultPath(path)
+    if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    return clean
+  }
+
+  private async readVaultFile(path: string): Promise<Uint8Array> {
+    return this.port.read(this.cleanVaultPath(path))
+  }
+
+  /** file-get 每个分块都会来读，按 mtime/size 缓存整文件，避免读放大。 */
+  private async readVaultFileCached(path: string): Promise<{ bytes: Uint8Array; hash: string }> {
+    const clean = this.cleanVaultPath(path)
+    const stat = await this.port.stat(clean)
+    if (!stat) throw new Error('file-not-found')
+    const hit = this.fileCache.get(clean)
+    if (hit && hit.mtime === stat.mtime && hit.size === stat.size) return hit
+    const bytes = await this.port.read(clean)
+    const result = { mtime: stat.mtime, size: stat.size, hash: sha256(bytes), bytes }
+    if (bytes.length <= 8 * 1024 * 1024) {
+      const previous = this.fileCache.get(clean)
+      if (previous) this.fileCacheBytes -= previous.bytes.length
+      this.fileCache.delete(clean)
+      this.fileCache.set(clean, result)
+      this.fileCacheBytes += bytes.length
+      while (this.fileCacheBytes > 32 * 1024 * 1024 && this.fileCache.size > 1) {
+        const oldest = [...this.fileCache.keys()][0]
+        if (oldest === undefined) break
+        const removed = this.fileCache.get(oldest)
+        this.fileCache.delete(oldest)
+        this.fileCacheBytes -= removed?.bytes.length ?? 0
+      }
+    }
+    return result
+  }
+
+  private invalidateVaultFile(path: string): void {
+    const cached = this.fileCache.get(path)
+    if (!cached) return
+    this.fileCacheBytes -= cached.bytes.length
+    this.fileCache.delete(path)
+  }
+
   /** 二维码/深链内容：地址 + 一次性六位码 + 本机身份，十分钟内有效。 */
-  pairLink(): string {
+  pairLink(address?: string): string {
     const info = this.ensurePairCode()
     return buildPairingLink({
-      v: 1,
-      address: this.addresses()[0] ?? `127.0.0.1:${this.settings.port}`,
+      v: 2,
+      address: address ?? this.addresses()[0] ?? `127.0.0.1:${this.settings.port}`,
       code: info.code,
+      secret: info.secret,
       deviceId: this.state.deviceId,
       deviceName: this.settings.deviceName,
       platform: this.isMobile ? 'mobile' : 'desktop',
@@ -387,20 +456,24 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       paired = await pairWithPeerWs({
         address: payload.address,
         code: payload.code,
+        secret: payload.secret,
         deviceId: this.state.deviceId,
         deviceName: this.settings.deviceName,
         platform,
         encryption: this.settings.encryption,
+        expectedDeviceId: payload.deviceId,
       })
     } catch {
       try {
         paired = await pairWithPeer({
           address: payload.address,
           code: payload.code,
+          secret: payload.secret,
           deviceId: this.state.deviceId,
           deviceName: this.settings.deviceName,
           platform,
           encryption: this.settings.encryption,
+          expectedDeviceId: payload.deviceId,
           http: async (req) => {
             const res = await requestUrl({
               url: req.url,
@@ -491,15 +564,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         platform: this.isMobile ? 'mobile' : 'desktop',
         encryption: this.settings.encryption,
         getManifest: () => this.engine.manifest(),
-        readFile: async (path) => {
-          const clean = normalizeVaultPath(path)
-          if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
-            throw new Error('path-not-syncable')
-          }
-          return this.port.read(clean)
+        readFile: (path) => this.readVaultFile(path),
+        readFileCached: (path) => this.readVaultFileCached(path),
+        writeFile: async (path, bytes) => {
+          await this.engine.applyIncomingFile(path, bytes)
+          this.invalidateVaultFile(normalizeVaultPath(path))
         },
-        writeFile: (path, bytes) => this.engine.applyIncomingFile(path, bytes),
-        deleteFile: (path) => this.engine.applyIncomingDelete(path),
+        deleteFile: async (path) => {
+          await this.engine.applyIncomingDelete(path)
+          this.invalidateVaultFile(normalizeVaultPath(path))
+        },
         getData: async (collection, ids) => this.engine.incomingData(collection, ids),
         putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
         commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
@@ -526,12 +600,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         findPeerByKey: (key, encrypted) => {
           for (const peer of this.settings.peers) {
             const expected = encrypted ? keyIdOf(peer.token) : peer.token
-            if (expected === key) return { id: peer.id, token: peer.token }
+            if (timingSafeEqual(expected, key)) return { id: peer.id, token: peer.token }
           }
           return null
         },
-        acquireLock: () => true,
-        releaseLock: () => undefined,
+        pairSessions: this.pairSessions,
+        pairRateLimit: this.pairRateLimit,
+        replayCache: this.replayCache,
+        syncLock: this.syncLock,
+        checkReplay: (peerId, nonce, timestamp) => this.replayCache.accept(peerId, nonce, timestamp),
+        maxUploadBytes: () => this.settings.maxFileMB * 1024 * 1024,
         log: (message) => console.debug(`[bz sync] ${message}`),
       }
       const server = await startSyncServer(deps, this.settings.port || DEFAULT_PORT)
@@ -594,11 +672,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private onDiscovered(peer: DiscoveredPeer): void {
     this.discovered.set(peer.deviceId, peer)
     const known = this.settings.peers.find((item) => item.id === peer.deviceId)
-    if (known && known.address !== peer.address) {
+    if (!known) return
+    // 已配对地址是可信来源，UDP 只做“发现”，不能改写它，否则广播可被伪造。
+    let changed = false
+    if (!known.address) {
       known.address = peer.address
-      known.lastSeenAt = peer.lastSeenAt
-      void this.saveSettings().then(() => this.updateStatus())
+      changed = true
     }
+    known.lastSeenAt = peer.lastSeenAt
+    if (changed) void this.saveSettings().then(() => this.updateStatus())
   }
 
   /** 最近 15 秒内还在广播、且不是自己的设备。 */

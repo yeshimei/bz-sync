@@ -17,10 +17,10 @@ export interface SyncHost {
   serverError?: string
   saveSettings(): Promise<void>
   restartServer(): Promise<void>
-  ensurePairCode(): { code: string; expiresAt: number }
-  refreshPairCode(): { code: string; expiresAt: number }
+  ensurePairCode(): { code: string; expiresAt: number; secret?: string }
+  refreshPairCode(): { code: string; expiresAt: number; secret?: string }
   addresses(): string[]
-  pairLink(): string
+  pairLink(address?: string): string
   showPairQr(): void
   discoveredPeers(): DiscoveredPeer[]
   addPeer(peer: PeerConfig): Promise<void>

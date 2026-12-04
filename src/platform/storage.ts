@@ -83,6 +83,25 @@ export class PluginStore {
   async writeJson(name: string, value: unknown): Promise<void> {
     await this.writeText(name, JSON.stringify(value))
   }
+
+  /** 先写临时文件再改名，避免进程中断留下半截 JSON。 */
+  async writeJsonAtomic(name: string, value: unknown): Promise<void> {
+    const target = this.pathOf(name)
+    const temp = `${target}.tmp-${randomHex(4)}`
+    await this.port.mkdir(parentDir(target))
+    await this.port.write(temp, utf8Encode(JSON.stringify(value)))
+    try {
+      await this.port.rename(temp, target)
+    } catch {
+      try {
+        await this.port.remove(temp)
+      } catch {
+        /* 临时文件可能已被 rename 掉 */
+      }
+      // 某些平台的 rename 不能覆盖已有文件，退回直写，至少不丢新数据
+      await this.port.write(target, utf8Encode(JSON.stringify(value)))
+    }
+  }
 }
 
 /** 基线内容库：内容按 SHA-256 寻址，天然去重；只存文本/记录，不存大二进制 */
@@ -273,10 +292,12 @@ export class VersionStore {
   private index: Record<string, VersionEntry[]> = {}
   private loaded = false
   private readonly perPath: number
+  private readonly maxBytes: number
 
-  constructor(store: PluginStore, perPath = 20) {
+  constructor(store: PluginStore, perPath = 20, maxBytes = 100 * 1024 * 1024) {
     this.store = store
     this.perPath = perPath
+    this.maxBytes = maxBytes
   }
 
   async load(): Promise<void> {
@@ -295,18 +316,45 @@ export class VersionStore {
   async record(entry: VersionEntry): Promise<void> {
     await this.load()
     const items = this.index[entry.path] ?? []
-    if (items.length > 0 && items[items.length - 1]!.hash === entry.hash) return
+    if (items.length > 0 && items[items.length - 1]!.hash === entry.hash && entry.source !== 'delete') return
     items.push(entry)
     while (items.length > this.perPath) items.shift()
     this.index[entry.path] = items
-    await this.store.writeJson('versions/index.json', this.index)
+    this.enforceQuota()
+    await this.store.writeJsonAtomic('versions/index.json', this.index)
+  }
+
+  private enforceQuota(): void {
+    let total = 0
+    for (const items of Object.values(this.index)) {
+      for (const item of items) total += item.size
+    }
+    while (total > this.maxBytes) {
+      let oldestPath = ''
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [path, items] of Object.entries(this.index)) {
+        for (const item of items) {
+          if (item.at < oldestAt) {
+            oldestAt = item.at
+            oldestPath = path
+          }
+        }
+      }
+      const items = this.index[oldestPath]
+      if (!items?.length) break
+      const removed = items.shift()
+      total -= removed?.size ?? 0
+      if (!items.length) delete this.index[oldestPath]
+      // 单个文件就超过总配额时保留最新一条，避免历史为空
+      if (total > this.maxBytes && Object.values(this.index).every((list) => list.length <= 1)) break
+    }
   }
 
   async removePath(path: string): Promise<void> {
     await this.load()
     if (!this.index[path]) return
     delete this.index[path]
-    await this.store.writeJson('versions/index.json', this.index)
+    await this.store.writeJsonAtomic('versions/index.json', this.index)
   }
 
   /** 版本内容也要进 blob gc 的保留集，否则重启后被清掉。 */

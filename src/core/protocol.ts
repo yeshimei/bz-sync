@@ -13,9 +13,29 @@ export interface HelloResponse {
   hasServer: true
 }
 
+export interface PairHelloRequest {
+  op: 'pair-hello'
+  protocol: 2
+}
+
+export interface PairHelloResponse {
+  ok: true
+  protocol: 2
+  pairId: string
+  publicKey: string
+  salt: string
+  expiresAt: number
+  deviceId: string
+  deviceName: string
+  platform: 'desktop' | 'mobile'
+}
+
 export interface PairRequest {
   op: 'pair'
-  code: string
+  pairId: string
+  publicKey: string
+  proof: string
+  authMode: 'code' | 'qr'
   deviceId: string
   deviceName: string
   platform: 'desktop' | 'mobile'
@@ -108,6 +128,7 @@ export interface ErrorResponse {
 
 export type ApiRequest =
   | { op: 'hello'; protocol: 1 }
+  | PairHelloRequest
   | PairRequest
   | { op: 'state' }
   | FileGetRequest
