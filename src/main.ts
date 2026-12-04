@@ -1,0 +1,744 @@
+/**
+ * bz sync 插件入口：把 Obsidian 的事件、设置、界面和同步引擎接起来。
+ * 引擎与 UI 都不依赖 Obsidian 的具体实现，平台差异只在这一层和 platform/ 里。
+ */
+import {
+  Notice,
+  Platform,
+  Plugin,
+  TFile,
+  moment,
+  requestUrl,
+} from 'obsidian'
+
+import { emptyState } from './core/state'
+import { newDeviceId, normalizeSettings, defaultSettings, DEFAULT_PORT } from './core/settings'
+import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
+import { toBase64 } from './core/bytes'
+import { normalizeVaultPath, shouldIgnore } from './core/path'
+import { sha256 } from './core/hash'
+import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
+import { SyncEngine } from './core/engine'
+import { startSyncServer, lanAddresses, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { PairSessionStore } from './platform/pair-session'
+import { PairRateLimiter } from './platform/pair-rate-limit'
+import { ReplayCache } from './platform/replay-cache'
+import { SyncLock } from './platform/sync-lock'
+import { pairWithPeer } from './platform/client'
+import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
+import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
+import type { DiscoveredPeer } from './platform/discovery'
+import { PairQrModal } from './ui/pair-qr'
+import { VersionsModal } from './ui/versions'
+import { PluginStore } from './platform/storage'
+import { VaultPort } from './platform/vault-port'
+import { createT, type I18nKey, type Lang } from './i18n/strings'
+import { SyncCenterModal } from './ui/center'
+import { ConflictCenterModal, ResolverModal } from './ui/conflicts'
+import { LogModal } from './ui/log'
+import { SyncSettingTab } from './ui/settings-tab'
+import type { SyncHost } from './ui/host'
+
+export default class BzSyncPlugin extends Plugin implements SyncHost {
+  override settings: Settings = defaultSettings()
+  engine!: SyncEngine
+  state!: SyncState
+  t!: (key: I18nKey, vars?: Record<string, string | number>) => string
+  isMobile = Platform.isMobile
+  version = '0.1.0'
+  server: SyncServer | null = null
+  wsServer: { port: number; close(): void } | null = null
+  serverError: string | undefined
+
+  private discovery: { close(): void } | null = null
+  private discovered = new Map<string, DiscoveredPeer>()
+  private store!: PluginStore
+  private port!: VaultPort
+  private statusBarEl: HTMLElement | null = null
+  private pairCode: { code: string; expiresAt: number; secret?: string } | null = null
+  private readonly pairSessions = new PairSessionStore()
+  private readonly pairRateLimit = new PairRateLimiter()
+  private readonly replayCache = new ReplayCache()
+  private readonly syncLock = new SyncLock()
+  private readonly fileCache = new Map<string, { mtime: number; size: number; hash: string; bytes: Uint8Array }>()
+  private fileCacheBytes = 0
+  private engineReady = false
+  private starting = false
+  private lang: Lang = 'zh'
+
+  override async onload(): Promise<void> {
+    await this.loadSettings()
+    this.version = this.manifest.version
+    this.lang = moment.locale().toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    this.t = createT(this.lang)
+    this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
+      void this.handlePairParams(params)
+    })
+
+    const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
+    this.port = new VaultPort(this.app)
+    this.store = new PluginStore(this.port, `${dir}/.store`)
+    const saved = await this.store.readJson<SyncState | null>('state.json', null)
+    this.state = saved && saved.deviceId ? saved : emptyState(newDeviceId())
+    if (!saved || !saved.deviceId) await this.saveState()
+
+    this.engine = new SyncEngine({
+      port: this.port,
+      store: this.store,
+      configDir: this.app.vault.configDir,
+      settings: () => this.settings,
+      state: this.state,
+      saveState: () => this.saveState(),
+      saveSettings: () => this.saveSettings(),
+      http: async (req) => {
+        const res = await requestUrl({
+          url: req.url,
+          method: 'POST',
+          headers: req.headers,
+          body: req.body,
+          throw: false,
+        })
+        return { status: res.status, text: res.text }
+      },
+      isMobile: this.isMobile,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      deviceName: () => this.settings.deviceName,
+      notify: (message, timeout) => new Notice(message, timeout),
+      translate: (key, vars) => this.t(key as I18nKey, vars),
+      createWsClient: (opts) => new WsPeerClient(opts),
+      notifyConflicts: (count) => this.notify(this.t('toast.conflict', { n: count }), 6000),
+      reloadPlugin: async (id) => {
+        const plugins = (this.app as unknown as { plugins: { disablePlugin(id: string): Promise<void>; enablePlugin(id: string): Promise<void> } }).plugins
+        if (!plugins) return
+        await plugins.disablePlugin(id)
+        await plugins.enablePlugin(id)
+      },
+      onStatus: () => this.updateStatus(),
+      log: (message) => console.debug(`[bz sync] ${message}`),
+    })
+
+    this.setupStatusBar()
+    this.setupRibbon()
+    this.setupCommands()
+    this.setupVaultEvents()
+    this.addSettingTab(new SyncSettingTab(this, this))
+
+    this.app.workspace.onLayoutReady(() => {
+      void this.initEngine()
+    })
+
+    this.registerDomEvent(window, 'online', () => {
+      if (this.settings.autoSync) void this.engine.syncAll(false)
+    })
+  }
+
+  override onunload(): void {
+    this.engine?.dispose()
+    this.stopServer()
+  }
+
+  private async initEngine(): Promise<void> {
+    if (this.engineReady) return
+    this.engineReady = true
+    try {
+      await this.engine.init()
+    } catch (error) {
+      console.error('[bz sync] engine init failed', error)
+      this.notify(`bz sync: ${String(error)}`, 8000)
+    }
+    await this.restartServer()
+    this.updateStatus()
+    if (this.settings.autoSync) this.engine.scheduleSync(3000)
+  }
+
+  // ───────────────────────────── 设置与状态 ─────────────────────────────
+
+  private async loadSettings(): Promise<void> {
+    const raw = (await this.loadData()) as { settings?: unknown } | Settings | null
+    const candidate = raw && typeof raw === 'object' && 'settings' in raw ? (raw as { settings: unknown }).settings : raw
+    const fallbackName = this.isMobile ? '我的手机' : '我的电脑'
+    this.settings = normalizeSettings(candidate, fallbackName)
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData({ version: 1, settings: this.settings })
+    this.updateStatus()
+  }
+
+  private async saveState(): Promise<void> {
+    await this.store.writeJson('state.json', this.state)
+  }
+
+  private updateStatus(): void {
+    if (!this.statusBarEl) return
+    const t = this.t
+    this.statusBarEl.toggleClass('bz-sync-hidden', !this.settings.showStatusBar)
+    if (!this.settings.showStatusBar) return
+    const status = this.engine?.status()
+    if (!status) {
+      this.statusBarEl.setText(t('app.status.ready'))
+      return
+    }
+    if (status.syncing) {
+      this.statusBarEl.setText(t('app.status.syncing'))
+      this.statusBarEl.removeClass('mod-error')
+      return
+    }
+    if (status.conflicts > 0) {
+      this.statusBarEl.setText(t('app.status.conflicts', { n: status.conflicts }))
+      this.statusBarEl.addClass('bz-sync-has-conflicts')
+    } else {
+      this.statusBarEl.removeClass('bz-sync-has-conflicts')
+      if (!this.settings.serverEnabled && this.settings.peers.length === 0) {
+        this.statusBarEl.setText(t('app.status.off'))
+      } else {
+        this.statusBarEl.setText(t('app.status.ready'))
+      }
+    }
+    this.statusBarEl.toggleClass('mod-error', Boolean(status.lastError))
+  }
+
+  private setupStatusBar(): void {
+    this.statusBarEl = this.addStatusBarItem()
+    this.statusBarEl.addClass('bz-sync-status')
+    this.statusBarEl.setText(this.t('app.status.ready'))
+    this.registerDomEvent(this.statusBarEl, 'click', () => this.openCenter())
+    this.registerDomEvent(this.statusBarEl, 'contextmenu', (event) => {
+      event.preventDefault()
+      this.openCenter()
+    })
+  }
+
+  private setupRibbon(): void {
+    this.addRibbonIcon('refresh-cw', this.t('app.name'), () => this.openCenter())
+  }
+
+  private setupCommands(): void {
+    this.addCommand({
+      id: 'open-center',
+      name: this.t('app.cmd.center'),
+      callback: () => this.openCenter(),
+    })
+    this.addCommand({
+      id: 'sync-now',
+      name: this.t('app.cmd.sync'),
+      callback: () => void this.syncAll(),
+    })
+    this.addCommand({
+      id: 'open-conflicts',
+      name: this.t('app.cmd.conflicts'),
+      callback: () => this.openConflicts(),
+    })
+    this.addCommand({
+      id: 'open-ledger',
+      name: this.t('app.cmd.logs'),
+      callback: () => this.openLogs(),
+    })
+    this.addCommand({
+      id: 'undo-last',
+      name: this.t('app.cmd.undo'),
+      callback: () => void this.undoLast(),
+    })
+    this.addCommand({
+      id: 'rescan',
+      name: this.t('settings.maint.rescan'),
+      callback: () => void this.rescan(),
+    })
+  }
+
+  private setupVaultEvents(): void {
+    this.registerEvent(
+      this.app.vault.on('create', (file) => {
+        if (file instanceof TFile) this.engine?.noteChange('create', file.path)
+      }),
+    )
+    this.registerEvent(
+      this.app.vault.on('modify', (file) => {
+        if (file instanceof TFile) this.engine?.noteChange('modify', file.path)
+      }),
+    )
+    this.registerEvent(
+      this.app.vault.on('delete', (file) => {
+        if (file instanceof TFile) this.engine?.noteChange('delete', file.path)
+      }),
+    )
+    this.registerEvent(
+      this.app.vault.on('rename', (file, oldPath) => {
+        if (file instanceof TFile) this.engine?.noteChange('rename', file.path, oldPath)
+      }),
+    )
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, file) => {
+        if (!(file instanceof TFile)) return
+        menu.addItem((item) =>
+          item
+            .setTitle(this.t('versions.menu'))
+            .setIcon('history')
+            .onClick(() => this.openVersions(file.path)),
+        )
+      }),
+    )
+  }
+
+  async rescan(): Promise<void> {
+    await this.engine.scanAll()
+    this.notify(this.t('toast.rescanDone'))
+    this.updateStatus()
+  }
+
+  private async undoLast(): Promise<void> {
+    const entries = await this.engine.undo.list()
+    const last = entries[0]
+    if (!last) {
+      this.notify(this.t('toast.undoEmpty'))
+      return
+    }
+    const ok = await this.engine.undoEntry(last.id)
+    if (ok) this.notify(this.t('toast.undone', { path: last.path }))
+    else this.notify(this.t('toast.undoMissing'))
+  }
+
+  // ───────────────────────────── 同步调度 ─────────────────────────────
+
+  async syncAll(): Promise<void> {
+    const reports = await this.engine.syncAll(true)
+    const failed = reports.find((report) => report.error)
+    if (failed?.error) {
+      this.notify(this.syncErrorText(failed.error), 7000)
+    } else if (reports.length > 0) {
+      this.notify(this.t('toast.syncDone'))
+    }
+    this.updateStatus()
+  }
+
+  async syncPeer(id: string): Promise<void> {
+    const report = await this.engine.syncPeer(id, true)
+    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
+    else this.notify(this.t('toast.syncDone'))
+    this.updateStatus()
+  }
+
+  private syncErrorText(code: string): string {
+    if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
+    return this.t('toast.syncFailed', { e: code })
+  }
+
+  async addPeer(peer: PeerConfig): Promise<void> {
+    this.settings.peers = [...this.settings.peers.filter((item) => item.id !== peer.id), peer]
+    this.engine.resetPeerBase(peer.id)
+    await this.saveSettings()
+    await this.saveState()
+    this.updateStatus()
+    window.setTimeout(() => void this.engine.syncPeer(peer.id, true), 200)
+  }
+
+  async removePeer(id: string): Promise<void> {
+    this.settings.peers = this.settings.peers.filter((peer) => peer.id !== id)
+    delete this.state.peers[id]
+    await this.saveSettings()
+    await this.saveState()
+    this.notify(this.t('toast.removePeer'))
+    this.updateStatus()
+  }
+
+  // ───────────────────────────── 服务与配对 ─────────────────────────────
+
+  ensurePairCode(): { code: string; expiresAt: number; secret?: string } {
+    if (!this.pairCode || Date.now() > this.pairCode.expiresAt) return this.refreshPairCode()
+    return this.pairCode
+  }
+
+  refreshPairCode(): { code: string; expiresAt: number; secret?: string } {
+    this.pairCode = {
+      code: sixDigitCode(),
+      secret: toBase64(randomBytes(32)),
+      expiresAt: Date.now() + 10 * 60_000,
+    }
+    return this.pairCode
+  }
+
+  addresses(): string[] {
+    const os = this.nodeBuiltin('os') as {
+      networkInterfaces?: () => Record<string, Array<{ family: string; address: string; internal: boolean }> | undefined>
+    } | null
+    if (!os || typeof os.networkInterfaces !== 'function') return [`127.0.0.1:${this.server?.port ?? this.settings.port}`]
+    const port = this.server?.port ?? this.settings.port
+    const list = lanAddresses(() => os.networkInterfaces?.() ?? {})
+    if (list.length === 0) return [`127.0.0.1:${port}`]
+    return list.map((ip) => `${ip}:${port}`)
+  }
+
+  private cleanVaultPath(path: string): string {
+    const clean = normalizeVaultPath(path)
+    if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    return clean
+  }
+
+  private async readVaultFile(path: string): Promise<Uint8Array> {
+    return this.port.read(this.cleanVaultPath(path))
+  }
+
+  /** file-get 每个分块都会来读，按 mtime/size 缓存整文件，避免读放大。 */
+  private async readVaultFileCached(path: string): Promise<{ bytes: Uint8Array; hash: string }> {
+    const clean = this.cleanVaultPath(path)
+    const stat = await this.port.stat(clean)
+    if (!stat) throw new Error('file-not-found')
+    const hit = this.fileCache.get(clean)
+    if (hit && hit.mtime === stat.mtime && hit.size === stat.size) return hit
+    const bytes = await this.port.read(clean)
+    const result = { mtime: stat.mtime, size: stat.size, hash: sha256(bytes), bytes }
+    if (bytes.length <= 8 * 1024 * 1024) {
+      const previous = this.fileCache.get(clean)
+      if (previous) this.fileCacheBytes -= previous.bytes.length
+      this.fileCache.delete(clean)
+      this.fileCache.set(clean, result)
+      this.fileCacheBytes += bytes.length
+      while (this.fileCacheBytes > 32 * 1024 * 1024 && this.fileCache.size > 1) {
+        const oldest = [...this.fileCache.keys()][0]
+        if (oldest === undefined) break
+        const removed = this.fileCache.get(oldest)
+        this.fileCache.delete(oldest)
+        this.fileCacheBytes -= removed?.bytes.length ?? 0
+      }
+    }
+    return result
+  }
+
+  private invalidateVaultFile(path: string): void {
+    const cached = this.fileCache.get(path)
+    if (!cached) return
+    this.fileCacheBytes -= cached.bytes.length
+    this.fileCache.delete(path)
+  }
+
+  /** 二维码/深链内容：地址 + 一次性六位码 + 本机身份，十分钟内有效。 */
+  pairLink(address?: string): string {
+    const info = this.ensurePairCode()
+    return buildPairingLink({
+      v: 2,
+      address: address ?? this.addresses()[0] ?? `127.0.0.1:${this.settings.port}`,
+      code: info.code,
+      secret: info.secret,
+      deviceId: this.state.deviceId,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      expiresAt: info.expiresAt,
+    })
+  }
+
+  showPairQr(): void {
+    new PairQrModal(this).open()
+  }
+
+  /** 手机扫码跳回来时走这里：先校验，再按 WS → HTTP 的顺序配对。 */
+  private async handlePairParams(params: Record<string, string>): Promise<void> {
+    const payload = normalizePayload(params)
+    if (!payload) {
+      this.notify(this.t('pair.fail', { e: 'bad-link' }))
+      return
+    }
+    const check = checkPairing(payload, { now: Date.now(), selfDeviceId: this.state.deviceId })
+    if (check === 'self') {
+      this.notify(this.t('pair.self'))
+      return
+    }
+    if (check !== 'ok') {
+      this.notify(this.t('pair.expired'))
+      return
+    }
+
+    const platform = this.isMobile ? 'mobile' : 'desktop'
+    let paired: { token: string; peerId: string; deviceId: string; deviceName: string; platform: 'desktop' | 'mobile' }
+    let transport: 'ws' | 'http' = 'ws'
+    try {
+      paired = await pairWithPeerWs({
+        address: payload.address,
+        code: payload.code,
+        secret: payload.secret,
+        deviceId: this.state.deviceId,
+        deviceName: this.settings.deviceName,
+        platform,
+        encryption: this.settings.encryption,
+        expectedDeviceId: payload.deviceId,
+      })
+    } catch {
+      try {
+        paired = await pairWithPeer({
+          address: payload.address,
+          code: payload.code,
+          secret: payload.secret,
+          deviceId: this.state.deviceId,
+          deviceName: this.settings.deviceName,
+          platform,
+          encryption: this.settings.encryption,
+          expectedDeviceId: payload.deviceId,
+          http: async (req) => {
+            const res = await requestUrl({
+              url: req.url,
+              method: 'POST',
+              headers: req.headers,
+              body: req.body,
+              throw: false,
+            })
+            return { status: res.status, text: res.text }
+          },
+        })
+        transport = 'http'
+      } catch (error) {
+        const code = error instanceof Error ? error.message : String(error)
+        this.notify(this.t('pair.fail', { e: code }), 7000)
+        return
+      }
+    }
+
+    const existing = this.settings.peers.find((peer) => peer.id === payload.deviceId)
+    if (existing) {
+      existing.token = paired.token
+      existing.address = payload.address
+      existing.transport = transport
+      existing.hasServer = true
+      await this.saveSettings()
+      this.updateStatus()
+    } else {
+      await this.addPeer({
+        id: payload.deviceId,
+        name: payload.deviceName,
+        address: payload.address,
+        token: paired.token,
+        platform: payload.platform,
+        hasServer: true,
+        autoSync: true,
+        transport,
+      })
+    }
+    this.notify(this.t('pair.success', { name: payload.deviceName }))
+  }
+
+  private nodeBuiltin(name: string): unknown {
+    const req = (window as unknown as { require?: (id: string) => unknown }).require
+    if (typeof req !== 'function') return null
+    try {
+      return req(name)
+    } catch {
+      return null
+    }
+  }
+
+  private stopServer(): void {
+    if (this.discovery) {
+      this.discovery.close()
+      this.discovery = null
+    }
+    if (this.wsServer) {
+      this.wsServer.close()
+      this.wsServer = null
+    }
+    if (this.server) {
+      this.server.close()
+      this.server = null
+    }
+  }
+
+  async restartServer(): Promise<void> {
+    if (this.starting) return
+    this.stopServer()
+    this.serverError = undefined
+    if (!this.settings.serverEnabled || this.isMobile) {
+      this.updateStatus()
+      return
+    }
+    const http = this.nodeBuiltin('http')
+    if (!http) {
+      this.serverError = 'node-http-unavailable'
+      this.updateStatus()
+      return
+    }
+    this.starting = true
+    try {
+      const deps: ServerDeps = {
+        http,
+        deviceId: this.state.deviceId,
+        deviceName: () => this.settings.deviceName,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+        encryption: this.settings.encryption,
+        getManifest: () => this.engine.manifest(),
+        readFile: (path) => this.readVaultFile(path),
+        readFileCached: (path) => this.readVaultFileCached(path),
+        writeFile: async (path, bytes) => {
+          await this.engine.applyIncomingFile(path, bytes)
+          this.invalidateVaultFile(normalizeVaultPath(path))
+        },
+        deleteFile: async (path) => {
+          await this.engine.applyIncomingDelete(path)
+          this.invalidateVaultFile(normalizeVaultPath(path))
+        },
+        getData: async (collection, ids) => this.engine.incomingData(collection, ids),
+        putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
+        commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
+        getPairCode: () => this.ensurePairCode(),
+        pair: async (info) => {
+          const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
+          const token = existing?.token ?? randomHex(24)
+          if (!existing) {
+            this.settings.peers.push({
+              id: info.deviceId,
+              name: info.deviceName || 'device',
+              address: '',
+              token,
+              platform: info.platform,
+              hasServer: false,
+              autoSync: true,
+            })
+            await this.saveSettings()
+            this.notify(this.t('toast.paired', { name: info.deviceName }))
+            this.updateStatus()
+          }
+          return { token, peerId: this.state.deviceId }
+        },
+        findPeerByKey: (key, encrypted) => {
+          for (const peer of this.settings.peers) {
+            const expected = encrypted ? keyIdOf(peer.token) : peer.token
+            if (timingSafeEqual(expected, key)) return { id: peer.id, token: peer.token }
+          }
+          return null
+        },
+        pairSessions: this.pairSessions,
+        pairRateLimit: this.pairRateLimit,
+        replayCache: this.replayCache,
+        syncLock: this.syncLock,
+        checkReplay: (peerId, nonce, timestamp) => this.replayCache.accept(peerId, nonce, timestamp),
+        maxUploadBytes: () => this.settings.maxFileMB * 1024 * 1024,
+        log: (message) => console.debug(`[bz sync] ${message}`),
+      }
+      const server = await startSyncServer(deps, this.settings.port || DEFAULT_PORT)
+      this.server = server
+      if (this.settings.wsEnabled !== false) {
+        try {
+          // 动态 import：ws-server 只在桌面端加载，手机端不会执行握手/帧解析代码。
+          const { attachWsServer } = await import('./platform/ws-server')
+          this.wsServer = attachWsServer(deps, server.raw)
+        } catch (error) {
+          console.error('[bz sync] ws server failed', error)
+          this.serverError = error instanceof Error ? error.message : String(error)
+        }
+      }
+      if (server.port !== this.settings.port) {
+        this.settings.port = server.port
+        await this.saveSettings()
+      }
+      if (this.settings.discoveryEnabled !== false) this.startDiscovery()
+      await this.engine.ledger.append({
+        at: Date.now(),
+        peerId: '',
+        peerName: '',
+        action: 'server-start',
+        result: 'ok',
+        detail: `port ${server.port}`,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.serverError = message
+      console.error('[bz sync] server start failed', error)
+    } finally {
+      this.starting = false
+      this.updateStatus()
+    }
+  }
+
+  private startDiscovery(): void {
+    if (this.discovery || !this.server) return
+    const dgram = this.nodeBuiltin('dgram')
+    if (!dgram) return
+    void (async () => {
+      try {
+        const { startDiscovery } = await import('./platform/discovery')
+        this.discovery = startDiscovery({
+          dgram,
+          deviceId: this.state.deviceId,
+          deviceName: this.settings.deviceName,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          serverPort: this.server?.port ?? this.settings.port,
+          onPeer: (peer) => this.onDiscovered(peer),
+          log: (message) => console.debug(`[bz sync] ${message}`),
+        })
+      } catch (error) {
+        console.error('[bz sync] discovery failed', error)
+      }
+    })()
+  }
+
+  private onDiscovered(peer: DiscoveredPeer): void {
+    this.discovered.set(peer.deviceId, peer)
+    const known = this.settings.peers.find((item) => item.id === peer.deviceId)
+    if (!known) return
+    // 已配对地址是可信来源，UDP 只做“发现”，不能改写它，否则广播可被伪造。
+    let changed = false
+    if (!known.address) {
+      known.address = peer.address
+      changed = true
+    }
+    known.lastSeenAt = peer.lastSeenAt
+    if (changed) void this.saveSettings().then(() => this.updateStatus())
+  }
+
+  /** 最近 15 秒内还在广播、且不是自己的设备。 */
+  discoveredPeers(): DiscoveredPeer[] {
+    const cutoff = Date.now() - 15_000
+    return [...this.discovered.values()].filter((peer) => peer.lastSeenAt >= cutoff && peer.deviceId !== this.state.deviceId)
+  }
+
+  async cleanResolved(): Promise<void> {
+    const before = this.engine.conflicts.list().length
+    await this.engine.conflicts.clearResolved()
+    const after = this.engine.conflicts.list().length
+    this.notify(this.t('toast.cleanDone', { n: before - after }))
+    this.updateStatus()
+  }
+
+  async gc(): Promise<void> {
+    await this.engine.gcBlobs()
+    this.notify(this.t('toast.gcDone'))
+  }
+
+  notify(message: string, timeout = 4000): void {
+    new Notice(message, timeout)
+  }
+
+  // ───────────────────────────── 界面入口 ─────────────────────────────
+
+  openCenter(): void {
+    new SyncCenterModal(this).open()
+  }
+
+  openConflicts(): void {
+    new ConflictCenterModal(this).open()
+  }
+
+  openResolver(conflict: ConflictRecord): void {
+    new ResolverModal(this, conflict).open()
+  }
+
+  fileVersions(path: string): VersionEntry[] {
+    return this.engine.fileVersions(path)
+  }
+
+  async restoreVersion(path: string, hash: string): Promise<void> {
+    await this.engine.restoreVersion(path, hash)
+  }
+
+  openVersions(path: string): void {
+    new VersionsModal(this, path).open()
+  }
+
+  openLogs(): void {
+    new LogModal(this).open()
+  }
+
+  openSettings(): void {
+    const setting = (this.app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting
+    setting.open()
+    setting.openTabById(this.manifest.id)
+  }
+}

@@ -1,0 +1,305 @@
+/** 同步中心与「添加设备」：日常入口都在这两个弹层里。 */
+import { Modal, Setting } from 'obsidian'
+
+import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
+import { pairWithPeerWs } from '../platform/ws-client'
+import type { PeerConfig } from '../core/types'
+import { dot, formatRelative, makeButton, makeCard } from './common'
+import type { SyncHost } from './host'
+
+export class SyncCenterModal extends Modal {
+  private host: SyncHost
+  private timer: number | null = null
+
+  constructor(host: SyncHost) {
+    super(host.app)
+    this.host = host
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.render()
+    this.timer = window.setInterval(() => this.render(), 1500)
+  }
+
+  override onClose(): void {
+    if (this.timer) window.clearInterval(this.timer)
+    this.timer = null
+    this.contentEl.empty()
+  }
+
+  private render(): void {
+    const t = this.host.t
+    const el = this.contentEl
+    el.empty()
+    el.createEl('h2', { text: t('center.title'), cls: 'bz-sync-title' })
+
+    const status = this.host.engine.status()
+    const device = makeCard(el, 'bz-sync-device-card')
+    const head = device.createDiv('bz-sync-device-head')
+    head.createSpan({ text: this.host.settings.deviceName, cls: 'bz-sync-device-name' })
+    const state = head.createSpan({ cls: 'bz-sync-pill' })
+    dot(state, this.host.server ? 'on' : 'off')
+    state.createSpan({
+      text: this.host.server ? t('center.serverOn') : t('center.serverOff'),
+    })
+    const meta = device.createDiv('bz-sync-muted')
+    if (this.host.server) {
+      meta.setText(`${t('center.port', { p: this.host.server.port })} · ${this.host.addresses().join('  ')}`)
+    } else if (this.host.isMobile) {
+      meta.setText(t('settings.server.desktopOnly'))
+    } else if (this.host.serverError) {
+      meta.setText(t('settings.server.failed', { e: this.host.serverError }))
+    }
+    if (status.lastError) {
+      device.createDiv({ text: t('center.error', { e: status.lastError }), cls: 'bz-sync-error' })
+    }
+
+    const peersBox = el.createDiv('bz-sync-section')
+    peersBox.createDiv({ text: `${t('settings.peers.heading')} · ${t('center.peers', { n: this.host.settings.peers.length })}`, cls: 'bz-sync-section-title' })
+    if (this.host.settings.peers.length === 0) {
+      peersBox.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-empty' })
+    }
+    for (const peer of this.host.settings.peers) {
+      const row = makeCard(peersBox, 'bz-sync-peer-row')
+      const left = row.createDiv('bz-sync-peer-main')
+      const nameRow = left.createDiv('bz-sync-peer-name')
+      dot(nameRow, status.peers.find((p) => p.peer.id === peer.id)?.syncing ? 'busy' : 'on')
+      nameRow.createSpan({ text: peer.name })
+      if (peer.hasServer) nameRow.createSpan({ text: t('settings.peers.thisServer'), cls: 'bz-sync-tag' })
+      if (peer.address) {
+        left.createDiv({ text: peer.address, cls: 'bz-sync-muted bz-sync-mono' })
+      }
+      left.createDiv({
+        text: peer.lastSyncAt ? t('center.lastSync', { t: formatRelative(peer.lastSyncAt, t) }) : t('center.never'),
+        cls: 'bz-sync-muted',
+      })
+      const right = row.createDiv('bz-sync-peer-actions')
+      const syncing = status.peers.find((p) => p.peer.id === peer.id)?.syncing
+      if (peer.hasServer) {
+        const syncBtn = makeButton(right, syncing ? t('center.syncing') : t('center.syncNow'), () => {
+          if (!syncing) void this.host.syncPeer(peer.id)
+        }, 'bz-sync-btn bz-sync-btn-ghost')
+        syncBtn.disabled = Boolean(syncing)
+      } else {
+        right.createSpan({ text: t('center.waitingPeer'), cls: 'bz-sync-muted' })
+      }
+    }
+
+    const conflictCard = makeCard(el, 'bz-sync-conflict-summary')
+    const left = conflictCard.createDiv()
+    left.createDiv({ text: t('center.conflicts'), cls: 'bz-sync-section-title' })
+    left.createDiv({
+      text: status.conflicts > 0 ? t('conflicts.openCount', { n: status.conflicts }) : t('center.noConflicts'),
+      cls: 'bz-sync-muted',
+    })
+    makeButton(conflictCard, t('conflicts.title'), () => {
+      this.close()
+      this.host.openConflicts()
+    }, 'bz-sync-btn bz-sync-btn-ghost')
+
+    const footer = el.createDiv('bz-sync-footer')
+    makeButton(footer, t('center.syncAll'), () => void this.host.syncAll(), 'bz-sync-btn bz-sync-btn-primary')
+    makeButton(footer, t('center.pair'), () => new PairModal(this.host).open(), 'bz-sync-btn')
+    makeButton(footer, t('center.logs'), () => {
+      this.close()
+      this.host.openLogs()
+    }, 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(footer, t('center.settings'), () => {
+      this.close()
+      this.host.openSettings()
+    }, 'bz-sync-btn bz-sync-btn-ghost')
+  }
+}
+
+export class PairModal extends Modal {
+  private host: SyncHost
+  private address = ''
+  private code = ''
+  private statusEl: HTMLElement | null = null
+  private busy = false
+
+  constructor(host: SyncHost, initialAddress = '') {
+    super(host.app)
+    this.host = host
+    this.address = initialAddress
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.render()
+  }
+
+  override onClose(): void {
+    this.contentEl.empty()
+  }
+
+  private render(): void {
+    const t = this.host.t
+    const el = this.contentEl
+    el.empty()
+    el.createEl('h2', { text: t('pair.title'), cls: 'bz-sync-title' })
+
+    if (this.host.server) {
+      const box = makeCard(el, 'bz-sync-pair-server')
+      box.createDiv({ text: t('pair.localTitle'), cls: 'bz-sync-section-title' })
+      const info = this.host.ensurePairCode()
+      const codeRow = box.createDiv('bz-sync-code-row')
+      codeRow.createDiv({ text: info.code, cls: 'bz-sync-code' })
+      makeButton(codeRow, t('settings.server.refresh'), () => {
+        this.host.refreshPairCode()
+        this.render()
+      }, 'bz-sync-btn bz-sync-btn-ghost')
+      makeButton(codeRow, t('pair.qrButton'), () => this.host.showPairQr(), 'bz-sync-btn bz-sync-btn-primary')
+      box.createDiv({ text: this.host.addresses().join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
+      box.createDiv({ text: t('settings.server.codeDesc'), cls: 'bz-sync-muted' })
+    } else {
+      el.createDiv({ text: t('pair.serverOff'), cls: 'bz-sync-muted bz-sync-note' })
+    }
+
+    new Setting(el)
+      .setName(t('pair.address'))
+      .setDesc(t('pair.addressDesc'))
+      .addText((text) => {
+        text.setPlaceholder('192.168.1.5:8747')
+        text.setValue(this.address)
+        text.onChange((value) => {
+          this.address = value
+        })
+      })
+
+    new Setting(el)
+      .setName(t('pair.code'))
+      .setDesc(t('pair.codeDesc'))
+      .addText((text) => {
+        text.inputEl.addClass('bz-sync-code-input')
+        text.setValue(this.code)
+        text.onChange((value) => {
+          this.code = value.replace(/\D/g, '').slice(0, 6)
+          if (text.inputEl.value !== this.code) text.inputEl.value = this.code
+        })
+      })
+
+    this.statusEl = el.createDiv({ cls: 'bz-sync-status' })
+    const footer = el.createDiv('bz-sync-footer')
+    const connect = makeButton(footer, t('pair.connect'), () => void this.connect(), 'bz-sync-btn bz-sync-btn-primary')
+    connect.disabled = this.busy
+    makeButton(footer, t('resolver.cancel'), () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
+  }
+
+  private setStatus(text: string, kind: 'error' | 'ok' | 'muted' = 'muted'): void {
+    if (!this.statusEl) return
+    this.statusEl.setText(text)
+    this.statusEl.toggleClass('bz-sync-error', kind === 'error')
+    this.statusEl.toggleClass('bz-sync-ok', kind === 'ok')
+  }
+
+  private async connect(): Promise<void> {
+    const t = this.host.t
+    if (this.busy) return
+    const address = this.address.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')
+    if (!address) {
+      this.setStatus(t('pair.needAddress'), 'error')
+      return
+    }
+    if (!/^\d{6}$/.test(this.code)) {
+      this.setStatus(t('pair.needCode'), 'error')
+      return
+    }
+    this.busy = true
+    this.setStatus(t('pair.connecting'))
+    try {
+      const hello = await helloPeer({
+        address,
+        http: this.host.engine.deps.http,
+        timeoutMs: 6000,
+      })
+      if (hello.deviceId === this.host.engine.deps.state.deviceId) {
+        this.setStatus(t('pair.self'), 'error')
+        return
+      }
+      if (this.host.settings.peers.some((peer) => peer.id === hello.deviceId)) {
+        this.setStatus(t('pair.already'), 'error')
+        return
+      }
+      let paired: { token: string; peerId: string; deviceId: string; deviceName: string; platform: 'desktop' | 'mobile' }
+      let transport: 'ws' | 'http' = 'ws'
+      try {
+        paired = await pairWithPeerWs({
+          address,
+          code: this.code,
+          deviceId: this.host.engine.deps.state.deviceId,
+          deviceName: this.host.settings.deviceName,
+          platform: this.host.isMobile ? 'mobile' : 'desktop',
+          encryption: this.host.settings.encryption,
+          expectedDeviceId: hello.deviceId,
+        })
+      } catch (error) {
+        const code = error instanceof SyncHttpError ? error.code : ''
+        if (!['network', 'timeout', 'ws-unavailable', 'closed'].includes(code)) throw error
+        paired = await pairWithPeer({
+          address,
+          code: this.code,
+          deviceId: this.host.engine.deps.state.deviceId,
+          deviceName: this.host.settings.deviceName,
+          platform: this.host.isMobile ? 'mobile' : 'desktop',
+          encryption: this.host.settings.encryption,
+          expectedDeviceId: hello.deviceId,
+          http: this.host.engine.deps.http,
+        })
+        transport = 'http'
+      }
+      const peer: PeerConfig = {
+        id: paired.peerId,
+        name: paired.deviceName,
+        address,
+        token: paired.token,
+        platform: paired.platform,
+        hasServer: true,
+        autoSync: true,
+        transport,
+      }
+      await this.host.addPeer(peer)
+      this.host.notify(t('pair.success', { name: paired.deviceName }))
+      this.close()
+    } catch (error) {
+      const code = error instanceof SyncHttpError ? error.code : String(error)
+      if (code === 'pair-code-wrong') this.setStatus(t('pair.wrongCode'), 'error')
+      else if (code === 'pair-code-expired') this.setStatus(t('pair.expired'), 'error')
+      else this.setStatus(t('pair.fail', { e: code }), 'error')
+    } finally {
+      this.busy = false
+    }
+  }
+}
+
+export class ConfirmModal extends Modal {
+  private message: string
+  private yes: string
+  private no: string
+  private onYes: () => void
+
+  constructor(host: SyncHost, message: string, onYes: () => void, yes?: string, no?: string) {
+    super(host.app)
+    this.message = message
+    this.onYes = onYes
+    this.yes = yes ?? host.t('confirm.yes')
+    this.no = no ?? host.t('confirm.no')
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.modalEl.addClass('bz-sync-confirm')
+    this.contentEl.createEl('p', { text: this.message })
+    const footer = this.contentEl.createDiv('bz-sync-footer')
+    makeButton(footer, this.no, () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(footer, this.yes, () => {
+      this.onYes()
+      this.close()
+    }, 'bz-sync-btn bz-sync-btn-primary')
+  }
+
+  override onClose(): void {
+    this.contentEl.empty()
+  }
+}

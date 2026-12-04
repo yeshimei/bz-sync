@@ -1,0 +1,190 @@
+/**
+ * 同步接口的共享处理层：HTTP 与 WebSocket 只负责搬运和鉴权，
+ * 具体 op 的语义都在这里，避免两套传输各写一遍。
+ */
+import { fromBase64, toBase64 } from '../core/bytes'
+import { sha256 } from '../core/hash'
+import type { ApiRequest, CommitRequest } from '../core/protocol'
+import type { Manifest } from '../core/types'
+
+export interface PairInfo {
+  deviceId: string
+  deviceName: string
+  platform: 'desktop' | 'mobile'
+}
+
+export interface PairResult {
+  token: string
+  peerId: string
+}
+
+/** 传输层与引擎之间的公共依赖；HTTP / WS 服务端都实现它。 */
+export interface ApiDeps {
+  deviceId: string
+  deviceName(): string
+  platform: 'desktop' | 'mobile'
+  encryption: boolean
+  getManifest(): Manifest
+  readFile(path: string): Promise<Uint8Array>
+  /** 可选：服务端缓存整文件与哈希，避免每个分块都重读/重算 */
+  readFileCached?(path: string): Promise<{ bytes: Uint8Array; hash: string }>
+  writeFile(path: string, bytes: Uint8Array): Promise<void>
+  deleteFile(path: string): Promise<void>
+  getData(collection: string, ids: string[]): Promise<Record<string, unknown>>
+  putData(collection: string, entries: Array<{ id: string; record: unknown }>): Promise<void>
+  commit(peerId: string, req: CommitRequest): Promise<void>
+  getPairCode(): { code: string; expiresAt: number; secret?: string }
+  pair(info: PairInfo): Promise<PairResult>
+  findPeerByKey(key: string, encrypted: boolean): { id: string; token: string } | null
+  /** 全局同步锁；不传时退回旧的 per-connection 锁表 */
+  syncLock?: {
+    acquire(peerId: string): boolean
+    touch(peerId: string): void
+    release(peerId: string): void
+  }
+  /** 请求 nonce/时间戳去重；不传时不检查（测试/独立使用） */
+  checkReplay?(peerId: string, nonce: string, timestamp: number): boolean
+  maxUploadBytes?(): number
+  log?(message: string): void
+}
+
+export interface PendingUpload {
+  parts: Uint8Array[]
+  received: number
+  total: number
+  hash: string
+  at: number
+}
+
+/** 一条连接自己的临时状态：半截上传和锁互不干扰。 */
+export interface ApiContext {
+  peerId: string
+  pending: Map<string, PendingUpload>
+  locks: Map<string, number>
+}
+
+export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+export const PENDING_TTL_MS = 10 * 60_000
+export const LOCK_TTL_MS = 60_000
+
+/**
+ * 处理一条已鉴权的请求。返回的 payload 由传输层按需加密后发出。
+ * 不处理 hello / pair：那是建立连接阶段的事，各传输自己管。
+ */
+export async function handleApiRequest(
+  deps: ApiDeps,
+  ctx: ApiContext,
+  body: ApiRequest,
+): Promise<unknown> {
+  deps.syncLock?.touch(ctx.peerId)
+  switch (body.op) {
+    case 'ping':
+      return { ok: true, deviceId: deps.deviceId, at: Date.now() }
+
+    case 'state':
+      return { ok: true, manifest: deps.getManifest() }
+
+    case 'file-get': {
+      const cached = deps.readFileCached
+        ? await deps.readFileCached(body.path)
+        : null
+      const all = cached?.bytes ?? (await deps.readFile(body.path))
+      const hash = cached?.hash ?? sha256(all)
+      const offset = Math.max(0, Number(body.offset) || 0)
+      const length = Math.max(0, Number(body.length) || all.length)
+      const slice = all.subarray(offset, Math.min(all.length, offset + length))
+      return {
+        ok: true,
+        data: toBase64(slice),
+        total: all.length,
+        hash,
+      }
+    }
+
+    case 'upload-status': {
+      const upload = ctx.pending.get(`${ctx.peerId}:${body.path}`)
+      if (!upload || upload.hash !== String(body.hash || '') || upload.total !== Number(body.total)) {
+        return { ok: true, received: 0 }
+      }
+      return { ok: true, received: upload.received }
+    }
+
+    case 'file-put': {
+      const total = Number(body.total) || 0
+      const maxBytes = deps.maxUploadBytes?.() ?? MAX_UPLOAD_BYTES
+      if (total > maxBytes) return { ok: false, error: 'file-too-large' }
+      const chunk = fromBase64(String(body.data || ''))
+      const uploadKey = `${ctx.peerId}:${body.path}`
+      const hash = String(body.hash || '')
+      let upload = ctx.pending.get(uploadKey)
+      if (!upload || Number(body.offset) === 0 || upload.total !== total || upload.hash !== hash) {
+        upload = { parts: [], received: 0, total, hash, at: Date.now() }
+        ctx.pending.set(uploadKey, upload)
+      }
+      upload.parts.push(chunk)
+      upload.received += chunk.length
+      upload.at = Date.now()
+      if (upload.received >= upload.total) {
+        const all = new Uint8Array(upload.received)
+        let off = 0
+        for (const part of upload.parts) {
+          all.set(part, off)
+          off += part.length
+        }
+        ctx.pending.delete(uploadKey)
+        const actual = sha256(all)
+        if (upload.hash && actual !== upload.hash) return { ok: false, error: 'hash-mismatch' }
+        await deps.writeFile(body.path, all)
+        return { ok: true, complete: true, hash: actual }
+      }
+      return { ok: true, complete: false, received: upload.received }
+    }
+
+    case 'file-del':
+      await deps.deleteFile(body.path)
+      return { ok: true }
+
+    case 'data-get':
+      return { ok: true, records: await deps.getData(body.collection, body.ids) }
+
+    case 'data-put':
+      await deps.putData(body.collection, body.entries)
+      return { ok: true }
+
+    case 'commit':
+      await deps.commit(ctx.peerId, body)
+      return { ok: true }
+
+    case 'lock': {
+      if (deps.syncLock) return deps.syncLock.acquire(ctx.peerId) ? { ok: true } : { ok: false, error: 'busy' }
+      const now = Date.now()
+      const held = ctx.locks.get(ctx.peerId) ?? 0
+      if (held && now - held < LOCK_TTL_MS) return { ok: false, error: 'busy' }
+      ctx.locks.set(ctx.peerId, now)
+      return { ok: true }
+    }
+
+    case 'unlock': {
+      if (deps.syncLock) deps.syncLock.release(ctx.peerId)
+      else ctx.locks.delete(ctx.peerId)
+      return { ok: true }
+    }
+
+    default:
+      return { ok: false, error: 'unknown-op' }
+  }
+}
+
+/** 清理超时未完成的半截上传与过期锁。 */
+export function sweepApiState(
+  pending: Map<string, PendingUpload>,
+  locks: Map<string, number>,
+  now: number,
+): void {
+  for (const [key, upload] of pending) {
+    if (now - upload.at > PENDING_TTL_MS) pending.delete(key)
+  }
+  for (const [key, at] of locks) {
+    if (now - at > LOCK_TTL_MS) locks.delete(key)
+  }
+}

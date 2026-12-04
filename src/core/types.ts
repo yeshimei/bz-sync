@@ -1,0 +1,180 @@
+/** 同步的公共类型：文件清单、设备基线、冲突、台账、设置。 */
+
+export type Platform = 'desktop' | 'mobile'
+
+export interface FileMeta {
+  hash: string
+  size: number
+  mtime: number
+  /** 已删除的墓碑：同步时用来把删除传到对面 */
+  deleted?: boolean
+}
+
+export type JsonRecord = Record<string, unknown>
+
+export interface Manifest {
+  protocol: 1
+  deviceId: string
+  deviceName: string
+  platform: Platform
+  hasServer: boolean
+  rev: number
+  /** 当前全量文件清单（含墓碑） */
+  files: Record<string, FileMeta>
+  /** 数据集合：collection → recordId → hash */
+  data: Record<string, Record<string, string>>
+  /** 数据墓碑：collection → recordId → 删除时间 */
+  dataDeleted: Record<string, Record<string, number>>
+}
+
+export interface PeerBase {
+  name: string
+  /** 与该设备上次同步成功时的文件哈希（'' = 当时不存在） */
+  files: Record<string, string>
+  data: Record<string, Record<string, string>>
+  dataDeleted: Record<string, Record<string, number>>
+  lastSyncAt?: number
+}
+
+export interface SyncState {
+  version: 1
+  deviceId: string
+  rev: number
+  files: Record<string, FileMeta>
+  data: Record<string, Record<string, string>>
+  dataDeleted: Record<string, Record<string, number>>
+  /** 数据集合文件的整体哈希缓存：文件没变就不重新解析 */
+  dataFiles: Record<string, { hash: string; mtime: number; path?: string }>
+  /** 冲突解决后要强制推给对面的条目（离线也能先记下） */
+  pendingPush: Array<{ peerId: string; kind: 'file' | 'record'; path: string; collection?: string; id?: string }>
+  peers: Record<string, PeerBase>
+}
+
+export type TransportKind = 'http' | 'ws'
+
+/** 文件历史版本：内容在 blobs 里按 hash 存，索引只记元信息。 */
+export interface VersionEntry {
+  path: string
+  hash: string
+  size: number
+  mtime: number
+  at: number
+  source: 'pull' | 'push' | 'merge' | 'snapshot' | 'delete'
+}
+
+export interface PeerConfig {
+  id: string
+  name: string
+  /** host:port */
+  address: string
+  token: string
+  platform: Platform
+  hasServer: boolean
+  autoSync: boolean
+  /** 缺省 http，兼容老配置；新配对默认 ws */
+  transport?: TransportKind
+  lastSyncAt?: number
+  lastSeenAt?: number
+}
+
+export interface Settings {
+  deviceName: string
+  serverEnabled: boolean
+  wsEnabled: boolean
+  discoveryEnabled: boolean
+  port: number
+  peers: PeerConfig[]
+  autoSync: boolean
+  syncIntervalSec: number
+  excludeFolders: string[]
+  maxFileMB: number
+  showStatusBar: boolean
+  syncBillData: boolean
+  autoReloadBill: boolean
+  encryption: boolean
+  notifyOnConflict: boolean
+  /** 远端一次删除超过这个百分比就拦下自动同步；0 关闭 */
+  deleteGuardPercent: number
+  deleteGuardMin: number
+}
+
+export const MAX_MERGE_BYTES = 2 * 1024 * 1024
+export const MAX_FILE_BYTES = 64 * 1024 * 1024
+export const CHUNK_BYTES = 256 * 1024
+
+export type ConflictKind = 'file' | 'record'
+export type ConflictReason = 'both-modified' | 'delete-modify' | 'add-add' | 'field-conflict'
+
+export interface ConflictRecord {
+  id: string
+  kind: ConflictKind
+  /** 文件路径，或数据集合的 key */
+  path: string
+  /** 记录冲突时的记录 id */
+  recordId?: string
+  /** 界面上显示的文件名 / 记录标题 */
+  label: string
+  reason: ConflictReason
+  peerId: string
+  peerName: string
+  createdAt: number
+  localHash?: string
+  remoteHash?: string
+  baseHash?: string
+  localSize?: number
+  remoteSize?: number
+  localMtime?: number
+  remoteMtime?: number
+  /** 记录冲突里双方不一致的字段 */
+  fields?: string[]
+  status: 'open' | 'resolved'
+  resolution?: 'local' | 'remote' | 'merge' | 'custom'
+  resolvedAt?: number
+}
+
+export interface LedgerEntry {
+  at: number
+  peerId: string
+  peerName: string
+  action:
+    | 'sync-start'
+    | 'sync-end'
+    | 'pull'
+    | 'push'
+    | 'delete-local'
+    | 'delete-remote'
+    | 'auto-merge'
+    | 'conflict'
+    | 'resolve'
+    | 'error'
+    | 'pair'
+    | 'server-start'
+  path?: string
+  result: 'ok' | 'fail' | 'conflict' | 'info'
+  detail?: string
+  bytes?: number
+}
+
+export interface DataCollectionInfo {
+  key: string
+  label: string
+  path: string
+  format: 'jsonl' | 'json'
+  idField: string
+  count: number
+  /** 写回后需要重载的插件 id */
+  reloadPlugin?: string
+}
+
+export interface SyncReport {
+  peerId: string
+  ok: boolean
+  pulled: number
+  pushed: number
+  deletedLocal: number
+  deletedRemote: number
+  merged: number
+  conflicts: number
+  error?: string
+  at: number
+}
