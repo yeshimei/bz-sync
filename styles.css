@@ -653,3 +653,52 @@
 .is-mobile .bz-sync-settings textarea {
   width: 100%;
 }
+
+/* ── 扫码配对 ─────────────────────────────────────────── */
+
+.bz-sync-qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 18px;
+}
+
+.bz-sync-qr-box {
+  background: #fff;
+  padding: 10px;
+  border-radius: 12px;
+  line-height: 0;
+}
+
+.bz-sync-qr-box svg {
+  display: block;
+  width: min(260px, 68vw);
+  height: auto;
+}
+
+/* ── 历史版本 ─────────────────────────────────────────── */
+
+.bz-sync-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 8px;
+  border-radius: 8px;
+}
+
+.bz-sync-version-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.bz-sync-version-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bz-sync-version-time {
+  font-weight: 600;
+}

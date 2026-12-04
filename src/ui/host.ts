@@ -2,7 +2,8 @@
 import type { App } from 'obsidian'
 
 import type { SyncEngine } from '../core/engine'
-import type { ConflictRecord, PeerConfig, Settings } from '../core/types'
+import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
+import type { DiscoveredPeer } from '../platform/discovery'
 import type { T } from './common'
 
 export interface SyncHost {
@@ -19,6 +20,9 @@ export interface SyncHost {
   ensurePairCode(): { code: string; expiresAt: number }
   refreshPairCode(): { code: string; expiresAt: number }
   addresses(): string[]
+  pairLink(): string
+  showPairQr(): void
+  discoveredPeers(): DiscoveredPeer[]
   addPeer(peer: PeerConfig): Promise<void>
   removePeer(id: string): Promise<void>
   syncPeer(id: string): Promise<void>
@@ -30,6 +34,9 @@ export interface SyncHost {
   openConflicts(): void
   openLogs(): void
   openResolver(conflict: ConflictRecord): void
+  fileVersions(path: string): VersionEntry[]
+  restoreVersion(path: string, hash: string): Promise<void>
+  openVersions(path: string): void
   notify(message: string, timeout?: number): void
   openSettings(): void
 }

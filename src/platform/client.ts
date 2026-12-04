@@ -21,16 +21,19 @@ export interface HttpResponse {
 
 export type HttpFn = (req: HttpRequest) => Promise<HttpResponse>
 
-export interface ClientOptions {
+export interface BaseClientOptions {
   address: string
   token: string
   deviceId: string
   deviceName: string
   platform: Platform
   encryption: boolean
-  http: HttpFn
   timeoutMs?: number
   maxChunk?: number
+}
+
+export interface ClientOptions extends BaseClientOptions {
+  http: HttpFn
 }
 
 export class SyncHttpError extends Error {
@@ -163,36 +166,37 @@ export async function helloPeer(opts: {
   return { deviceId: parsed.deviceId, deviceName: parsed.deviceName, platform: parsed.platform }
 }
 
-export class PeerClient {
-  private opts: ClientOptions
+export interface CommitPayload {
+  peerId: string
+  files: Record<string, string>
+  data: Record<string, Record<string, string>>
+  dataDeleted: Record<string, Record<string, number>>
+}
 
-  constructor(opts: ClientOptions) {
+/** 引擎只依赖这组方法；HTTP 与 WebSocket 各自实现。 */
+export interface PeerTransport {
+  state(): Promise<Manifest>
+  ping(): Promise<void>
+  lock(): Promise<boolean>
+  unlock(): Promise<void>
+  getFile(path: string, offset: number, length: number): Promise<{ data: Uint8Array; total: number; hash: string }>
+  download(path: string, expectedHash?: string): Promise<Uint8Array>
+  putFile(path: string, bytes: Uint8Array): Promise<void>
+  deleteFile(path: string): Promise<void>
+  getData(collection: string, ids: string[]): Promise<Record<string, unknown>>
+  putData(collection: string, entries: Array<{ id: string; record: unknown }>): Promise<void>
+  commit(payload: CommitPayload): Promise<void>
+  close?(): void
+}
+
+export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOptions> implements PeerTransport {
+  protected readonly opts: O
+
+  constructor(opts: O) {
     this.opts = opts
   }
 
-  private async call<T>(payload: Record<string, unknown>): Promise<T> {
-    const key = this.opts.encryption ? keyFromToken(this.opts.token) : null
-    const body = await sealValue(payload, key)
-    const keyHeader = this.opts.encryption
-      ? sha256(utf8Encode(this.opts.token)).slice(0, 16)
-      : this.opts.token
-    const res = await postJson(
-      this.opts.http,
-      endpoint(this.opts.address),
-      {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-BZ-Key': keyHeader,
-        'X-BZ-Device': this.opts.deviceId,
-      },
-      body,
-      this.opts.timeoutMs ?? 30_000,
-    )
-    if (res.status === 401) throw new SyncHttpError('unauthorized', 401)
-    if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
-    const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
-    if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error')
-    return parsed as T
-  }
+  protected abstract call<T>(payload: Record<string, unknown>): Promise<T>
 
   async state(): Promise<Manifest> {
     const res = await this.call<{ manifest: Manifest }>({ op: 'state' })
@@ -260,7 +264,21 @@ export class PeerClient {
       await this.call({ op: 'file-put', path, offset: 0, total: 0, hash, data: '' })
       return
     }
-    for (let offset = 0; offset < bytes.length; offset += chunk) {
+    // 断点续传：服务端还留着同 hash 的半截上传就从那里接着发，避免整本重传。
+    let start = 0
+    try {
+      const status = await this.call<{ received: number }>({
+        op: 'upload-status',
+        path,
+        total: bytes.length,
+        hash,
+      })
+      const received = Number(status.received) || 0
+      if (received > 0 && received < bytes.length && received % chunk === 0) start = received
+    } catch {
+      /* 老服务端没有这个 op，退回整本上传 */
+    }
+    for (let offset = start; offset < bytes.length; offset += chunk) {
       const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunk))
       await this.call({
         op: 'file-put',
@@ -291,12 +309,34 @@ export class PeerClient {
     await this.call({ op: 'data-put', collection, entries })
   }
 
-  async commit(payload: {
-    peerId: string
-    files: Record<string, string>
-    data: Record<string, Record<string, string>>
-    dataDeleted: Record<string, Record<string, number>>
-  }): Promise<void> {
+  async commit(payload: CommitPayload): Promise<void> {
     await this.call({ op: 'commit', ...payload })
+  }
+}
+
+/** HTTP 传输：一次请求一条消息，手机走 Obsidian 的 requestUrl。 */
+export class PeerClient extends BasePeerClient<ClientOptions> {
+  protected async call<T>(payload: Record<string, unknown>): Promise<T> {
+    const key = this.opts.encryption ? keyFromToken(this.opts.token) : null
+    const body = await sealValue(payload, key)
+    const keyHeader = this.opts.encryption
+      ? sha256(utf8Encode(this.opts.token)).slice(0, 16)
+      : this.opts.token
+    const res = await postJson(
+      this.opts.http,
+      endpoint(this.opts.address),
+      {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-BZ-Key': keyHeader,
+        'X-BZ-Device': this.opts.deviceId,
+      },
+      body,
+      this.opts.timeoutMs ?? 30_000,
+    )
+    if (res.status === 401) throw new SyncHttpError('unauthorized', 401)
+    if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
+    const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
+    if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error')
+    return parsed as T
   }
 }

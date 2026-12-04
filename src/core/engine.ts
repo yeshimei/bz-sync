@@ -7,6 +7,7 @@ import { mergeTexts } from './merge3'
 import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from './record'
 import { normalizeVaultPath, shouldIgnore } from './path'
 import { planFiles, type PlanItem } from './planner'
+import { checkDeleteGuard } from './delete-guard'
 import {
   emptyState,
   mergeAgreement,
@@ -26,16 +27,18 @@ import {
   type Settings,
   type SyncReport,
   type SyncState,
+  type VersionEntry,
 } from './types'
 import type { JsonRecord } from './types'
 import { utf8Decode, utf8Encode } from './bytes'
 import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
 import { ReaderAdapter } from './adapters/bz-reader'
-import { BlobStore, ConflictStore, LedgerStore, UndoStore, type PluginStore } from '../platform/storage'
+import { BlobStore, ConflictStore, LedgerStore, UndoStore, VersionStore, type PluginStore } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
-import { PeerClient, type HttpFn } from '../platform/client'
+import { PeerClient, type HttpFn, type PeerTransport } from '../platform/client'
+import { WsPeerClient } from '../platform/ws-client'
 
 export interface EngineDeps {
   port: FilePort
@@ -70,6 +73,7 @@ export class SyncEngine {
   readonly conflicts: ConflictStore
   readonly undo: UndoStore
   readonly ledger: LedgerStore
+  readonly versions: VersionStore
   private adapters: DataAdapter[] = [new BillAdapter(), new ReaderAdapter()]
   private dataSets = new Map<string, DataRecordSet>()
   private dataPaths = new Set<string>()
@@ -89,10 +93,12 @@ export class SyncEngine {
     this.conflicts = new ConflictStore(deps.store)
     this.undo = new UndoStore(deps.store)
     this.ledger = new LedgerStore(deps.store)
+    this.versions = new VersionStore(deps.store)
   }
 
   async init(): Promise<void> {
     await this.conflicts.load()
+    await this.versions.load()
     await this.scanAll()
     await this.gcBlobs()
     this.startInterval()
@@ -113,6 +119,7 @@ export class SyncEngine {
     for (const bucket of Object.values(this.deps.state.data)) {
       for (const hash of Object.values(bucket)) if (hash) keep.add(hash)
     }
+    for (const hash of this.versions.hashes()) keep.add(hash)
     try {
       await this.blobs.gc(keep)
     } catch (error) {
@@ -416,19 +423,11 @@ export class SyncEngine {
     }
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
-    let client: PeerClient | null = null
+    let client: PeerTransport | null = null
     try {
       await this.scanAll()
       if (!peer.address || !peer.token) throw new Error('peer-not-paired')
-      client = new PeerClient({
-        address: peer.address,
-        token: peer.token,
-        deviceId: this.deps.state.deviceId,
-        deviceName: this.deps.deviceName(),
-        platform: this.deps.platform,
-        encryption: settings.encryption,
-        http: this.deps.http,
-      })
+      client = this.makePeerClient(peer, settings.encryption)
       const locked = await client.lock()
       if (!locked) throw new Error('peer-busy')
       try {
@@ -438,6 +437,23 @@ export class SyncEngine {
 
         const base = this.deps.state.peers[peerId]?.files ?? {}
         const plans = planFiles(this.deps.state.files, remote.files, base)
+        const deleteGuard = checkDeleteGuard({
+          deletes: plans.filter((item) => item.action === 'delete-local').length,
+          localFiles: Object.keys(this.deps.state.files).length,
+          percent: settings.deleteGuardPercent,
+          min: settings.deleteGuardMin,
+        })
+        if (deleteGuard.blocked && !manual) {
+          report.error = 'delete-guard'
+          this.deps.notify(
+            `远端准备删除 ${deleteGuard.deletes} 个本地文件（${Math.round(deleteGuard.ratio)}%），自动同步已暂停；请手动同步确认一次。`,
+            8000,
+          )
+          return report
+        }
+        if (deleteGuard.blocked && manual) {
+          this.deps.notify(`已确认删除 ${deleteGuard.deletes} 个本地文件`, 5000)
+        }
         const agreed: Record<string, string> = {}
         let newConflicts = 0
 
@@ -530,7 +546,24 @@ export class SyncEngine {
     return report
   }
 
-  private async flushPending(client: PeerClient, peer: PeerConfig): Promise<void> {
+  /** 按 peer 配置选择传输：新配对的手机默认走 WS，老配置继续走 HTTP。 */
+  private makePeerClient(peer: PeerConfig, encryption: boolean): PeerTransport {
+    const base = {
+      address: peer.address,
+      token: peer.token,
+      deviceId: this.deps.state.deviceId,
+      deviceName: this.deps.deviceName(),
+      platform: this.deps.platform,
+      encryption,
+      timeoutMs: peer.transport === 'ws' ? 20_000 : 30_000,
+    }
+    if (peer.transport === 'ws') {
+      return new WsPeerClient({ ...base, reconnect: false })
+    }
+    return new PeerClient({ ...base, http: this.deps.http })
+  }
+
+  private async flushPending(client: PeerTransport, peer: PeerConfig): Promise<void> {
     const state = this.deps.state
     const keep: typeof state.pendingPush = []
     for (const entry of state.pendingPush) {
@@ -560,8 +593,22 @@ export class SyncEngine {
     state.pendingPush = keep
   }
 
+  private async snapshotFile(path: string, bytes: Uint8Array | null, source: VersionEntry['source']): Promise<void> {
+    if (!bytes || bytes.length === 0) return
+    const hash = sha256(bytes)
+    await this.blobs.put(hash, bytes)
+    await this.versions.record({
+      path,
+      hash,
+      size: bytes.length,
+      mtime: Date.now(),
+      at: Date.now(),
+      source,
+    })
+  }
+
   private async applyFilePlan(
-    client: PeerClient,
+    client: PeerTransport,
     peer: PeerConfig,
     item: PlanItem,
     remote: Manifest,
@@ -570,7 +617,10 @@ export class SyncEngine {
     try {
       if (item.action === 'pull') {
         const bytes = await client.download(item.path, item.remoteHash)
+        const current = await this.deps.port.read(item.path).catch(() => null)
+        await this.snapshotFile(item.path, current, 'pull')
         await this.deps.port.write(item.path, bytes)
+        await this.snapshotFile(item.path, bytes, 'pull')
         setLocalFile(state, item.path, { hash: item.remoteHash, size: bytes.length, mtime: Date.now() })
         await this.rememberText(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'pull', item.path, 'ok', bytes.length))
@@ -612,7 +662,7 @@ export class SyncEngine {
   }
 
   private async mergeFile(
-    client: PeerClient,
+    client: PeerTransport,
     peer: PeerConfig,
     item: PlanItem,
   ): Promise<{ hash?: string; counted?: string; conflict?: boolean }> {
@@ -633,7 +683,9 @@ export class SyncEngine {
     if (result.clean) {
       const out = utf8Encode(result.text)
       await this.undo.push({ path: item.path, label: 'auto-merge', before: localBytes, after: out })
+      await this.snapshotFile(item.path, localBytes, 'merge')
       await this.deps.port.write(item.path, out)
+      await this.snapshotFile(item.path, out, 'merge')
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
       await this.rememberText(item.path, out)
       await client.putFile(item.path, out)
@@ -645,7 +697,7 @@ export class SyncEngine {
   }
 
   private async createFileConflict(
-    client: PeerClient,
+    client: PeerTransport,
     peer: PeerConfig,
     item: PlanItem,
     _remote?: Manifest,
@@ -772,7 +824,7 @@ export class SyncEngine {
   // ───────────────────────────── 数据 ─────────────────────────────
 
   private async syncData(
-    client: PeerClient,
+    client: PeerTransport,
     peer: PeerConfig,
     remote: Manifest,
   ): Promise<{
@@ -1006,7 +1058,7 @@ export class SyncEngine {
     }
   }
 
-  private async fetchRecord(client: PeerClient, collection: string, id: string): Promise<JsonRecord | null> {
+  private async fetchRecord(client: PeerTransport, collection: string, id: string): Promise<JsonRecord | null> {
     const records = await client.getData(collection, [id])
     const value = records[id]
     return value && typeof value === 'object' ? (value as JsonRecord) : null
@@ -1201,14 +1253,79 @@ export class SyncEngine {
 
   // ───────────────────────────── 服务端入口 ─────────────────────────────
 
+  fileVersions(path: string): VersionEntry[] {
+    const clean = normalizeVaultPath(path)
+    return clean ? this.versions.list(clean) : []
+  }
+
+  /** 从历史版本恢复：先给当前内容留一份快照，再写回，下一次同步会当成普通本地修改推出去。 */
+  async restoreVersion(path: string, hash: string): Promise<void> {
+    const clean = normalizeVaultPath(path)
+    if (!clean) throw new Error('bad-path')
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    const bytes = await this.blobs.get(hash)
+    if (!bytes) throw new Error('version-missing')
+    const current = await this.deps.port.read(clean).catch(() => null)
+    if (current && current.length > 0) {
+      const currentHash = sha256(current)
+      await this.blobs.put(currentHash, current)
+      await this.versions.record({
+        path: clean,
+        hash: currentHash,
+        size: current.length,
+        mtime: Date.now(),
+        at: Date.now(),
+        source: 'snapshot',
+      })
+    }
+    await this.deps.port.write(clean, bytes)
+    await this.blobs.put(hash, bytes)
+    await this.versions.record({
+      path: clean,
+      hash,
+      size: bytes.length,
+      mtime: Date.now(),
+      at: Date.now(),
+      source: 'snapshot',
+    })
+    setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
+    this.noteChange('modify', clean)
+    await this.deps.saveState()
+  }
+
   async applyIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
       throw new Error('path-not-syncable')
     }
+    const old = await this.deps.port.read(clean).catch(() => null)
+    if (old && old.length > 0) {
+      const oldHash = sha256(old)
+      await this.blobs.put(oldHash, old)
+      await this.versions.record({
+        path: clean,
+        hash: oldHash,
+        size: old.length,
+        mtime: Date.now(),
+        at: Date.now(),
+        source: 'pull',
+      })
+    }
     await this.deps.port.write(clean, bytes)
-    setLocalFile(this.deps.state, clean, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
+    const hash = sha256(bytes)
+    await this.blobs.put(hash, bytes)
+    await this.versions.record({
+      path: clean,
+      hash,
+      size: bytes.length,
+      mtime: Date.now(),
+      at: Date.now(),
+      source: 'pull',
+    })
+    setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
     await this.rememberText(clean, bytes)
     await this.deps.saveState()
   }

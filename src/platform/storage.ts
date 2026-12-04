@@ -4,7 +4,7 @@
  */
 import { randomHex } from '../core/crypto'
 import { toBase64, fromBase64, utf8Decode, utf8Encode } from '../core/bytes'
-import type { ConflictRecord, LedgerEntry } from '../core/types'
+import type { ConflictRecord, LedgerEntry, VersionEntry } from '../core/types'
 import { parentDir, type FilePort } from './file-port'
 
 export class PluginStore {
@@ -264,6 +264,58 @@ export class UndoStore {
 
   beforeBytes(entry: UndoEntry): Uint8Array {
     return fromBase64(entry.before)
+  }
+}
+
+/** 文件历史索引：每个路径保留最近 N 个版本，内容仍由 BlobStore 按 hash 存。 */
+export class VersionStore {
+  private store: PluginStore
+  private index: Record<string, VersionEntry[]> = {}
+  private loaded = false
+  private readonly perPath: number
+
+  constructor(store: PluginStore, perPath = 20) {
+    this.store = store
+    this.perPath = perPath
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return
+    this.index = await this.store.readJson<Record<string, VersionEntry[]>>('versions/index.json', {})
+    this.loaded = true
+  }
+
+  list(path?: string): VersionEntry[] {
+    if (path) return [...(this.index[path] ?? [])].sort((a, b) => b.at - a.at)
+    return Object.values(this.index)
+      .flat()
+      .sort((a, b) => b.at - a.at)
+  }
+
+  async record(entry: VersionEntry): Promise<void> {
+    await this.load()
+    const items = this.index[entry.path] ?? []
+    if (items.length > 0 && items[items.length - 1]!.hash === entry.hash) return
+    items.push(entry)
+    while (items.length > this.perPath) items.shift()
+    this.index[entry.path] = items
+    await this.store.writeJson('versions/index.json', this.index)
+  }
+
+  async removePath(path: string): Promise<void> {
+    await this.load()
+    if (!this.index[path]) return
+    delete this.index[path]
+    await this.store.writeJson('versions/index.json', this.index)
+  }
+
+  /** 版本内容也要进 blob gc 的保留集，否则重启后被清掉。 */
+  hashes(): string[] {
+    const out: string[] = []
+    for (const items of Object.values(this.index)) {
+      for (const item of items) out.push(item.hash)
+    }
+    return out
   }
 }
 

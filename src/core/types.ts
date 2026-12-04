@@ -50,6 +50,18 @@ export interface SyncState {
   peers: Record<string, PeerBase>
 }
 
+export type TransportKind = 'http' | 'ws'
+
+/** 文件历史版本：内容在 blobs 里按 hash 存，索引只记元信息。 */
+export interface VersionEntry {
+  path: string
+  hash: string
+  size: number
+  mtime: number
+  at: number
+  source: 'pull' | 'push' | 'merge' | 'snapshot'
+}
+
 export interface PeerConfig {
   id: string
   name: string
@@ -59,6 +71,8 @@ export interface PeerConfig {
   platform: Platform
   hasServer: boolean
   autoSync: boolean
+  /** 缺省 http，兼容老配置；新配对默认 ws */
+  transport?: TransportKind
   lastSyncAt?: number
   lastSeenAt?: number
 }
@@ -66,6 +80,8 @@ export interface PeerConfig {
 export interface Settings {
   deviceName: string
   serverEnabled: boolean
+  wsEnabled: boolean
+  discoveryEnabled: boolean
   port: number
   peers: PeerConfig[]
   autoSync: boolean
@@ -77,6 +93,9 @@ export interface Settings {
   autoReloadBill: boolean
   encryption: boolean
   notifyOnConflict: boolean
+  /** 远端一次删除超过这个百分比就拦下自动同步；0 关闭 */
+  deleteGuardPercent: number
+  deleteGuardMin: number
 }
 
 export const MAX_MERGE_BYTES = 2 * 1024 * 1024

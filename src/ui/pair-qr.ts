@@ -1,0 +1,56 @@
+/** 配对二维码弹窗：桌面展示，手机用系统相机扫完直接跳回 Obsidian 完成配对。 */
+import { Modal } from 'obsidian'
+
+import { qrElement } from '../platform/qr-code'
+import { makeButton, makeCard } from './common'
+import type { SyncHost } from './host'
+
+export class PairQrModal extends Modal {
+  private host: SyncHost
+
+  constructor(host: SyncHost) {
+    super(host.app)
+    this.host = host
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.modalEl.addClass('bz-sync-qr-modal')
+    this.render()
+  }
+
+  override onClose(): void {
+    this.contentEl.empty()
+  }
+
+  private render(): void {
+    const t = this.host.t
+    const el = this.contentEl
+    el.empty()
+    el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
+    el.createDiv({ text: t('pair.qrDesc'), cls: 'bz-sync-muted bz-sync-note' })
+
+    const link = this.host.pairLink()
+    const card = makeCard(el, 'bz-sync-qr-card')
+    const qrBox = card.createDiv('bz-sync-qr-box')
+    qrBox.appendChild(qrElement(link))
+
+    const code = this.host.ensurePairCode().code
+    const codeRow = card.createDiv('bz-sync-code-row')
+    codeRow.createDiv({ text: code, cls: 'bz-sync-code' })
+    makeButton(codeRow, t('settings.server.refresh'), () => {
+      this.host.refreshPairCode()
+      this.render()
+    }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+
+    card.createDiv({ text: this.host.addresses().join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
+    card.createDiv({ text: t('pair.qrHint'), cls: 'bz-sync-muted' })
+
+    const footer = el.createDiv('bz-sync-footer')
+    makeButton(footer, t('pair.qrCopy'), () => {
+      void navigator.clipboard?.writeText(link)
+      this.host.notify(t('pair.qrCopied'))
+    }, 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(footer, t('pair.qrDone'), () => this.close(), 'bz-sync-btn bz-sync-btn-primary')
+  }
+}

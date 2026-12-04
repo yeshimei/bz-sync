@@ -15,9 +15,15 @@ import { emptyState } from './core/state'
 import { newDeviceId, normalizeSettings, defaultSettings, DEFAULT_PORT } from './core/settings'
 import { randomHex, sixDigitCode } from './core/crypto'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
-import type { ConflictRecord, PeerConfig, Settings, SyncState } from './core/types'
+import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
-import { startSyncServer, lanAddresses, keyIdOf, type SyncServer } from './platform/server'
+import { startSyncServer, lanAddresses, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { pairWithPeer } from './platform/client'
+import { pairWithPeerWs } from './platform/ws-client'
+import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
+import type { DiscoveredPeer } from './platform/discovery'
+import { PairQrModal } from './ui/pair-qr'
+import { VersionsModal } from './ui/versions'
 import { PluginStore } from './platform/storage'
 import { VaultPort } from './platform/vault-port'
 import { createT, type I18nKey, type Lang } from './i18n/strings'
@@ -35,8 +41,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   isMobile = Platform.isMobile
   version = '0.1.0'
   server: SyncServer | null = null
+  wsServer: { port: number; close(): void } | null = null
   serverError: string | undefined
 
+  private discovery: { close(): void } | null = null
+  private discovered = new Map<string, DiscoveredPeer>()
   private store!: PluginStore
   private port!: VaultPort
   private statusBarEl: HTMLElement | null = null
@@ -50,6 +59,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.version = this.manifest.version
     this.lang = moment.locale().toLowerCase().startsWith('zh') ? 'zh' : 'en'
     this.t = createT(this.lang)
+    this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
+      void this.handlePairParams(params)
+    })
 
     const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
     this.port = new VaultPort(this.app)
@@ -241,6 +253,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         if (file instanceof TFile) this.engine?.noteChange('rename', file.path, oldPath)
       }),
     )
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, file) => {
+        if (!(file instanceof TFile)) return
+        menu.addItem((item) =>
+          item
+            .setTitle(this.t('versions.menu'))
+            .setIcon('history')
+            .onClick(() => this.openVersions(file.path)),
+        )
+      }),
+    )
   }
 
   async rescan(): Promise<void> {
@@ -322,6 +345,104 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return list.map((ip) => `${ip}:${port}`)
   }
 
+  /** 二维码/深链内容：地址 + 一次性六位码 + 本机身份，十分钟内有效。 */
+  pairLink(): string {
+    const info = this.ensurePairCode()
+    return buildPairingLink({
+      v: 1,
+      address: this.addresses()[0] ?? `127.0.0.1:${this.settings.port}`,
+      code: info.code,
+      deviceId: this.state.deviceId,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      expiresAt: info.expiresAt,
+    })
+  }
+
+  showPairQr(): void {
+    new PairQrModal(this).open()
+  }
+
+  /** 手机扫码跳回来时走这里：先校验，再按 WS → HTTP 的顺序配对。 */
+  private async handlePairParams(params: Record<string, string>): Promise<void> {
+    const payload = normalizePayload(params)
+    if (!payload) {
+      this.notify(this.t('pair.fail', { e: 'bad-link' }))
+      return
+    }
+    const check = checkPairing(payload, { now: Date.now(), selfDeviceId: this.state.deviceId })
+    if (check === 'self') {
+      this.notify(this.t('pair.self'))
+      return
+    }
+    if (check !== 'ok') {
+      this.notify(this.t('pair.expired'))
+      return
+    }
+
+    const platform = this.isMobile ? 'mobile' : 'desktop'
+    let paired: { token: string; peerId: string; deviceId: string; deviceName: string; platform: 'desktop' | 'mobile' }
+    let transport: 'ws' | 'http' = 'ws'
+    try {
+      paired = await pairWithPeerWs({
+        address: payload.address,
+        code: payload.code,
+        deviceId: this.state.deviceId,
+        deviceName: this.settings.deviceName,
+        platform,
+        encryption: this.settings.encryption,
+      })
+    } catch {
+      try {
+        paired = await pairWithPeer({
+          address: payload.address,
+          code: payload.code,
+          deviceId: this.state.deviceId,
+          deviceName: this.settings.deviceName,
+          platform,
+          encryption: this.settings.encryption,
+          http: async (req) => {
+            const res = await requestUrl({
+              url: req.url,
+              method: 'POST',
+              headers: req.headers,
+              body: req.body,
+              throw: false,
+            })
+            return { status: res.status, text: res.text }
+          },
+        })
+        transport = 'http'
+      } catch (error) {
+        const code = error instanceof Error ? error.message : String(error)
+        this.notify(this.t('pair.fail', { e: code }), 7000)
+        return
+      }
+    }
+
+    const existing = this.settings.peers.find((peer) => peer.id === payload.deviceId)
+    if (existing) {
+      existing.token = paired.token
+      existing.address = payload.address
+      existing.transport = transport
+      existing.hasServer = true
+      await this.saveSettings()
+      this.updateStatus()
+    } else {
+      await this.addPeer({
+        id: payload.deviceId,
+        name: payload.deviceName,
+        address: payload.address,
+        token: paired.token,
+        platform: payload.platform,
+        hasServer: true,
+        autoSync: true,
+        transport,
+      })
+    }
+    this.notify(this.t('pair.success', { name: payload.deviceName }))
+  }
+
   private nodeBuiltin(name: string): unknown {
     const req = (window as unknown as { require?: (id: string) => unknown }).require
     if (typeof req !== 'function') return null
@@ -333,6 +454,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   private stopServer(): void {
+    if (this.discovery) {
+      this.discovery.close()
+      this.discovery = null
+    }
+    if (this.wsServer) {
+      this.wsServer.close()
+      this.wsServer = null
+    }
     if (this.server) {
       this.server.close()
       this.server = null
@@ -355,64 +484,73 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     }
     this.starting = true
     try {
-      const server = await startSyncServer(
-        {
-          http,
-          deviceId: this.state.deviceId,
-          deviceName: () => this.settings.deviceName,
-          platform: this.isMobile ? 'mobile' : 'desktop',
-          encryption: this.settings.encryption,
-          getManifest: () => this.engine.manifest(),
-          readFile: async (path) => {
-            const clean = normalizeVaultPath(path)
-            if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
-              throw new Error('path-not-syncable')
-            }
-            return this.port.read(clean)
-          },
-          writeFile: (path, bytes) => this.engine.applyIncomingFile(path, bytes),
-          deleteFile: (path) => this.engine.applyIncomingDelete(path),
-          getData: async (collection, ids) => this.engine.incomingData(collection, ids),
-          putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
-          commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
-          getPairCode: () => this.ensurePairCode(),
-          pair: async (info) => {
-            const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
-            const token = existing?.token ?? randomHex(24)
-            if (!existing) {
-              this.settings.peers.push({
-                id: info.deviceId,
-                name: info.deviceName || 'device',
-                address: '',
-                token,
-                platform: info.platform,
-                hasServer: false,
-                autoSync: true,
-              })
-              await this.saveSettings()
-              this.notify(this.t('toast.paired', { name: info.deviceName }))
-              this.updateStatus()
-            }
-            return { token, peerId: this.state.deviceId }
-          },
-          findPeerByKey: (key, encrypted) => {
-            for (const peer of this.settings.peers) {
-              const expected = encrypted ? keyIdOf(peer.token) : peer.token
-              if (expected === key) return { id: peer.id, token: peer.token }
-            }
-            return null
-          },
-          acquireLock: () => true,
-          releaseLock: () => undefined,
-          log: (message) => console.debug(`[bz sync] ${message}`),
+      const deps: ServerDeps = {
+        http,
+        deviceId: this.state.deviceId,
+        deviceName: () => this.settings.deviceName,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+        encryption: this.settings.encryption,
+        getManifest: () => this.engine.manifest(),
+        readFile: async (path) => {
+          const clean = normalizeVaultPath(path)
+          if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
+            throw new Error('path-not-syncable')
+          }
+          return this.port.read(clean)
         },
-        this.settings.port || DEFAULT_PORT,
-      )
+        writeFile: (path, bytes) => this.engine.applyIncomingFile(path, bytes),
+        deleteFile: (path) => this.engine.applyIncomingDelete(path),
+        getData: async (collection, ids) => this.engine.incomingData(collection, ids),
+        putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
+        commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
+        getPairCode: () => this.ensurePairCode(),
+        pair: async (info) => {
+          const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
+          const token = existing?.token ?? randomHex(24)
+          if (!existing) {
+            this.settings.peers.push({
+              id: info.deviceId,
+              name: info.deviceName || 'device',
+              address: '',
+              token,
+              platform: info.platform,
+              hasServer: false,
+              autoSync: true,
+            })
+            await this.saveSettings()
+            this.notify(this.t('toast.paired', { name: info.deviceName }))
+            this.updateStatus()
+          }
+          return { token, peerId: this.state.deviceId }
+        },
+        findPeerByKey: (key, encrypted) => {
+          for (const peer of this.settings.peers) {
+            const expected = encrypted ? keyIdOf(peer.token) : peer.token
+            if (expected === key) return { id: peer.id, token: peer.token }
+          }
+          return null
+        },
+        acquireLock: () => true,
+        releaseLock: () => undefined,
+        log: (message) => console.debug(`[bz sync] ${message}`),
+      }
+      const server = await startSyncServer(deps, this.settings.port || DEFAULT_PORT)
       this.server = server
+      if (this.settings.wsEnabled !== false) {
+        try {
+          // 动态 import：ws-server 只在桌面端加载，手机端不会执行握手/帧解析代码。
+          const { attachWsServer } = await import('./platform/ws-server')
+          this.wsServer = attachWsServer(deps, server.raw)
+        } catch (error) {
+          console.error('[bz sync] ws server failed', error)
+          this.serverError = error instanceof Error ? error.message : String(error)
+        }
+      }
       if (server.port !== this.settings.port) {
         this.settings.port = server.port
         await this.saveSettings()
       }
+      if (this.settings.discoveryEnabled !== false) this.startDiscovery()
       await this.engine.ledger.append({
         at: Date.now(),
         peerId: '',
@@ -429,6 +567,44 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.starting = false
       this.updateStatus()
     }
+  }
+
+  private startDiscovery(): void {
+    if (this.discovery || !this.server) return
+    const dgram = this.nodeBuiltin('dgram')
+    if (!dgram) return
+    void (async () => {
+      try {
+        const { startDiscovery } = await import('./platform/discovery')
+        this.discovery = startDiscovery({
+          dgram,
+          deviceId: this.state.deviceId,
+          deviceName: this.settings.deviceName,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          serverPort: this.server?.port ?? this.settings.port,
+          onPeer: (peer) => this.onDiscovered(peer),
+          log: (message) => console.debug(`[bz sync] ${message}`),
+        })
+      } catch (error) {
+        console.error('[bz sync] discovery failed', error)
+      }
+    })()
+  }
+
+  private onDiscovered(peer: DiscoveredPeer): void {
+    this.discovered.set(peer.deviceId, peer)
+    const known = this.settings.peers.find((item) => item.id === peer.deviceId)
+    if (known && known.address !== peer.address) {
+      known.address = peer.address
+      known.lastSeenAt = peer.lastSeenAt
+      void this.saveSettings().then(() => this.updateStatus())
+    }
+  }
+
+  /** 最近 15 秒内还在广播、且不是自己的设备。 */
+  discoveredPeers(): DiscoveredPeer[] {
+    const cutoff = Date.now() - 15_000
+    return [...this.discovered.values()].filter((peer) => peer.lastSeenAt >= cutoff && peer.deviceId !== this.state.deviceId)
   }
 
   async cleanResolved(): Promise<void> {
@@ -460,6 +636,18 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   openResolver(conflict: ConflictRecord): void {
     new ResolverModal(this, conflict).open()
+  }
+
+  fileVersions(path: string): VersionEntry[] {
+    return this.engine.fileVersions(path)
+  }
+
+  async restoreVersion(path: string, hash: string): Promise<void> {
+    await this.engine.restoreVersion(path, hash)
+  }
+
+  openVersions(path: string): void {
+    new VersionsModal(this, path).open()
   }
 
   openLogs(): void {

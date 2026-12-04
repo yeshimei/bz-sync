@@ -74,6 +74,28 @@ export class SyncSettingTab extends PluginSettingTab {
 
       if (this.host.settings.serverEnabled) {
         new Setting(el)
+          .setName(t('settings.server.ws'))
+          .setDesc(t('settings.server.wsDesc'))
+          .addToggle((toggle) => {
+            toggle.setValue(this.host.settings.wsEnabled)
+            toggle.onChange((value) => {
+              this.host.settings.wsEnabled = value
+              void this.host.saveSettings().then(() => this.host.restartServer())
+            })
+          })
+
+        new Setting(el)
+          .setName(t('settings.server.discovery'))
+          .setDesc(t('settings.server.discoveryDesc'))
+          .addToggle((toggle) => {
+            toggle.setValue(this.host.settings.discoveryEnabled)
+            toggle.onChange((value) => {
+              this.host.settings.discoveryEnabled = value
+              void this.host.saveSettings().then(() => this.host.restartServer())
+            })
+          })
+
+        new Setting(el)
           .setName(t('settings.server.port'))
           .addText((text) => {
             text.inputEl.type = 'number'
@@ -99,6 +121,7 @@ export class SyncSettingTab extends PluginSettingTab {
           this.host.refreshPairCode()
           this.display()
         }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        makeButton(codeRow, t('pair.qrButton'), () => this.host.showPairQr(), 'bz-sync-btn bz-sync-btn-primary bz-sync-btn-small')
         info.createDiv({ text: t('settings.server.codeDesc'), cls: 'bz-sync-muted' })
         if (this.host.serverError) {
           info.createDiv({ text: t('settings.server.failed', { e: this.host.serverError }), cls: 'bz-sync-error' })
@@ -110,12 +133,28 @@ export class SyncSettingTab extends PluginSettingTab {
     if (this.host.settings.peers.length === 0) {
       el.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-muted bz-sync-note' })
     }
+    const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
+    const nearby = this.host.discoveredPeers().filter((peer) => !pairedIds.has(peer.deviceId))
+    if (nearby.length > 0) {
+      new Setting(el).setName(t('settings.discovered.heading')).setHeading()
+      el.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })
+      for (const found of nearby) {
+        const row = makeCard(el, 'bz-sync-peer-setting')
+        const main = row.createDiv('bz-sync-peer-main')
+        main.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
+        main.createDiv({ text: found.address, cls: 'bz-sync-mono bz-sync-muted' })
+        makeButton(row, t('settings.discovered.pair'), () => {
+          new PairModal(this.host, found.address).open()
+        }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      }
+    }
     for (const peer of this.host.settings.peers) {
       const row = makeCard(el, 'bz-sync-peer-setting')
       const main = row.createDiv('bz-sync-peer-main')
       main.createDiv({ text: peer.name, cls: 'bz-sync-peer-name' })
       if (peer.address) {
-        main.createDiv({ text: peer.address, cls: 'bz-sync-mono bz-sync-muted' })
+        const transport = peer.transport === 'ws' ? 'WebSocket' : 'HTTP'
+        main.createDiv({ text: `${peer.address} · ${transport}`, cls: 'bz-sync-mono bz-sync-muted' })
       }
       main.createDiv({
         text: t('settings.peers.lastSync', { t: formatRelative(peer.lastSyncAt, t) }),
@@ -156,6 +195,36 @@ export class SyncSettingTab extends PluginSettingTab {
         toggle.onChange((value) => {
           this.host.settings.notifyOnConflict = value
           void this.host.saveSettings()
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.deleteGuard'))
+      .setDesc(t('settings.scope.deleteGuardDesc'))
+      .addText((text) => {
+        text.inputEl.type = 'number'
+        text.setValue(String(this.host.settings.deleteGuardPercent))
+        text.onChange((value) => {
+          const percent = Number.parseInt(value, 10)
+          if (Number.isFinite(percent) && percent >= 0 && percent <= 100) {
+            this.host.settings.deleteGuardPercent = percent
+            void this.host.saveSettings()
+          }
+        })
+      })
+
+    new Setting(el)
+      .setName(t('settings.scope.deleteGuardMin'))
+      .setDesc(t('settings.scope.deleteGuardMinDesc'))
+      .addText((text) => {
+        text.inputEl.type = 'number'
+        text.setValue(String(this.host.settings.deleteGuardMin))
+        text.onChange((value) => {
+          const min = Number.parseInt(value, 10)
+          if (Number.isFinite(min) && min >= 1 && min <= 1000) {
+            this.host.settings.deleteGuardMin = min
+            void this.host.saveSettings()
+          }
         })
       })
 

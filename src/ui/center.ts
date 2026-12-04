@@ -118,9 +118,10 @@ export class PairModal extends Modal {
   private statusEl: HTMLElement | null = null
   private busy = false
 
-  constructor(host: SyncHost) {
+  constructor(host: SyncHost, initialAddress = '') {
     super(host.app)
     this.host = host
+    this.address = initialAddress
   }
 
   override onOpen(): void {
@@ -148,6 +149,7 @@ export class PairModal extends Modal {
         this.host.refreshPairCode()
         this.render()
       }, 'bz-sync-btn bz-sync-btn-ghost')
+      makeButton(codeRow, t('pair.qrButton'), () => this.host.showPairQr(), 'bz-sync-btn bz-sync-btn-primary')
       box.createDiv({ text: this.host.addresses().join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
       box.createDiv({ text: t('settings.server.codeDesc'), cls: 'bz-sync-muted' })
     } else {

@@ -59,6 +59,19 @@ export interface FilePutRequest {
   data: string
 }
 
+/** 断点续传：先问服务端已经收到多少字节，再从那里继续。 */
+export interface UploadStatusRequest {
+  op: 'upload-status'
+  path: string
+  total: number
+  hash: string
+}
+
+export interface UploadStatusResponse {
+  ok: true
+  received: number
+}
+
 export interface DataGetRequest {
   op: 'data-get'
   collection: string
@@ -99,6 +112,7 @@ export type ApiRequest =
   | { op: 'state' }
   | FileGetRequest
   | FilePutRequest
+  | UploadStatusRequest
   | { op: 'file-del'; path: string }
   | DataGetRequest
   | DataPutRequest

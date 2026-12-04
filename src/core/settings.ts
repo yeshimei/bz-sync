@@ -8,6 +8,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
   return {
     deviceName: platformName,
     serverEnabled: true,
+    wsEnabled: true,
+    discoveryEnabled: true,
     port: DEFAULT_PORT,
     peers: [],
     autoSync: true,
@@ -19,6 +21,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     autoReloadBill: true,
     encryption: true,
     notifyOnConflict: true,
+    deleteGuardPercent: 30,
+    deleteGuardMin: 5,
   }
 }
 
@@ -39,6 +43,7 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     platform,
     hasServer: peer.hasServer !== false,
     autoSync: peer.autoSync !== false,
+    transport: peer.transport === 'ws' ? 'ws' : 'http',
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
   }
@@ -55,6 +60,8 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
   return {
     deviceName: typeof value.deviceName === 'string' && value.deviceName.trim() ? value.deviceName.trim() : base.deviceName,
     serverEnabled: value.serverEnabled !== false,
+    wsEnabled: value.wsEnabled !== false,
+    discoveryEnabled: value.discoveryEnabled !== false,
     port: Number.isFinite(port) && port >= 1024 && port <= 65535 ? Math.floor(port) : DEFAULT_PORT,
     peers,
     autoSync: value.autoSync !== false,
@@ -76,5 +83,13 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
     autoReloadBill: value.autoReloadBill !== false,
     encryption: value.encryption !== false,
     notifyOnConflict: value.notifyOnConflict !== false,
+    deleteGuardPercent:
+      typeof value.deleteGuardPercent === 'number' && value.deleteGuardPercent >= 0 && value.deleteGuardPercent <= 100
+        ? Math.floor(value.deleteGuardPercent)
+        : base.deleteGuardPercent,
+    deleteGuardMin:
+      typeof value.deleteGuardMin === 'number' && value.deleteGuardMin >= 1 && value.deleteGuardMin <= 1000
+        ? Math.floor(value.deleteGuardMin)
+        : base.deleteGuardMin,
   }
 }
