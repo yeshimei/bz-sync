@@ -12,6 +12,7 @@ import {
   parseSpaceCodeInput,
   spaceFingerprint,
   storageErrorText,
+  storageEditCopy,
   storageSpaceLink,
 } from './storage-ui'
 
@@ -178,12 +179,13 @@ export class StorageEditModal extends Modal {
   private render(): void {
     const t = this.host.t
     const el = this.contentEl
+    const copy = storageEditCopy(this.draft.kind, this.existing !== null)
     el.empty()
     el.createEl('h2', {
-      text: this.existing ? t('storage.edit') : t('storage.add'),
+      text: t(copy.title),
       cls: 'bz-sync-title',
     })
-    el.createDiv({ text: t('storage.desc'), cls: 'bz-sync-muted bz-sync-note' })
+    el.createDiv({ text: t(copy.desc), cls: 'bz-sync-muted bz-sync-note' })
 
     new Setting(el)
       .setName(t('storage.field.kind'))
@@ -201,20 +203,22 @@ export class StorageEditModal extends Modal {
 
     new Setting(el)
       .setName(t('storage.field.name'))
-      .setDesc(t('storage.field.nameDesc'))
+      .setDesc(t(copy.nameDesc))
       .addText((text) => {
         text.setValue(this.draft.name)
+        text.inputEl.placeholder = t(copy.namePlaceholder)
         text.onChange((value) => {
           this.draft.name = value
         })
       })
 
     new Setting(el)
-      .setName(t('storage.field.endpoint'))
-      .setDesc(t('storage.field.endpointDesc'))
+      .setName(t(copy.endpointLabel))
+      .setDesc(t(copy.endpointDesc))
       .addText((text) => {
         text.setValue(this.draft.endpoint)
         text.inputEl.type = 'url'
+        text.inputEl.placeholder = t(copy.endpointPlaceholder)
         text.onChange((value) => {
           this.draft.endpoint = value
         })
@@ -307,8 +311,8 @@ export class StorageEditModal extends Modal {
     }
 
     new Setting(el)
-      .setName(t('storage.field.prefix'))
-      .setDesc(t('storage.field.prefixDesc'))
+      .setName(t(copy.prefixLabel))
+      .setDesc(t(copy.prefixDesc))
       .addText((text) => {
         text.setValue(this.draft.prefix)
         text.onChange((value) => {
@@ -328,7 +332,7 @@ export class StorageEditModal extends Modal {
 
     new Setting(el)
       .setName(t('storage.field.allowInsecureHttp'))
-      .setDesc(t('storage.field.allowInsecureHttpDesc'))
+      .setDesc(t(copy.insecureDesc))
       .addToggle((toggle) => {
         toggle.setValue(this.draft.allowInsecureHttp)
         toggle.onChange((value) => {
@@ -338,7 +342,7 @@ export class StorageEditModal extends Modal {
       })
 
     if (isInsecureHttpEndpoint(this.draft.endpoint.trim())) {
-      el.createDiv({ text: t('storage.field.allowInsecureHttpWarn'), cls: 'bz-sync-error' })
+      el.createDiv({ text: t(copy.insecureWarn), cls: 'bz-sync-error' })
     }
     if (this.error) el.createDiv({ text: this.error, cls: 'bz-sync-error' })
 

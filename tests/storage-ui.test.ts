@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
 import { createSpace } from '../src/platform/storage-crypto'
+import { en, zh } from '../src/i18n/strings'
 import type { T } from '../src/ui/common'
+import * as storageUi from '../src/ui/storage-ui'
 import {
   isInsecureHttpEndpoint,
   maskSpaceCode,
@@ -113,5 +115,90 @@ describe('直连存储 UI 纯辅助：地址/种类/错误码', () => {
     expect(storageErrorText(t, undefined)).toBe('storage.err.unknown')
     // 未知码（可能夹带原始 message）一律落到通用文案，不回显原文
     expect(storageErrorText(t, 'secret-password-in-message')).toBe('storage.err.unknown')
+  })
+})
+
+describe('存储编辑弹层按 kind 的文案映射（storageEditCopy）', () => {
+  const kindOf = (kind: 'webdav' | 's3', editing: boolean): Record<string, string> => {
+    // 先断言 helper 存在（TDD 红：实现前这里失败），再做类型转换调用
+    expect(typeof (storageUi as unknown as Record<string, unknown>).storageEditCopy).toBe('function')
+    return storageUi.storageEditCopy(kind, editing) as unknown as Record<string, string>
+  }
+
+  it('WebDAV：标题/说明/endpoint/name/prefix/insecure 沿用原文案 key；add 与 edit 标题区分', () => {
+    const add = kindOf('webdav', false)
+    const edit = kindOf('webdav', true)
+    expect(add).toMatchObject({
+      title: 'storage.addWebdav',
+      desc: 'storage.descWebdav',
+      endpointLabel: 'storage.field.endpoint',
+      endpointDesc: 'storage.field.endpointDesc',
+      nameDesc: 'storage.field.nameDesc',
+      namePlaceholder: 'storage.field.namePlaceholder',
+      prefixLabel: 'storage.field.prefix',
+      prefixDesc: 'storage.field.prefixDesc',
+      insecureDesc: 'storage.field.allowInsecureHttpDesc',
+      insecureWarn: 'storage.field.allowInsecureHttpWarn',
+    })
+    expect(edit.title).toBe('storage.editWebdav')
+    expect(edit.endpointLabel).toBe('storage.field.endpoint')
+    expect(edit.endpointDesc).toBe('storage.field.endpointDesc')
+  })
+
+  it('S3：标题/说明/endpoint/name/prefix/insecure 全部用 S3 专用 key（与 WebDAV 不同）；add 与 edit 标题区分', () => {
+    const add = kindOf('s3', false)
+    const edit = kindOf('s3', true)
+    expect(add).toMatchObject({
+      title: 'storage.addS3',
+      desc: 'storage.descS3',
+      endpointLabel: 'storage.field.endpointS3',
+      endpointDesc: 'storage.field.endpointDescS3',
+      endpointPlaceholder: 'storage.field.endpointPlaceholderS3',
+      nameDesc: 'storage.field.nameDescS3',
+      namePlaceholder: 'storage.field.namePlaceholderS3',
+      prefixLabel: 'storage.field.prefixS3',
+      prefixDesc: 'storage.field.prefixDescS3',
+      insecureDesc: 'storage.field.allowInsecureHttpDescS3',
+      insecureWarn: 'storage.field.allowInsecureHttpWarnS3',
+    })
+    expect(edit.title).toBe('storage.editS3')
+    expect(edit.desc).toBe('storage.descS3')
+    const webdav = kindOf('webdav', false)
+    for (const key of ['title', 'desc', 'endpointLabel', 'endpointDesc', 'endpointPlaceholder', 'nameDesc', 'namePlaceholder', 'prefixLabel', 'prefixDesc', 'insecureDesc', 'insecureWarn']) {
+      expect(add[key], key).not.toBe(webdav[key])
+    }
+  })
+
+  it('zh/en 文案：S3 的标题/说明/endpoint 不含 WebDAV/DAV 字样，含 S3/bucket 说明；WebDAV 原文案保留', () => {
+    const add = kindOf('s3', false)
+    const edit = kindOf('s3', true)
+    for (const [lang, table] of [['zh', zh], ['en', en]] as const) {
+      const text = (key: string): string => (table as Record<string, string>)[key] ?? ''
+      for (const key of [
+        'title', 'desc', 'endpointLabel', 'endpointDesc', 'endpointPlaceholder', 'nameDesc', 'namePlaceholder',
+        'prefixLabel', 'prefixDesc', 'insecureDesc', 'insecureWarn',
+      ]) {
+        expect(text(add[key]!), `${lang}:${add[key]}`).toBeTruthy()
+      }
+      expect(text(edit.title!)).toMatch(/S3/)
+      expect(text(add.title!)).toMatch(/S3/)
+      expect(text(add.endpointLabel!)).toMatch(/S3/)
+      expect(text(add.endpointLabel!)).not.toMatch(/WebDAV|DAV 根/)
+      expect(text(add.endpointDesc!)).toMatch(/S3/)
+      expect(text(add.endpointDesc!)).toMatch(/bucket/i)
+      expect(text(add.endpointDesc!)).not.toMatch(/WebDAV|DAV 根|DAV root/)
+      expect(text(add.endpointPlaceholder!)).toMatch(/^https:\/\//)
+      expect(text(add.desc!)).toMatch(/S3/)
+      expect(text(add.desc!)).not.toMatch(/WebDAV/)
+      expect(text(add.nameDesc!)).not.toMatch(/Nextcloud|WebDAV/)
+      expect(text(add.prefixDesc!)).not.toMatch(/DAV/)
+      expect(text(add.insecureDesc!)).not.toMatch(/Basic/)
+      expect(text(add.insecureWarn!)).not.toMatch(/Basic|用户名|password|Password/)
+      // WebDAV 原文案保留
+      expect(text('storage.field.endpoint')).toMatch(/WebDAV/)
+      expect(text('storage.field.endpointDesc')).toMatch(/DAV 根|DAV root/)
+      expect(text('storage.descWebdav')).toMatch(/WebDAV/)
+      expect(text('storage.addWebdav')).toMatch(/WebDAV/)
+    }
   })
 })

@@ -169,6 +169,52 @@ export function storageKindLabel(t: T, kind: string): string {
   return kind.toUpperCase()
 }
 
+/** 添加/编辑存储弹层的按种类文案键（纯映射，便于单测；WebDAV 旧的通用键保持不变）。 */
+export interface StorageEditCopy {
+  title: I18nKey
+  desc: I18nKey
+  nameDesc: I18nKey
+  namePlaceholder: I18nKey
+  endpointLabel: I18nKey
+  endpointDesc: I18nKey
+  endpointPlaceholder: I18nKey
+  prefixLabel: I18nKey
+  prefixDesc: I18nKey
+  insecureDesc: I18nKey
+  insecureWarn: I18nKey
+}
+
+export function storageEditCopy(kind: 'webdav' | 's3', editing: boolean): StorageEditCopy {
+  if (kind === 's3') {
+    return {
+      title: editing ? 'storage.editS3' : 'storage.addS3',
+      desc: 'storage.descS3',
+      nameDesc: 'storage.field.nameDescS3',
+      namePlaceholder: 'storage.field.namePlaceholderS3',
+      endpointLabel: 'storage.field.endpointS3',
+      endpointDesc: 'storage.field.endpointDescS3',
+      endpointPlaceholder: 'storage.field.endpointPlaceholderS3',
+      prefixLabel: 'storage.field.prefixS3',
+      prefixDesc: 'storage.field.prefixDescS3',
+      insecureDesc: 'storage.field.allowInsecureHttpDescS3',
+      insecureWarn: 'storage.field.allowInsecureHttpWarnS3',
+    }
+  }
+  return {
+    title: editing ? 'storage.editWebdav' : 'storage.addWebdav',
+    desc: 'storage.descWebdav',
+    nameDesc: 'storage.field.nameDesc',
+    namePlaceholder: 'storage.field.namePlaceholder',
+    endpointLabel: 'storage.field.endpoint',
+    endpointDesc: 'storage.field.endpointDesc',
+    endpointPlaceholder: 'storage.field.endpointPlaceholder',
+    prefixLabel: 'storage.field.prefix',
+    prefixDesc: 'storage.field.prefixDesc',
+    insecureDesc: 'storage.field.allowInsecureHttpDesc',
+    insecureWarn: 'storage.field.allowInsecureHttpWarn',
+  }
+}
+
 /** 列表/中心显示的地址：WebDAV = host+path；S3 = host + bucket（bucket 为空时只显示 host） */
 export function storageEndpointLabel(cfg: Pick<StorageConfig, 'kind' | 'endpoint' | 'bucket'>): string {
   const host = storageHostLabel(cfg.endpoint)
