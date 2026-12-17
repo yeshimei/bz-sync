@@ -192,7 +192,12 @@ export class S3Store implements RemoteStore {
   constructor(options: S3StoreOptions) {
     const endpoint = parseEndpoint(options.endpoint)
     const bucket = String(options.bucket ?? '').trim()
-    if (!bucket || bucket.length > 255 || /[\s/\\]/.test(bucket) || /[\u0000-\u001f\u007f]/.test(bucket)) {
+    let bucketHasControl = false
+    for (let i = 0; i < bucket.length; i += 1) {
+      const code = bucket.charCodeAt(i)
+      if (code < 0x20 || code === 0x7f) bucketHasControl = true
+    }
+    if (!bucket || bucket.length > 255 || /[\s/\\]/.test(bucket) || bucketHasControl) {
       throw new RemoteError('bad-url', 'invalid s3 bucket')
     }
     this.http = options.http
