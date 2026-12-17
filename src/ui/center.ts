@@ -197,6 +197,7 @@ export class SyncCenterModal extends Modal {
     if (!this.host.isMobile) {
       const nearbyBox = el.createDiv('bz-sync-nearby')
       nearbyBox.createDiv({ text: t('settings.discovered.heading'), cls: 'bz-sync-section-title' })
+      nearbyBox.createDiv({ text: t('lanPair.securityHint'), cls: 'bz-sync-muted bz-sync-note' })
       const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
       const nearby = this.host
         .discoveredPeers()

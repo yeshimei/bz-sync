@@ -36,6 +36,8 @@ export class SyncSettingTab extends PluginSettingTab {
       if (!this.nearbyBox?.isConnected) return
       this.renderNearby()
     }, 2_000)
+    // 卸载时由插件统一清理（即使设置页未走 hide）
+    this.host.registerWindowInterval?.(this.nearbyTimer)
   }
 
   private renderNearby(): void {
@@ -45,6 +47,7 @@ export class SyncSettingTab extends PluginSettingTab {
     box.empty()
     box.createDiv({ text: t('settings.discovered.heading'), cls: 'bz-sync-section-title' })
     box.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })
+    box.createDiv({ text: t('lanPair.securityHint'), cls: 'bz-sync-muted bz-sync-note' })
     const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
     const nearby = this.host
       .discoveredPeers()

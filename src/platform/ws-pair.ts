@@ -18,7 +18,7 @@ export async function answerPairHello(
   remote: string,
   id: string,
 ): Promise<WsPairReply> {
-  if (!rateLimit.allowed(remote)) {
+  if (!rateLimit.begin(remote)) {
     return {
       frame: encodeWsFrame({ t: 'pair-hello', id, ok: false, error: 'too-many-attempts' }),
       close: { code: 4009, reason: 'too-many-attempts' },
@@ -53,7 +53,7 @@ export async function answerPair(
   pair: WsPair,
 ): Promise<WsPairReply> {
   const id = String(pair.id || '').slice(0, 64)
-  if (!rateLimit.allowed(remote)) {
+  if (!rateLimit.begin(remote)) {
     return {
       frame: encodeWsFrame({ t: 'pair', id, ok: false, error: 'too-many-attempts' }),
       close: { code: 4009, reason: 'too-many-attempts' },
@@ -61,7 +61,6 @@ export async function answerPair(
   }
   const paired = await finishPair(deps, sessions, pair)
   if (!paired.ok) {
-    rateLimit.fail(remote)
     return { frame: encodeWsFrame({ t: 'pair', id, ok: false, error: paired.error }) }
   }
   rateLimit.success(remote)

@@ -1,10 +1,11 @@
 /**
- * 发现一键配对的请求端流程：
- * hello 校验发现记录身份 → 生成 6 位确认码/ECDH 密钥发起请求 → 显示/等待对端用户允许（可取消/60s 超时）
- * → 允许后用确认码作 auth key 计算既有 ECDH/HMAC 证明并解密一次性 token。
- * 确认码只在内存与本机 UI 展示，不写日志、不进错误文本。
+ * 发现一键配对的请求端流程（H2 修订）：
+ * hello 校验发现记录身份 → 生成 requestId/ECDH 密钥发起请求（请求体不含确认码）
+ * → 目标设备本机生成 6 位确认码只显示在其屏幕 → 目标用户允许 + 请求端用户读取对端屏幕码并输入
+ * → 用该码作 auth key 计算既有 ECDH/HMAC proof（只发送 proof，不上网确认码）→ 解密 token 并绑定校验身份。
+ * 请求端不持有/不显示目标确认码原文；确认码只在本机输入内存中用于本地 HMAC 计算，不写日志/错误/存储。
  */
-import { randomBytes, randomHex, openValue } from '../core/crypto'
+import { randomHex, openValue } from '../core/crypto'
 import type { PairResponse } from '../core/protocol'
 import type { Platform } from '../core/types'
 import {
@@ -19,7 +20,10 @@ import { SyncHttpError, helloPeer, type HttpFn } from './client'
 import { LAN_PAIR_WAIT_TIMEOUT_MS } from './lan-pairing'
 
 export interface LanPairHooks {
-  onCode?: (code: string, expiresAt: number) => void
+  /** 请求端 UI：提示用户读取目标设备屏幕上的 6 位确认码并输入；只在本地内存返回，不随请求发送 */
+  requestCode?: (context: { expiresAt: number }) => Promise<string> | string
+  /** 测试/自动化可直接给出从目标屏幕读到的码（等价 requestCode 立即返回） */
+  code?: string
   onStatus?: (status: 'waiting' | 'allowed') => void
   signal?: AbortSignal
 }
@@ -46,6 +50,12 @@ export interface LanPairClientResult {
   platform: Platform
 }
 
+interface CodeState {
+  done: boolean
+  value?: string
+  error?: unknown
+}
+
 function endpoint(address: string): string {
   const base = address.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')
   return `http://${base}/api`
@@ -61,12 +71,6 @@ function codeError(res: { status: number; text: string }, fallback: string): Syn
   }
   if (!code) code = res.status === 403 ? fallback : `http-${res.status}`
   return new SyncHttpError(code, res.status)
-}
-
-function randomSixDigitCode(): string {
-  const bytes = randomBytes(4)
-  const n = (((bytes[0] ?? 0) << 24) | ((bytes[1] ?? 0) << 16) | ((bytes[2] ?? 0) << 8) | (bytes[3] ?? 0)) >>> 0
-  return String(n % 1_000_000).padStart(6, '0')
 }
 
 function abortError(): SyncHttpError {
@@ -116,7 +120,65 @@ async function postLan(
   }
 }
 
-/** 发现一键配对请求端：hello 核对 discovered deviceId，然后等待对端桌面允许并兑换 token（只落本机）。 */
+/** 等用户输入目标屏幕上的确认码，同时遵守整体等待截止/取消信号（不读取/不推断任何远程码）。 */
+function waitForUserCode(
+  state: CodeState,
+  deadline: number,
+  now: () => number,
+  signal?: AbortSignal,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let timer: number | null = null
+    const cleanup = (): void => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = (): void => {
+      if (state.done) {
+        cleanup()
+        if (state.error) {
+          reject(state.error instanceof Error ? state.error : new SyncHttpError('pair-failed'))
+        } else {
+          resolve(String(state.value ?? '').trim())
+        }
+        return
+      }
+      cleanup()
+      reject(new SyncHttpError('pair-code-required'))
+    }
+    const onAbort = (): void => {
+      cleanup()
+      reject(abortError())
+    }
+    const poll = (): void => {
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      if (state.done) {
+        finish()
+        return
+      }
+      if (now() >= deadline) {
+        cleanup()
+        reject(new SyncHttpError('pair-timeout'))
+        return
+      }
+      timer = window.setTimeout(poll, 15)
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    poll()
+  })
+}
+
+/** 发现一键配对请求端：hello 核对 discovered deviceId → 等待目标本机确认码由用户输入 → 允许后兑换 token。 */
 export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<LanPairClientResult> {
   if (opts.expectedDeviceId && opts.expectedDeviceId === opts.deviceId) throw new SyncHttpError('pair-self')
   const hello = await helloPeer({
@@ -131,8 +193,8 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
   }
   if (opts.signal?.aborted) throw abortError()
 
+  const verifiedDeviceId = hello.deviceId
   const requestId = randomHex(16)
-  const code = randomSixDigitCode()
   const keys = await createPairKeyPair()
   const sleep = opts.sleep ?? defaultSleep
   const now = opts.now ?? (() => Date.now())
@@ -147,29 +209,65 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
     }
   }
 
-  const requestRes = await postLan(opts.http, opts.address, {
-    op: 'pair-lan-request',
-    protocol: 1,
-    requestId,
-    code,
-    deviceId: opts.deviceId,
-    deviceName: opts.deviceName,
-    platform: opts.platform,
-    publicKey: keys.publicKey,
-  })
-  if (requestRes.status !== 200) throw codeError(requestRes, 'pair-failed')
-  let created: { ok?: unknown; requestId?: unknown; serverPublicKey?: unknown; salt?: unknown; expiresAt?: unknown }
+  // H2：请求体不包含确认码；码由目标本机生成并只显示在目标屏幕
+  let requestRes: { status: number; text: string }
   try {
-    created = JSON.parse(requestRes.text) as typeof created
-  } catch {
-    throw new SyncHttpError('pair-failed')
+    requestRes = await postLan(opts.http, opts.address, {
+      op: 'pair-lan-request',
+      protocol: 1,
+      requestId,
+      deviceId: opts.deviceId,
+      deviceName: opts.deviceName,
+      platform: opts.platform,
+      publicKey: keys.publicKey,
+    })
+  } catch (error) {
+    // 请求可能已在目标创建但响应超时/丢包：best-effort 取消，随后原样报错
+    await cancelRequest()
+    throw error
   }
-  if (!created || created.ok !== true) throw new SyncHttpError('pair-failed')
-  const serverPublicKey = typeof created.serverPublicKey === 'string' ? created.serverPublicKey : ''
-  const salt = typeof created.salt === 'string' ? created.salt : ''
-  const expiresAt = typeof created.expiresAt === 'number' ? created.expiresAt : 0
-  if (!serverPublicKey || !salt || !expiresAt) throw new SyncHttpError('pair-failed')
-  opts.onCode?.(code, expiresAt)
+  if (requestRes.status !== 200) throw codeError(requestRes, 'pair-failed')
+  // M2：对端已创建 pending 后，任何解析/字段失败都必须 best-effort 取消，别把待确认请求留 10 分钟
+  let serverPublicKey = ''
+  let salt = ''
+  let expiresAt = 0
+  try {
+    let created: { ok?: unknown; requestId?: unknown; serverPublicKey?: unknown; salt?: unknown; expiresAt?: unknown }
+    try {
+      created = JSON.parse(requestRes.text) as typeof created
+    } catch {
+      throw new SyncHttpError('pair-failed')
+    }
+    if (!created || created.ok !== true) throw new SyncHttpError('pair-failed')
+    serverPublicKey = typeof created.serverPublicKey === 'string' ? created.serverPublicKey : ''
+    salt = typeof created.salt === 'string' ? created.salt : ''
+    expiresAt = typeof created.expiresAt === 'number' ? created.expiresAt : 0
+    if (!serverPublicKey || !salt || !expiresAt) throw new SyncHttpError('pair-failed')
+  } catch (error) {
+    await cancelRequest()
+    throw error
+  }
+
+  const codeState: CodeState =
+    typeof opts.code === 'string'
+      ? { done: true, value: opts.code }
+      : { done: false }
+  if (!codeState.done && opts.requestCode) {
+    const requestCode = opts.requestCode
+    Promise.resolve()
+      .then(() => requestCode({ expiresAt }))
+      .then(
+        (value) => {
+          codeState.value = String(value ?? '')
+          codeState.done = true
+        },
+        (error: unknown) => {
+          codeState.error = error
+          codeState.done = true
+        },
+      )
+  }
+  opts.onStatus?.('waiting')
 
   let allowed = false
   try {
@@ -203,11 +301,18 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
           throw new SyncHttpError('pair-expired')
         case 'completed':
           throw new SyncHttpError('pair-request-used')
+        case 'completing':
+          throw new SyncHttpError('pair-request-busy')
         default:
           throw new SyncHttpError('pair-failed')
       }
     }
     opts.onStatus?.('allowed')
+
+    if (!codeState.done && !opts.requestCode) throw new SyncHttpError('pair-code-required')
+    const rawCode = await waitForUserCode(codeState, deadline, now, opts.signal)
+    const code = rawCode.trim()
+    if (!/^\d{6}$/.test(code)) throw new SyncHttpError('pair-code-wrong')
 
     const transcript = pairTranscript({
       pairId: requestId,
@@ -228,17 +333,25 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
     const shared = await derivePairSecret(keys.privateKey, serverPublicKey)
     const sessionKey = await pairSessionKey(shared, transcript)
     const parsed = await openValue<PairResponse>(completeRes.text, sessionKey)
-    if (!parsed.ok || !parsed.token) throw new SyncHttpError('pair-rejected')
+    // H2：绑定校验——解密响应的 peerId/deviceId 必须都是 hello 已验证的目标身份，否则不返回/不落 peer
+    if (
+      !parsed.ok ||
+      !parsed.token ||
+      parsed.peerId !== verifiedDeviceId ||
+      parsed.deviceId !== verifiedDeviceId
+    ) {
+      throw new SyncHttpError('pair-device-mismatch')
+    }
     return {
       token: parsed.token,
-      peerId: parsed.peerId,
-      deviceId: parsed.deviceId,
-      deviceName: parsed.deviceName,
+      peerId: verifiedDeviceId,
+      deviceId: verifiedDeviceId,
+      deviceName: parsed.deviceName || hello.deviceName,
       platform: parsed.platform,
     }
   } catch (error) {
-    const codeName = error instanceof SyncHttpError ? error.code : ''
-    if (codeName === 'pair-cancelled' || codeName === 'pair-timeout') await cancelRequest()
+    // M2：请求已创建后任何失败/取消/超时都 best-effort 取消对端 pending，避免占用/遗留弹层
+    await cancelRequest()
     throw error
   }
 }

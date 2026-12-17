@@ -62,4 +62,6 @@ export interface SyncHost {
   openRestoreCenter(): void
   notify(message: string, timeout?: number): void
   openSettings(): void
+  /** 可选：让 Obsidian 在插件卸载时自动清理 UI 定时器（设置页附近设备刷新） */
+  registerWindowInterval?(handle: number): void
 }

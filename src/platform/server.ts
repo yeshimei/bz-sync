@@ -107,6 +107,8 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   const locks = new Map<string, number>()
   const pairSessions = deps.pairSessions ?? new PairSessionStore()
   const pairRateLimit = deps.pairRateLimit ?? new PairRateLimiter()
+  // status/cancel 轻量限速（正常请求端 0.8s 轮询约 75/min，留足余量但仍封顶）
+  const lanPollRateLimit = new PairRateLimiter(600, 60_000)
   const replayCache = deps.replayCache ?? new ReplayCache()
   const lanPairing = deps.lanPairing ?? new LanPairingStore({
     ownerDeviceId: deps.deviceId,
@@ -153,7 +155,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
 
         if (parsed.op === 'pair-hello') {
           const remote = remoteOf(req)
-          if (!pairRateLimit.allowed(remote)) {
+          if (!pairRateLimit.begin(remote)) {
             send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
@@ -168,13 +170,12 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
 
         if (parsed.op === 'pair') {
           const remote = remoteOf(req)
-          if (!pairRateLimit.allowed(remote)) {
+          if (!pairRateLimit.begin(remote)) {
             send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
           const paired = await finishPair(deps, pairSessions, parsed)
           if (!paired.ok) {
-            pairRateLimit.fail(remote)
             send(res, 403, JSON.stringify({ ok: false, error: paired.error }))
             return
           }
@@ -184,22 +185,33 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
         }
 
         // S7 发现一键配对（新 op/路由；不改变旧 pair-hello/pair、二维码/手输行为）
+        if (
+          parsed.op === 'pair-lan-request' ||
+          parsed.op === 'pair-lan-status' ||
+          parsed.op === 'pair-lan-cancel' ||
+          parsed.op === 'pair-lan-complete'
+        ) {
+          if (!('protocol' in parsed) || parsed.protocol !== 1) {
+            send(res, 400, JSON.stringify({ ok: false, error: 'pair-protocol-mismatch' }))
+            return
+          }
+        }
+
         if (parsed.op === 'pair-lan-request') {
           const remote = remoteOf(req)
-          if (!pairRateLimit.allowed(remote)) {
+          if (!pairRateLimit.begin(remote)) {
             send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
+          // H2：请求体即使带了 code 也不读取/不使用；目标本机生成确认码，响应不含码
           const created = await lanPairing.request({
             requestId: typeof parsed.requestId === 'string' ? parsed.requestId : '',
-            code: typeof parsed.code === 'string' ? parsed.code : '',
             deviceId: typeof parsed.deviceId === 'string' ? parsed.deviceId : '',
             deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : '',
             platform: parsed.platform,
             publicKey: typeof parsed.publicKey === 'string' ? parsed.publicKey : '',
           })
           if (!created.ok) {
-            pairRateLimit.fail(remote)
             send(res, 403, JSON.stringify({ ok: false, error: created.error }))
             return
           }
@@ -208,6 +220,11 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
         }
 
         if (parsed.op === 'pair-lan-status') {
+          const remote = remoteOf(req)
+          if (!lanPollRateLimit.begin(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
+            return
+          }
           const status = lanPairing.status(typeof parsed.requestId === 'string' ? parsed.requestId : '')
           if (!status.ok) {
             send(res, 403, JSON.stringify({ ok: false, error: status.error ?? 'pair-request-missing' }))
@@ -218,6 +235,11 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
         }
 
         if (parsed.op === 'pair-lan-cancel') {
+          const remote = remoteOf(req)
+          if (!lanPollRateLimit.begin(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
+            return
+          }
           lanPairing.cancel(typeof parsed.requestId === 'string' ? parsed.requestId : '')
           send(res, 200, JSON.stringify({ ok: true }))
           return
@@ -225,7 +247,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
 
         if (parsed.op === 'pair-lan-complete') {
           const remote = remoteOf(req)
-          if (!pairRateLimit.allowed(remote)) {
+          if (!pairRateLimit.begin(remote)) {
             send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
@@ -234,7 +256,6 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
             typeof parsed.proof === 'string' ? parsed.proof : '',
           )
           if (!completed.ok) {
-            pairRateLimit.fail(remote)
             send(res, 403, JSON.stringify({ ok: false, error: completed.error }))
             return
           }
@@ -248,10 +269,10 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
               deviceName: deps.deviceName(),
               platform: deps.platform,
             }
+            // 成功只清空当前 IP 的失败/尝试计数；请求创建预算在 pair-lan-request 中另行保留
             pairRateLimit.success(remote)
             send(res, 200, await sealValue(payload, completed.sessionKey))
           } catch (error) {
-            pairRateLimit.fail(remote)
             const message = error instanceof Error ? error.message : 'pair-failed'
             send(res, 403, JSON.stringify({ ok: false, error: message }))
           }

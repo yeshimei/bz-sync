@@ -863,12 +863,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         deviceName: this.settings.deviceName,
         platform: this.isMobile ? 'mobile' : 'desktop',
         expectedDeviceId: peer.deviceId,
-        onCode: hooks.onCode,
+        requestCode: hooks.requestCode,
+        code: hooks.code,
         onStatus: hooks.onStatus,
         signal: hooks.signal,
       })
+      // H2：落 peer 只用发现记录并经 hello + 解密响应双重校验过的 deviceId，不信任响应里的任意 peerId
       await this.addPeer({
-        id: result.peerId,
+        id: peer.deviceId,
         name: result.deviceName || peer.deviceName,
         address: peer.address,
         token: result.token,
@@ -1007,5 +1009,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const setting = (this.app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting
     setting.open()
     setting.openTabById(this.manifest.id)
+  }
+
+  registerWindowInterval(handle: number): void {
+    this.registerInterval(handle)
   }
 }
