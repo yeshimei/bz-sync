@@ -35,7 +35,7 @@ const VIRTUAL_NAME =
 function kindOf(name: string): LanAddressKind {
   // Linux 可预测名：wlp*/wlx*/wlo* 是 Wi‑Fi；enp*/eno*/ens*/enx*/eth*/em* 是以太网
   if (/wi-?fi|wlan|wireless|无线|^wl/i.test(name)) return 'wifi'
-  if (/ethernet|以太网|本地连接|^(?:en[psox]?|eth|em)\w*\d/i.test(name)) return 'ethernet'
+  if (/ethernet|以太网|本地连接|^(?:en(?:o|p|s|x)\w*\d|en\d+|eth\d+|em\d+)/i.test(name)) return 'ethernet'
   return 'other'
 }
 
