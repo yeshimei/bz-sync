@@ -35,6 +35,8 @@ export interface ApiDeps {
   commit(peerId: string, req: CommitRequest): Promise<void>
   getPairCode(): { code: string; expiresAt: number; secret?: string }
   pair(info: PairInfo): Promise<PairResult>
+  /** S7 发现一键配对：判断请求设备是否已配对（已配对明确拒绝） */
+  hasPeer?(deviceId: string): boolean
   findPeerByKey(key: string, encrypted: boolean): { id: string; token: string } | null
   /** 全局同步锁；不传时退回旧的 per-connection 锁表 */
   syncLock?: {
