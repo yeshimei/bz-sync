@@ -771,16 +771,11 @@ describe('manifest 资源上限（M2）', () => {
       ),
     ).rejects.toMatchObject({ code: 'manifest-too-large' })
 
-    // 默认 16MiB 载荷上限：17MiB 的 JSON 在 JSON.parse 之前按字节拒绝
-    const huge = nodeSeal({
-      payload: nodePayload(baseManifest(), { deviceName: 'x'.repeat(17 * 1024 * 1024) }),
-      rev: 7,
-      prev: '',
-      suffix: '33333333',
-    })
+    // 默认上限（16MiB，见上方常量断言）下该小载荷快速通过；超限拒绝已由注入的小上限（maxPayloadBytes: 500）覆盖，
+    // 不再构造 16MiB 级重载荷，避免慢机/首次全量超时 flaky。
     await expect(
-      openManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: huge.name, bytes: huge.bytes }),
-    ).rejects.toMatchObject({ code: 'manifest-too-large' })
+      openManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: big.name, bytes: big.bytes }),
+    ).resolves.toBeTruthy()
   })
 
   it('selectManifest 透传 limits：超限代按 manifest-corrupt(manifest-too-large) 回退', async () => {

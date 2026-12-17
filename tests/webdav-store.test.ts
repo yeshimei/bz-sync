@@ -8,6 +8,7 @@ import { RemoteError } from '../src/platform/remote-store'
 import {
   normalizeEtag,
   parseMultistatus,
+  resolveWebdavLimits,
   WebdavStore,
   type XmlLimits,
   type WebdavStoreOptions,
@@ -607,5 +608,65 @@ describe('WebDAV 资源上限（M1）', () => {
     expect(parseError(`${head}${repeated}${tail}`, { maxResponses: 10 }).code).toBe('remote-too-large')
     const entries = parseMultistatus(`${head}${repeated}${tail}`, { endpointUrl: 'https://h.example/dav/' })
     expect(entries).toHaveLength(12)
+  })
+
+  it('limits 只能调小：超大/Infinity/NaN/0/负值都不放大；合法小值生效；深路径 + maxDepth 超大值仍按默认拒绝', async () => {
+    const defaults = resolveWebdavLimits()
+    expect(defaults).toMatchObject({
+      maxDepth: 16,
+      maxObjects: 20_000,
+      maxListDirs: 2_000,
+      maxListRequests: 4_000,
+    })
+    expect(defaults.xml).toEqual({ maxXmlBytes: 4 * 1024 * 1024, maxXmlDepth: 64, maxXmlNodes: 200_000, maxResponses: 10_000 })
+    for (const bad of [1e9, Number.POSITIVE_INFINITY, Number.NaN, 0, -1, Number.MAX_SAFE_INTEGER]) {
+      const limits = resolveWebdavLimits({
+        maxDepth: bad,
+        maxObjects: bad,
+        maxListDirs: bad,
+        maxListRequests: bad,
+        maxXmlBytes: bad,
+        maxXmlDepth: bad,
+        maxXmlNodes: bad,
+        maxResponses: bad,
+      })
+      expect(limits).toEqual(defaults)
+    }
+    const small = resolveWebdavLimits({
+      maxDepth: 2,
+      maxObjects: 5,
+      maxListDirs: 3,
+      maxListRequests: 4,
+      maxXmlBytes: 1000,
+      maxXmlDepth: 8,
+      maxXmlNodes: 50,
+      maxResponses: 7,
+    })
+    expect(small).toMatchObject({ maxDepth: 2, maxObjects: 5, maxListDirs: 3, maxListRequests: 4 })
+    expect(small.xml).toEqual({ maxXmlBytes: 1000, maxXmlDepth: 8, maxXmlNodes: 50, maxResponses: 7 })
+
+    const deep = new MemoryDav()
+    let key = 'd'
+    for (let i = 0; i < 20; i += 1) key += '/d'
+    deep.seedDir(key)
+    deep.seedFile(`${key}/deep.txt`, 'x')
+    for (const maxDepth of [1e9, Number.POSITIVE_INFINITY, Number.NaN, 0, -5]) {
+      await expect(makeStore(deep, { maxDepth }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+    }
+    const shallow = new MemoryDav()
+    shallow.seedDir('a/b')
+    shallow.seedFile('a/b/x.txt', 'x')
+    expect((await makeStore(shallow, { maxDepth: 2 }).list('')).map((meta) => meta.key)).toEqual(['a/b/x.txt'])
+    await expect(makeStore(shallow, { maxDepth: 1 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+  })
+
+  it('parseMultistatus 的 maxXmlBytes 按 UTF-8 字节数（多字节样本边界）', () => {
+    const text = '中文'.repeat(20)
+    const xml = `${head}<d:x>${text}</d:x>${tail}`
+    const bytes = Buffer.byteLength(xml, 'utf8')
+    expect(xml.length).toBeLessThan(bytes)
+    expect(parseError(xml, { maxXmlBytes: xml.length + 10 }).code).toBe('remote-too-large')
+    expect(parseError(xml, { maxXmlBytes: bytes - 1 }).code).toBe('remote-too-large')
+    expect(parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/', limits: { maxXmlBytes: bytes } })).toEqual([])
   })
 })

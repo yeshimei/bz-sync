@@ -107,6 +107,50 @@ function resolveXmlLimits(partial?: Partial<XmlLimits>): XmlLimits {
   }
 }
 
+/** 计算 UTF-8 字节数（不分配编码缓冲；孤立代理项按 3 字节替换字符计） */
+function utf8ByteLength(text: string): number {
+  let bytes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else bytes += 3
+  }
+  return bytes
+}
+
+/** list/解析的有效上限（所有值只能调小；非法/非有限/<=0 回退默认，绝不放大） */
+export interface WebdavListLimits {
+  maxDepth: number
+  maxObjects: number
+  maxListDirs: number
+  maxListRequests: number
+  xml: XmlLimits
+}
+
+export function resolveWebdavLimits(
+  options: Pick<
+    WebdavStoreOptions,
+    'maxDepth' | 'maxObjects' | 'maxListDirs' | 'maxListRequests' | 'maxXmlBytes' | 'maxXmlDepth' | 'maxXmlNodes' | 'maxResponses'
+  > = {},
+): WebdavListLimits {
+  return {
+    maxDepth: clampLimit(options.maxDepth, DEFAULT_MAX_DEPTH),
+    maxObjects: clampLimit(options.maxObjects, DEFAULT_MAX_OBJECTS),
+    maxListDirs: clampLimit(options.maxListDirs, DEFAULT_MAX_LIST_DIRS),
+    maxListRequests: clampLimit(options.maxListRequests, DEFAULT_MAX_LIST_REQUESTS),
+    xml: resolveXmlLimits(options),
+  }
+}
+
 export function normalizeEtag(raw: string | undefined | null): string | undefined {
   if (typeof raw !== 'string') return undefined
   let value = raw.trim()
@@ -158,7 +202,8 @@ function localName(name: string): string {
 
 function parseXmlTree(xml: string, limits: XmlLimits): XmlNode {
   if (typeof xml !== 'string' || !xml.trim()) throw new RemoteError('xml-parse', 'empty XML')
-  if (xml.length > limits.maxXmlBytes) throw new RemoteError('remote-too-large', 'XML exceeds maxXmlBytes')
+  // 按 UTF-8 字节数（不是 UTF-16 字符数）预检，与 response.bytes.length 的 store 侧预检同口径
+  if (utf8ByteLength(xml) > limits.maxXmlBytes) throw new RemoteError('remote-too-large', 'XML exceeds maxXmlBytes')
   const fail = (message: string): never => {
     throw new RemoteError('xml-parse', message)
   }
@@ -439,12 +484,12 @@ export class WebdavStore implements RemoteStore {
         ? Math.floor(options.timeoutMs)
         : DEFAULT_TIMEOUT_MS
     this.retryOptions = { ...(options.retry ?? {}) }
-    this.maxDepth = typeof options.maxDepth === 'number' && options.maxDepth >= 0 ? Math.floor(options.maxDepth) : DEFAULT_MAX_DEPTH
-    this.maxObjects =
-      typeof options.maxObjects === 'number' && options.maxObjects > 0 ? Math.floor(options.maxObjects) : DEFAULT_MAX_OBJECTS
-    this.xmlLimits = resolveXmlLimits(options)
-    this.maxListDirs = clampLimit(options.maxListDirs, DEFAULT_MAX_LIST_DIRS)
-    this.maxListRequests = clampLimit(options.maxListRequests, DEFAULT_MAX_LIST_REQUESTS)
+    const limits = resolveWebdavLimits(options)
+    this.maxDepth = limits.maxDepth
+    this.maxObjects = limits.maxObjects
+    this.xmlLimits = limits.xml
+    this.maxListDirs = limits.maxListDirs
+    this.maxListRequests = limits.maxListRequests
     this.now = options.now ?? (() => Date.now())
   }
 
