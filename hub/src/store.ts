@@ -405,7 +405,10 @@ export class HubStore {
 
   private async init(options: HubStoreOptions): Promise<void> {
     if (options.adminToken !== undefined && !isValidAdminToken(options.adminToken)) {
-      throw new HubStoreError('invalid-admin-token', 'admin token must be at least 32 printable characters')
+      throw new HubStoreError(
+        'invalid-admin-token',
+        'admin token must be 32-4096 visible non-whitespace ASCII characters (Bearer-compatible)',
+      )
     }
     if (
       options.defaultQuotaBytes !== undefined &&
@@ -466,7 +469,6 @@ export class HubStore {
     }
     this.adminTokenHash = hubFile.adminTokenHash
     this.defaultQuotaBytes = hubFile.config.defaultQuotaBytes
-    if (changed) await writeJsonAtomic(hubPath, hubFile)
 
     const vaultsDir = path.join(this.dataDir, 'vaults')
     const entries = await fsp.readdir(vaultsDir, { withFileTypes: true })
@@ -497,6 +499,10 @@ export class HubStore {
       await this.loadUploads(vaultId)
       await this.cleanupExpiredUploads(vaultId, this.now())
     }
+
+    // M-4：所有 vault 校验/加载都成功后才落盘 hub.json（含首次自动生成 admin token hash）。
+    // 若 vault 损坏导致 init 失败，hub.json 不保留自动生成 hash；修好 vault 重启会重新生成并打印可用 token。
+    if (changed) await writeJsonAtomic(hubPath, hubFile)
   }
 
   verifyAdminToken(token: string): boolean {

@@ -36,13 +36,12 @@ export function timingSafeUtf8Equal(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
+/**
+ * 管理员令牌：32..4096 个可见非空白 ASCII（0x21..0x7e）。
+ * 与 HTTP `Authorization: Bearer <token>` 语法一致（bearerToken 用 `[^\s]+`）；含空格/制表/控制字符的 env 启动即失败。
+ */
 export function isValidAdminToken(token: unknown): token is string {
-  return (
-    typeof token === 'string' &&
-    token.length >= HUB_ADMIN_TOKEN_MIN_LENGTH &&
-    token.length <= 4096 &&
-    !/[\u0000-\u001f\u007f]/.test(token)
-  )
+  return typeof token === 'string' && /^[\x21-\x7e]{32,4096}$/.test(token)
 }
 
 /** 危险的对象键名（`Object.prototype` 自带属性 + `__proto__`/`prototype`/`constructor`）：不能当设备 id / 邀请 id / 映射键。 */

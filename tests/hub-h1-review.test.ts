@@ -4,7 +4,12 @@ import * as path from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { FixedWindowRateLimiter, isValidDeviceId } from '../hub/src/auth'
+import {
+  FixedWindowRateLimiter,
+  generateToken,
+  isValidAdminToken,
+  isValidDeviceId,
+} from '../hub/src/auth'
 import { runCli } from '../hub/src/cli'
 import { HubStore } from '../hub/src/store'
 import {
@@ -178,6 +183,91 @@ describe('H1 review M-1/M-3: CLI periodic sweep and bounded rate limiters', () =
     expect(limiter.prune(5_000)).toBe(2)
     expect(limiter.size).toBe(0)
     expect(() => new FixedWindowRateLimiter(1, 1_000, 0)).toThrow('bad-rate-buckets')
+  })
+})
+
+describe('H1 review M-4/L-1: deferred hub.json write and Bearer-compatible admin token', () => {
+  async function exists(target: string): Promise<boolean> {
+    try {
+      await fsp.stat(target)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  it('does not persist a generated admin token when vault validation fails; restart prints a usable token', async () => {
+    const dir = await tempDir()
+    const badVaultId = 'A'.repeat(22)
+    await fsp.mkdir(path.join(dir, 'vaults', badVaultId), { recursive: true })
+    await fsp.writeFile(path.join(dir, 'vaults', badVaultId, 'vault.json'), '{broken', 'utf8')
+
+    const out1: string[] = []
+    const err1: string[] = []
+    const first = await runCli(
+      ['serve', '--data', dir, '--port', '0', '--host', '127.0.0.1'],
+      {},
+      { stdout: (t) => out1.push(t), stderr: (t) => err1.push(t) },
+      { sweepIntervalMs: 0 },
+    )
+    expect(first.code).toBe(1)
+    expect(first.server).toBeUndefined()
+    expect(out1.join('')).not.toContain('Admin token')
+    expect(await exists(path.join(dir, 'hub.json'))).toBe(false)
+
+    await fsp.rm(path.join(dir, 'vaults', badVaultId), { recursive: true, force: true })
+    const out2: string[] = []
+    const err2: string[] = []
+    const second = await runCli(
+      ['serve', '--data', dir, '--port', '0', '--host', '127.0.0.1'],
+      {},
+      { stdout: (t) => out2.push(t), stderr: (t) => err2.push(t) },
+      { sweepIntervalMs: 0 },
+    )
+    expect(second.code, err2.join('')).toBe(0)
+    running.push(second.server!)
+    const match = /Admin token \(shown once, save it now\): (\S+)/.exec(out2.join(''))
+    expect(match).not.toBeNull()
+    const token = match![1]!
+    expect(isValidAdminToken(token)).toBe(true)
+    expect(await exists(path.join(dir, 'hub.json'))).toBe(true)
+
+    const vaultId = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url')
+    const res = await fetch(`${second.server!.baseUrl}/bz/v1/admin/vaults`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ vaultId, device: { deviceId: 'owner', platform: 'desktop' } }),
+    })
+    expect(res.status).toBe(201)
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(true)
+  })
+
+  it('rejects admin tokens containing whitespace/control characters and accepts Bearer-safe tokens', async () => {
+    expect(isValidAdminToken('a'.repeat(32))).toBe(true)
+    expect(isValidAdminToken(generateToken())).toBe(true)
+    expect(isValidAdminToken('a'.repeat(31))).toBe(false)
+    expect(isValidAdminToken('A'.repeat(20) + ' ' + 'B'.repeat(20))).toBe(false)
+    expect(isValidAdminToken('a'.repeat(32) + '\t')).toBe(false)
+    expect(isValidAdminToken('a'.repeat(32) + '\n')).toBe(false)
+    expect(isValidAdminToken('a'.repeat(32) + '\x7f')).toBe(false)
+    expect(isValidAdminToken('Visible-Token_1234567890.~!@#-' + 'x'.repeat(4))).toBe(true)
+
+    const spaced = 'A'.repeat(20) + ' ' + 'B'.repeat(20)
+    const dir = await tempDir()
+    const out: string[] = []
+    const err: string[] = []
+    const res = await runCli(
+      ['serve', '--data', dir, '--port', '0'],
+      { BZ_HUB_ADMIN_TOKEN: spaced },
+      { stdout: (t) => out.push(t), stderr: (t) => err.push(t) },
+      { sweepIntervalMs: 0 },
+    )
+    expect(res.code).toBe(1)
+    expect(res.server).toBeUndefined()
+    expect(err.join('')).toMatch(/admin token/i)
+    await expect(HubStore.open({ dataDir: await tempDir(), adminToken: spaced })).rejects.toThrow(
+      /admin token/i,
+    )
   })
 })
 
