@@ -184,6 +184,92 @@ describe('S8 VersionStore metadata and retention', () => {
     expect(await store.readJson('versions/index.json', null)).toEqual({})
   })
 
+  it('R1: delayed async prune write is serialized before record and can never overwrite fresh index', async () => {
+    let now = 100 * DAY
+    let days = 0
+    class DelayedIndexWritePort extends MemoryPort {
+      delay = false
+      private releaseWrite!: () => void
+      private markStarted!: () => void
+      readonly started: Promise<void>
+      constructor() {
+        super()
+        this.started = new Promise<void>((resolve) => {
+          this.markStarted = resolve
+        })
+      }
+      release(): void {
+        this.releaseWrite?.()
+      }
+      override async write(path: string, data: Uint8Array): Promise<void> {
+        if (this.delay && path.includes('versions/index.json.tmp-')) {
+          this.delay = false
+          this.markStarted()
+          await new Promise<void>((resolve) => {
+            this.releaseWrite = resolve
+          })
+        }
+        return await super.write(path, data)
+      }
+    }
+    const port = new DelayedIndexWritePort()
+    const store = new PluginStore(port, dir)
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, () => days, () => now)
+    await versions.record(entry('a.md', 'expired-old', now - 40 * DAY))
+    days = 30
+    port.delay = true
+    expect(versions.usage().count).toBe(0)
+    await port.started
+    // 旧裁剪异步写被延迟在 temp 写；此时 record 新条目
+    const pending = versions.record(entry('b.md', 'fresh-hash', now))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    port.release()
+    await pending
+    const disk = await store.readJson<Record<string, Array<{ hash: string }>>>('versions/index.json', {})
+    expect(disk['a.md']).toBeUndefined()
+    expect(disk['b.md']?.[0]?.hash).toBe('fresh-hash')
+    const reloaded = new VersionStore(new PluginStore(port, dir), 20, 100 * 1024 * 1024, () => days, () => now)
+    await reloaded.load()
+    expect(reloaded.list('b.md').map((item) => item.hash)).toEqual(['fresh-hash'])
+  })
+
+  it('R2: persist failure logs summary, keeps dirty; flush retries, throws while failing, then persists and prevents GC/alive-bad-index', async () => {
+    let now = 100 * DAY
+    let days = 0
+    class FailingIndexWritePort extends MemoryPort {
+      failRemaining = 0
+      override async write(path: string, data: Uint8Array): Promise<void> {
+        if (this.failRemaining > 0 && path.includes('versions/index.json.tmp-')) {
+          this.failRemaining -= 1
+          throw new Error('disk full')
+        }
+        return await super.write(path, data)
+      }
+    }
+    const port = new FailingIndexWritePort()
+    const store = new PluginStore(port, dir)
+    const logs: string[] = []
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, () => days, () => now, (message) => logs.push(message))
+    await versions.record(entry('a.md', 'expired-old', now - 40 * DAY))
+    days = 30
+    port.failRemaining = 2
+    expect(versions.usage().count).toBe(0)
+    // 第一次后台写失败：日志摘要、不抛未处理、dirty 保留
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(logs.some((line) => line.includes('persist failed'))).toBe(true)
+    expect(logs.join('\n')).not.toContain('disk full')
+    // flush 重试再次失败必须向上抛；此时磁盘旧索引仍在、blob 不应被 GC 删除（由 engine 用例验证）
+    await expect(versions.flush()).rejects.toThrow('disk full')
+    expect(await store.readJson('versions/index.json', null)).not.toEqual({})
+    // 第三次成功：dirty 重试落盘，retention=0 重新 load 不复活
+    await versions.flush()
+    expect(await store.readJson('versions/index.json', null)).toEqual({})
+    days = 0
+    const reloaded = new VersionStore(new PluginStore(port, dir), 20, 100 * 1024 * 1024, () => days, () => now)
+    await reloaded.load()
+    expect(reloaded.list('a.md')).toEqual([])
+  })
+
   it('H1/M4 sanitize keeps optional role and UndoStore persists beforeExisted/groupId with deterministic order', async () => {
     const port = new MemoryPort({
       [`${dir}/versions/index.json`]: JSON.stringify({

@@ -172,6 +172,7 @@ export class SyncEngine {
       100 * 1024 * 1024,
       () => deps.settings().versionRetentionDays ?? 30,
       () => this.clock.now(),
+      (message) => deps.log?.(message),
     )
   }
 
@@ -199,13 +200,18 @@ export class SyncEngine {
     for (const bucket of Object.values(this.deps.state.data)) {
       for (const hash of Object.values(bucket)) if (hash) keep.add(hash)
     }
-    // L3：GC 前显式等待版本索引裁剪落盘，避免按新 hashes 删 blob 后磁盘旧索引复活 version-missing 条目
-    await this.versions.flush()
+    // L3/R2：GC 前显式等待版本索引裁剪落盘；flush 失败（写盘/IO）时绝不删 blob，跳过本轮 GC，待重试恢复后再清理
+    try {
+      await this.versions.flush()
+    } catch (error) {
+      this.deps.log(`version index flush failed; skipping blob gc (${error instanceof Error ? error.name : 'unknown'})`)
+      return
+    }
     for (const hash of this.versions.hashes()) keep.add(hash)
     try {
       await this.blobs.gc(keep)
     } catch (error) {
-      this.deps.log(`blob gc failed: ${String(error)}`)
+      this.deps.log(`blob gc failed: ${error instanceof Error ? error.name : 'unknown'}`)
     }
   }
 
