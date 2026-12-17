@@ -105,10 +105,13 @@ export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
     if (closed) return
     for (const address of targetsNow()) {
       try {
-        socket.send(payload, 0, payload.length, port, address, () => undefined)
+        socket.send(payload, 0, payload.length, port, address, (error?: Error & { code?: string }) => {
+          // 异步发送失败也记录（仅错误码/消息，不含发现载荷），不中断其他目标
+          if (error) opts.log?.(`discovery send failed: ${error.code ?? error.message}`)
+        })
       } catch (error) {
         // 单网卡/单地址发送失败不中断其他目标
-        opts.log?.(`discovery send failed: ${String(error)}`)
+        opts.log?.(`discovery send failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }
@@ -134,6 +137,15 @@ export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
   })
 
   socket.bind(port, () => {
+    if (closed) {
+      // close 发生在 bind 回调之前：不再启动 3s 定时器，并关闭刚绑定成功的 socket
+      try {
+        socket.close()
+      } catch {
+        /* 已关闭 */
+      }
+      return
+    }
     try {
       socket.setBroadcast(true)
     } catch {

@@ -19,9 +19,9 @@ describe('S7 subnet broadcast pure functions', () => {
     expect(subnetBroadcastAddress('172.16.5.9', 16)).toBe('172.16.255.255')
   })
 
-  it('/31 point-to-point broadcast is network+1; /32 host route broadcast is itself', () => {
+  it('/31 point-to-point broadcast targets the peer address for both ends; /32 host route broadcast is itself', () => {
     expect(subnetBroadcastAddress('192.168.1.2', 31)).toBe('192.168.1.3')
-    expect(subnetBroadcastAddress('192.168.1.3', '/31')).toBe('192.168.1.3')
+    expect(subnetBroadcastAddress('192.168.1.3', '/31')).toBe('192.168.1.2')
     expect(subnetBroadcastAddress('10.2.3.4', 32)).toBe('10.2.3.4')
     expect(subnetBroadcastAddress('10.2.3.4', '255.255.255.255')).toBe('10.2.3.4')
   })
@@ -108,6 +108,65 @@ describe('S7 discovery parsing and registry', () => {
     expect(registry.list(3_000).map((item) => item.deviceId).sort()).toEqual(['a', 'b'])
     expect(registry.list(2_000 + DISCOVERY_TTL_MS).map((item) => item.deviceId)).toEqual(['a'])
     expect(registry.list(2_000 + DISCOVERY_TTL_MS + 1)).toEqual([])
+  })
+
+  it('L2: close before bind callback does not leak the announce timer/sends; async send errors are logged by code only', () => {
+    let binds: Array<() => void> = []
+    const sends: string[] = []
+    let closes = 0
+    const socket = {
+      on: () => undefined,
+      bind: (_port: number, cb: () => void) => {
+        binds.push(cb)
+      },
+      setBroadcast: () => undefined,
+      send: (_buf: Uint8Array, _off: number, _len: number, _port: number, address: string) => {
+        sends.push(address)
+      },
+      close: () => {
+        closes += 1
+      },
+    }
+    const handle = startDiscovery({
+      dgram: { createSocket: () => socket },
+      deviceId: 'me',
+      deviceName: 'Me',
+      platform: 'desktop',
+      serverPort: 8747,
+      onPeer: () => undefined,
+    })
+    handle.close()
+    for (const cb of binds) cb()
+    expect(sends).toEqual([])
+    expect(closes).toBeGreaterThanOrEqual(1)
+
+    const logs: string[] = []
+    const asyncSendCbs: Array<(error?: Error & { code?: string }) => void> = []
+    const socket2 = {
+      on: () => undefined,
+      bind: (_port: number, cb: () => void) => cb(),
+      setBroadcast: () => undefined,
+      send: (_buf: Uint8Array, _off: number, _len: number, _port: number, _address: string, cb?: (error?: Error & { code?: string }) => void) => {
+        if (cb) asyncSendCbs.push(cb)
+      },
+      close: () => undefined,
+    }
+    const handle2 = startDiscovery({
+      dgram: { createSocket: () => socket2 },
+      deviceId: 'me',
+      deviceName: 'Me',
+      platform: 'desktop',
+      serverPort: 8747,
+      onPeer: () => undefined,
+      log: (message) => logs.push(message),
+    })
+    try {
+      for (const cb of asyncSendCbs) cb({ code: 'ENETUNREACH', message: 'secret-payload-must-not-log' } as Error & { code?: string })
+      expect(logs.some((line) => line.includes('ENETUNREACH'))).toBe(true)
+      expect(logs.join('\n')).not.toContain('secret-payload-must-not-log')
+    } finally {
+      handle2.close()
+    }
   })
 
   it('startDiscovery announces to global + loopback + subnet broadcasts and a failed send does not stop others', () => {

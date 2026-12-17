@@ -53,7 +53,7 @@ export function prefixFromNetmask(netmask: string | number): number | null {
 
 /**
  * IPv4 子网广播地址。支持点分掩码、CIDR 前缀数字或 '/24'。
- * /31 按 RFC 3021 点对点链路：广播地址为对端地址（network+1）；/32 主机路由广播即自身。
+ * /31 按 RFC 3021 点对点链路：两个地址的广播目标均为对端地址（ip ^ 1）；/32 主机路由广播即自身。
  * 非法地址/非法或非连续掩码/ /0 返回 null。
  */
 export function subnetBroadcastAddress(address: string, netmask: string | number): string | null {
@@ -61,7 +61,8 @@ export function subnetBroadcastAddress(address: string, netmask: string | number
   const prefix = prefixFromNetmask(netmask)
   if (ip === null || prefix === null) return null
   const mask = maskFromPrefix(prefix)
-  const broadcast = (ip | (~mask >>> 0)) >>> 0
+  // RFC 3021 /31：仅两点链路，两个地址的广播目标都是对端（ip ^ 1），不是“自身”
+  const broadcast = prefix === 31 ? (ip ^ 1) >>> 0 : (ip | (~mask >>> 0)) >>> 0
   return intToIpv4(broadcast)
 }
 
