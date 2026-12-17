@@ -1601,7 +1601,10 @@ export class SyncEngine {
     }
   }
 
-  /** 用调用方已读取的同一份字节做版本快照、回收站副本与删除，不再二次读（消除确认删除的 TOCTOU 窗口）。 */
+  /**
+   * 用调用方已读取的同一份字节做版本快照、回收站副本与删除，不再二次读：
+   * 消除 hash 校验后的二次读窗口；读取到移除之间仍有极窄外部写入窗口（已知残余/backlog，不声称绝对无 TOCTOU）。
+   */
   private async trashBytes(
     path: string,
     bytes: Uint8Array,
@@ -2148,6 +2151,10 @@ export class SyncEngine {
           remote = await this.fetchRemoteStateForConfirm(peer)
         } catch {
           this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+          return false
+        }
+        if (remote.protocol !== 1) {
+          this.deps.log(`confirm deletion batch ${id}: remote protocol mismatch`)
           return false
         }
         if (remote.deviceId !== peer.id) {

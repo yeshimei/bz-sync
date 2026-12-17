@@ -3155,6 +3155,47 @@ describe('S6 deletion protection', () => {
       w.engine.dispose()
     }
   })
+
+  it('Q3: confirm remote rejects remote manifest with protocol !== 1 and keeps the batch/files untouched', async () => {
+    const seed = seedFiles(8)
+    const paths = Object.keys(seed)
+    const port = new MemoryPort(seed)
+    const repo = remoteHarness(paths, port)
+    let currentTransport: PeerTransport = repo.transport
+    const w = new Node('device-b', {}, {
+      port,
+      clock: new ManualClock(),
+      createWsClient: () => currentTransport,
+    })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, baseHashes(w, paths))
+      for (const path of paths) delete repo.files[path]
+      expect((await w.engine.syncPeer('device-a', false)).error).toBe('delete-guard')
+      const batch = w.engine.listDeletionBatches()[0]!
+      expect(batch.direction).toBe('remote')
+      expect(batch.files).toHaveLength(8)
+
+      // 同 deviceId 但 protocol=2 的远端清单：confirm 必须 fail-closed，不按不兼容协议删本地
+      currentTransport = {
+        ...repo.transport,
+        state: async () => ({ ...repo.manifest(), protocol: 2 } as unknown as Manifest),
+      }
+      expect(await w.engine.confirmDeletionBatch(batch.id)).toBe(false)
+      expect(w.engine.listDeletionBatches().map((item) => item.id)).toEqual([batch.id])
+      expect(w.engine.listDeletionBatches()[0]!.files).toHaveLength(8)
+      for (const path of paths) {
+        expect(port.files.has(path), path).toBe(true)
+        expect(w.state.files[path]?.deleted, path).toBeFalsy()
+      }
+      expect(await w.engine.listTrash()).toEqual([])
+      const ledger = await w.engine.ledger.tail(30)
+      expect(ledger.some((entry) => entry.action === 'delete-local' && entry.result === 'ok')).toBe(false)
+    } finally {
+      w.engine.dispose()
+    }
+  })
 })
 
 describe('S5 review response G1-G3', () => {
