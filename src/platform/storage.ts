@@ -20,11 +20,20 @@ export class PluginStore {
     return `${this.dir}/${name}`
   }
 
+  /** 区分「文件不存在」（null）与真实读失败（抛错）；不把 I/O 故障静默当空文件。 */
   async readText(name: string): Promise<string | null> {
+    const path = this.pathOf(name)
     try {
-      return utf8Decode(await this.port.read(this.pathOf(name)))
-    } catch {
-      return null
+      return utf8Decode(await this.port.read(path))
+    } catch (error) {
+      let exists = true
+      try {
+        exists = await this.port.exists(path)
+      } catch {
+        exists = true
+      }
+      if (!exists) return null
+      throw error instanceof Error ? error : new Error('read failed')
     }
   }
 
@@ -244,37 +253,43 @@ export class DeletionBatchStore {
     this.log = log
   }
 
-  private sanitize(raw: unknown): DeletionBatch[] {
+  private sanitize(raw: unknown): { items: DeletionBatch[]; hadInvalid: boolean } {
     if (!Array.isArray(raw)) {
       this.log('deletion batch index ignored: root is not an array')
-      return []
+      return { items: [], hadInvalid: true }
     }
     const out: DeletionBatch[] = []
+    let hadInvalid = false
     const list = raw as unknown[]
     for (let index = 0; index < list.length; index += 1) {
       const item: unknown = list[index]
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        hadInvalid = true
         this.log(`deletion batch ignored: entry ${index} is not an object`)
         continue
       }
       const value = item as Record<string, unknown>
       const id = typeof value.id === 'string' ? value.id.trim() : ''
       if (!id) {
+        hadInvalid = true
         this.log(`deletion batch ignored: entry ${index} has invalid id`)
         continue
       }
       if (value.direction !== 'remote' && value.direction !== 'local') {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid direction`)
         continue
       }
       const direction = value.direction
       const peerId = value.peerId === undefined ? '' : typeof value.peerId === 'string' ? value.peerId : null
       if (peerId === null || (direction === 'remote' && !peerId)) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid peerId`)
         continue
       }
       const peerName = value.peerName === undefined ? '' : typeof value.peerName === 'string' ? value.peerName : null
       if (peerName === null) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid peerName`)
         continue
       }
@@ -285,30 +300,38 @@ export class DeletionBatchStore {
             ? value.createdAt
             : null
       if (createdAt === null) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid createdAt`)
         continue
       }
       if (!Array.isArray(value.files)) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid files`)
         continue
       }
       const files: DeletionBatch['files'] = []
+      let droppedFiles = false
       const rawFiles = value.files as unknown[]
       for (let fileIndex = 0; fileIndex < rawFiles.length; fileIndex += 1) {
         const rawFile: unknown = rawFiles[fileIndex]
         if (!rawFile || typeof rawFile !== 'object' || Array.isArray(rawFile)) {
+          droppedFiles = true
+          hadInvalid = true
           this.log(`deletion batch ${id}: dropped invalid file ${fileIndex}`)
           continue
         }
         const file = rawFile as Record<string, unknown>
         const path = typeof file.path === 'string' ? file.path.trim() : ''
         if (!path || typeof file.hash !== 'string') {
+          droppedFiles = true
+          hadInvalid = true
           this.log(`deletion batch ${id}: dropped invalid file ${fileIndex}`)
           continue
         }
         files.push({ path, hash: file.hash })
       }
       if (files.length === 0) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has no valid files`)
         continue
       }
@@ -319,6 +342,7 @@ export class DeletionBatchStore {
             ? Math.floor(value.count)
             : null
       if (count === null) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid count`)
         continue
       }
@@ -329,6 +353,7 @@ export class DeletionBatchStore {
             ? Math.floor(value.total)
             : null
       if (total === null) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid total`)
         continue
       }
@@ -339,17 +364,41 @@ export class DeletionBatchStore {
             ? value.percent
             : null
       if (percent === null) {
+        hadInvalid = true
         this.log(`deletion batch ignored: ${id} has invalid percent`)
+        continue
+      }
+      if (droppedFiles) {
+        // 仅部分 file 非法：保留合法批但按有效文件重算 count/percent；total 是库内未删除总数，至少为有效文件数
+        const nextTotal = Math.max(files.length, total)
+        out.push({
+          id,
+          direction,
+          peerId,
+          peerName,
+          createdAt,
+          files,
+          count: files.length,
+          total: nextTotal,
+          percent: nextTotal > 0 ? Math.round((files.length / nextTotal) * 100) : 0,
+        })
         continue
       }
       out.push({ id, direction, peerId, peerName, createdAt, files, count, total, percent })
     }
-    return out
+    return { items: out, hadInvalid }
   }
 
   async load(): Promise<void> {
     if (this.loaded) return
-    const text = await this.store.readText('deletion-batches/index.json')
+    let text: string | null
+    try {
+      text = await this.store.readText('deletion-batches/index.json')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'unknown error'
+      this.log(`deletion batch index read failed; keeping original index (${message})`)
+      return
+    }
     if (text === null || !text.trim()) {
       this.items = []
       this.loaded = true
@@ -371,8 +420,9 @@ export class DeletionBatchStore {
       this.loaded = true
       return
     }
-    const clean = this.sanitize(raw)
-    const hadInvalid = !Array.isArray(raw) || clean.length !== raw.length
+    const sanitized = this.sanitize(raw)
+    const clean = sanitized.items
+    const hadInvalid = sanitized.hadInvalid
     this.items = clean
     this.loaded = true
     if (hadInvalid) {
@@ -394,14 +444,22 @@ export class DeletionBatchStore {
     return this.items.find((item) => item.id === id)
   }
 
-  async add(batch: DeletionBatch): Promise<void> {
+  /** 读失败时 load 保留未加载状态；写操作不得用空/旧内存覆盖磁盘原索引。 */
+  private async loadForWrite(): Promise<boolean> {
     await this.load()
+    if (this.loaded) return true
+    this.log('deletion batch index unavailable; write skipped to preserve original index')
+    return false
+  }
+
+  async add(batch: DeletionBatch): Promise<void> {
+    if (!(await this.loadForWrite())) return
     this.items = [...this.items.filter((item) => item.id !== batch.id), batch]
     await this.save()
   }
 
   async update(batch: DeletionBatch): Promise<void> {
-    await this.load()
+    if (!(await this.loadForWrite())) return
     const idx = this.items.findIndex((item) => item.id === batch.id)
     if (idx === -1) this.items.push(batch)
     else this.items[idx] = batch
@@ -409,7 +467,7 @@ export class DeletionBatchStore {
   }
 
   async remove(id: string): Promise<void> {
-    await this.load()
+    if (!(await this.loadForWrite())) return
     const before = this.items.length
     this.items = this.items.filter((item) => item.id !== id)
     if (this.items.length !== before) await this.save()
@@ -417,7 +475,7 @@ export class DeletionBatchStore {
 
   /** 移除设备时清掉该 peer 的远端待确认批次，返回移除数量。 */
   async removeRemoteForPeer(peerId: string): Promise<number> {
-    await this.load()
+    if (!(await this.loadForWrite())) return 0
     const next = this.items.filter((item) => !(item.direction === 'remote' && item.peerId === peerId))
     const removed = this.items.length - next.length
     if (removed > 0) {

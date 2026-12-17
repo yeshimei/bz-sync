@@ -61,6 +61,100 @@ describe('R7 DeletionBatchStore validation / corruption / peer cleanup', () => {
     expect([...port.files.keys()].some((path) => path.includes('deletion-batches/index.invalid-'))).toBe(true)
   })
 
+  it('Q2: a valid batch with only invalid file entries backs up, rewrites, and recomputes count/percent', async () => {
+    const raw = [{
+      id: 'file-only',
+      direction: 'remote',
+      peerId: 'peer-1',
+      peerName: 'Phone',
+      createdAt: 30,
+      count: 2,
+      total: 5,
+      percent: 40,
+      files: [
+        { path: 'notes/ok.md', hash: 'h-ok' },
+        { path: '', hash: 'bad-path' },
+        { path: 'notes/bad-hash.md', hash: 9 },
+      ],
+    }]
+    const originalText = JSON.stringify(raw)
+    const port = new MemoryPort({ [indexPath]: originalText })
+    const logs: string[] = []
+    const batches = new DeletionBatchStore(new PluginStore(port, dir), (message) => logs.push(message))
+    await batches.load()
+    const batch = batches.find('file-only')!
+    expect(batch.files).toEqual([{ path: 'notes/ok.md', hash: 'h-ok' }])
+    expect(batch.count).toBe(1)
+    // total 是库内未删除总数（不是 files.length），只保证有效文件数不超过它；percent 按新 count/total 重算
+    expect(batch.total).toBe(5)
+    expect(batch.percent).toBe(20)
+    expect(logs.some((line) => line.includes('dropped invalid file'))).toBe(true)
+    expect(logs.some((line) => line.includes('sanitized'))).toBe(true)
+    const invalidPath = [...port.files.keys()].find((path) => path.includes('deletion-batches/index.invalid-'))
+    expect(invalidPath).toBeTruthy()
+    expect(port.text(invalidPath!)).toBe(originalText)
+    // 落盘的是清洗后的索引，重载不再有非法 file，也不重复刷新备份
+    const rewritten = JSON.parse(port.text(indexPath)) as Array<{ count: number; total: number; percent: number; files: unknown[] }>
+    expect(rewritten[0]).toMatchObject({ count: 1, total: 5, percent: 20 })
+    expect(rewritten[0]!.files).toEqual([{ path: 'notes/ok.md', hash: 'h-ok' }])
+    const logs2: string[] = []
+    const reopened = new DeletionBatchStore(new PluginStore(port, dir), (message) => logs2.push(message))
+    await reopened.load()
+    expect(reopened.find('file-only')).toMatchObject({ count: 1, total: 5, percent: 20 })
+    expect(logs2.some((line) => line.includes('dropped invalid file'))).toBe(false)
+  })
+
+  it('Q2: existing index read failure is logged and preserved (no silent empty overwrite); missing file still null', async () => {
+    const original = JSON.stringify([{
+      id: 'existing',
+      direction: 'local',
+      peerId: '',
+      peerName: '',
+      createdAt: 1,
+      count: 1,
+      total: 1,
+      percent: 100,
+      files: [{ path: 'a.md', hash: 'h' }],
+    }])
+    class FailingReadPort extends MemoryPort {
+      fail = true
+      override async read(path: string): Promise<Uint8Array> {
+        if (this.fail && path === indexPath) throw new Error('disk read failed')
+        return await super.read(path)
+      }
+    }
+    const port = new FailingReadPort({ [indexPath]: original })
+    const logs: string[] = []
+    const pluginStore = new PluginStore(port, dir)
+    const batches = new DeletionBatchStore(pluginStore, (message) => logs.push(message))
+    await batches.load()
+    expect(logs.some((line) => line.includes('read failed'))).toBe(true)
+    expect(port.text(indexPath)).toBe(original)
+    // 共享 PluginStore：缺失返回 null，存在但读失败抛错（不静默当空）
+    await expect(pluginStore.readText('deletion-batches/missing.json')).resolves.toBeNull()
+    await expect(pluginStore.readText('deletion-batches/index.json')).rejects.toThrow('disk read failed')
+    // 读错误未恢复前，写操作不得覆盖原索引
+    await batches.add({
+      id: 'new',
+      direction: 'local',
+      peerId: '',
+      peerName: '',
+      createdAt: 2,
+      count: 1,
+      total: 1,
+      percent: 100,
+      files: [{ path: 'new.md', hash: 'h2' }],
+    })
+    expect(port.text(indexPath)).toBe(original)
+    expect(batches.find('new')).toBeFalsy()
+    expect(logs.some((line) => line.includes('unavailable') || line.includes('skipped'))).toBe(true)
+    // 错误恢复后原有批次仍在
+    port.fail = false
+    const recovered = new DeletionBatchStore(new PluginStore(port, dir))
+    await recovered.load()
+    expect(recovered.find('existing')).toBeTruthy()
+  })
+
   it('does not silently wipe corrupt JSON: logs, preserves original and writes a recoverable backup', async () => {
     const corrupt = '{"broken": [1, 2,'
     const port = new MemoryPort({ [indexPath]: corrupt })
