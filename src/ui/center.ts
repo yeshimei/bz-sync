@@ -119,7 +119,7 @@ export class SyncCenterModal extends Modal {
       if (enginePeer?.retry?.stopped) {
         left.createDiv({ text: t('center.retryStopped'), cls: 'bz-sync-error' })
       }
-      if (shown) {
+      if (shown && failureLines.current) {
         left.createDiv({
           text: shown.ok
             ? t('center.testOk', { name: shown.deviceName || peer.name, platform: platformLabel(t, shown.platform) })

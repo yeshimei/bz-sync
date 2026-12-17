@@ -108,15 +108,21 @@ describe('diagnosis codes', () => {
     expect(diagnosisText(t, 'pair-code-expired')).toContain('过期')
   })
 
-  it('设备行选择：本次测试结果在场时抑制旧的持久化失败行，没有本次结果时仍显示旧失败', () => {
+  it('设备行选择：本次结果不早于旧失败时只显示本次；新失败晚于旧本次结果时显示新失败', () => {
     const old = { code: 'timeout' as const, at: 100 }
     expect(peerFailureLines({ lastFailure: old })).toEqual({ persisted: old })
     expect(peerFailureLines({})).toEqual({})
-    expect(peerFailureLines({ lastFailure: old }, { ok: false, code: 'timeout' })).toEqual({
-      current: { ok: false, code: 'timeout' },
+    expect(peerFailureLines({ lastFailure: old }, { ok: false, code: 'timeout', at: 100 })).toEqual({
+      current: { ok: false, code: 'timeout', at: 100 },
     })
-    expect(peerFailureLines({ lastFailure: old }, { ok: true, code: 'ok' })).toEqual({
-      current: { ok: true, code: 'ok' },
+    expect(peerFailureLines({ lastFailure: old }, { ok: true, code: 'ok', at: 120 })).toEqual({
+      current: { ok: true, code: 'ok', at: 120 },
     })
+    // 测试成功后自动同步又失败：新失败的时间更晚，不能被旧的“本次成功”遮住
+    expect(peerFailureLines({ lastFailure: { code: 'unreachable', at: 200 } }, { ok: true, code: 'ok', at: 120 })).toEqual({
+      persisted: { code: 'unreachable', at: 200 },
+    })
+    // 同毫秒内旧失败也不早于本次结果 → 本次优先；更早的本次结果不抑制更新的失败
+    expect(peerFailureLines({ lastFailure: old }, { ok: true, code: 'ok', at: 99 })).toEqual({ persisted: old })
   })
 })
