@@ -38,6 +38,14 @@ export function recordPeerDiscovery(peer: PeerConfig, address: string): boolean 
   return true
 }
 
+/** main.testPeer 回写前核对：在飞测试结果只对发射时同一个（地址 + 令牌）有效，避免同地址换 token 误记成功。 */
+export function isSamePeerTarget(
+  current: Pick<PeerConfig, 'address' | 'token'> | undefined,
+  launch: Pick<PeerConfig, 'address' | 'token'>,
+): boolean {
+  return current !== undefined && current.address === launch.address && current.token === launch.token
+}
+
 /** 同步/测试连接成功：把验证通过的归一地址写为当前 address 与 lastGoodAddress。非法值不动。 */
 export function markPeerAddressGood(peer: PeerConfig, address: string): boolean {
   const normalized = normalizeAddress(address)

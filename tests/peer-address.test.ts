@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  isSamePeerTarget,
   markPeerAddressGood,
   peerAddressCandidates,
   recordPeerDiscovery,
@@ -94,6 +95,14 @@ describe('peer address memory', () => {
     })
     expect(selectPeerCandidateAddresses(noCurrent, false)).toEqual([])
     expect(selectPeerCandidateAddresses(noCurrent, true)).toEqual(['192.168.1.6:8747', '192.168.1.7:8747'])
+  })
+
+  it('测试结果只在同 peer 的地址与令牌都未变时写回；同地址换 token 不误记成功', () => {
+    const launch = { address: '192.168.1.5:8747', token: 'token-a' }
+    expect(isSamePeerTarget({ address: '192.168.1.5:8747', token: 'token-a' }, launch)).toBe(true)
+    expect(isSamePeerTarget({ address: '192.168.1.5:8747', token: 'token-b' }, launch)).toBe(false)
+    expect(isSamePeerTarget({ address: '192.168.1.6:8747', token: 'token-a' }, launch)).toBe(false)
+    expect(isSamePeerTarget(undefined, launch)).toBe(false)
   })
 
   it('只有验证成功才把归一地址同时写成当前地址与上次可用地址；非法值不动', () => {

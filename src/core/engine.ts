@@ -45,7 +45,7 @@ import { parentDir } from '../platform/file-port'
 import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../platform/client'
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerConnection } from '../platform/diagnose'
 import { DownloadResumeStore } from '../platform/download-resume'
-import { atomicWriteFile } from '../platform/atomic-file'
+import { atomicWriteFile, recoverAtomicBackups } from '../platform/atomic-file'
 
 /** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
 export interface EngineClock {
@@ -189,6 +189,11 @@ export class SyncEngine {
     }
   }
 
+  /** 设备已移除/重配：丢掉该 peer 的下载续传缓存（纯内存），避免复用 id 时续到旧会话。 */
+  forgetPeer(peerId: string): void {
+    this.downloadStores.delete(peerId)
+  }
+
   dispose(): void {
     this.disposed = true
     this.retryQueue.clear()
@@ -245,6 +250,8 @@ export class SyncEngine {
   // ───────────────────────────── 扫描 ─────────────────────────────
 
   async scanAll(): Promise<void> {
+    // 启动/扫描前先恢复遗留备份（目标缺失时还原旧文件，避免扫描把它记成删除并传播）
+    await recoverAtomicBackups(this.deps.port)
     await this.scanData()
     const settings = this.deps.settings()
     let changed = false
@@ -715,16 +722,23 @@ export class SyncEngine {
       await this.localWrite.enterOutbound()
       holdingLocalWrite = true
       await this.scanAll()
+      // F3a：进入候选循环时快照加密开关并贯穿预检/同步/客户端工厂；在飞切换设置不能改变本轮传输安全口径
+      const encryption = settings.encryption
       const allCandidates = peerAddressCandidates(peer)
       // 安全（S3 review R1）：明文模式（encryption=false）下 hello.deviceId 未鉴权，
       // 绝不能自动把明文 token 发往 lastGood/discovered 候补；只用用户配置的当前地址。
-      const candidates = settings.encryption
+      const candidates = encryption
         ? allCandidates
         : allCandidates.filter((candidate) => candidate.source === 'current')
       if (!peer.token || candidates.length === 0) throw new Error('peer-not-paired')
       let finalError: Error | null = null
       let finished = false
       for (const candidate of candidates) {
+        // F3a：在飞期间设置/地址/加密开关变了（epoch 变）→ 立即停止遍历候补，不再探测或写地址
+        if (this.settingsEpoch !== epoch) {
+          finalError = finalError ?? new Error('settings-changed')
+          break
+        }
         // 当前 address 是用户/配对写入的可信地址；上次可用/发现候补必须先短超时预检
         // （hello.deviceId 必须等于 peer.id，且带令牌 ping 成功）才允许参与完整同步。
         if (candidate.source !== 'current') {
@@ -735,7 +749,7 @@ export class SyncEngine {
             deviceId: this.deps.state.deviceId,
             deviceName: this.deps.deviceName(),
             platform: this.deps.platform,
-            encryption: settings.encryption,
+            encryption,
             expectedDeviceId: peer.id,
             timeoutMs: CANDIDATE_PROBE_TIMEOUT_MS,
           })
@@ -749,9 +763,14 @@ export class SyncEngine {
             continue
           }
         }
+        // 预检是异步的：期间设置/地址/加密开关变了也不再进入这一旧候选的完整同步
+        if (this.settingsEpoch !== epoch) {
+          finalError = finalError ?? new Error('settings-changed')
+          break
+        }
         this.resetReport(report)
         try {
-          await this.attemptPeerSync(peer, candidate.address, report, settings, at, manual)
+          await this.attemptPeerSync(peer, candidate.address, report, settings, encryption, at, manual)
         } catch (error) {
           const failure = error instanceof Error ? error : new Error(String(error))
           finalError = failure
@@ -820,18 +839,19 @@ export class SyncEngine {
     address: string,
     report: SyncReport,
     settings: Settings,
+    encryption: boolean,
     at: number,
     manual: boolean,
   ): Promise<void> {
     const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
     let client: PeerTransport | null = null
     try {
-      client = this.makePeerClient(peer, settings.encryption, primary, address)
+      client = this.makePeerClient(peer, encryption, primary, address)
       await this.runPeerSync(peer, client, report, settings, at, manual)
     } catch (error) {
       if (primary !== 'ws' || !this.isTransportFailure(error)) throw error
       client?.close?.()
-      client = this.makePeerClient(peer, settings.encryption, 'http', address)
+      client = this.makePeerClient(peer, encryption, 'http', address)
       this.resetReport(report)
       await this.runPeerSync(peer, client, report, settings, at, manual)
     } finally {
@@ -861,11 +881,21 @@ export class SyncEngine {
     const locked = await client.lock()
     if (!locked) throw new Error('peer-busy')
     try {
-      await this.flushPending(client, peer)
-      const remote = await client.state()
-      if (remote.protocol !== 1) throw new Error('protocol-mismatch')
-      // 纵深防御（S3 review R3）：预检与完整同步之间地址可能被他人接管；写任何文件/commit 前再核对设备身份
-      if (remote.deviceId !== peer.id) throw new Error('device-mismatch')
+      const verifyRemote = (remote: Manifest): void => {
+        if (remote.protocol !== 1) throw new Error('protocol-mismatch')
+        // 纵深防御（S3 review R3/F2）：任何远端写（含 flushPending）之前先核对设备身份
+        if (remote.deviceId !== peer.id) throw new Error('device-mismatch')
+      }
+      const initialRemote = await client.state()
+      verifyRemote(initialRemote)
+      let remote = initialRemote
+      const hadPending = this.deps.state.pendingPush.some((entry) => entry.peerId === peer.id)
+      if (hadPending) {
+        await this.flushPending(client, peer)
+        // pending 推送可能改变对端清单：写入后重新取 state 并再次核对身份
+        remote = await client.state()
+        verifyRemote(remote)
+      }
 
       const base = this.deps.state.peers[peer.id]?.files ?? {}
       const plans = planFiles(this.deps.state.files, remote.files, base)

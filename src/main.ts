@@ -20,7 +20,7 @@ import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
-import { markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
+import { isSamePeerTarget, markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
@@ -372,7 +372,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async testPeer(id: string): Promise<Diagnosis> {
     const peer = this.settings.peers.find((item) => item.id === id)
     if (!peer) return { ok: false, code: 'unknown', at: Date.now() }
-    const launchAddress = peer.address
+    const launch = { address: peer.address, token: peer.token }
     const outcome = await testPeerCandidates({
       // R1：明文模式不探测候补（hello.deviceId 未鉴权）；显式修改地址走 changePeerAddress 单独测试
       candidates: selectPeerCandidateAddresses(peer, this.settings.encryption),
@@ -389,7 +389,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const result = outcome.result
     // R2：在飞期间用户改了地址/重配/删了 peer：旧测试结果只回到调用方与外层提示，不 mark/不保存/不动重试
     const current = this.settings.peers.find((item) => item.id === id)
-    if (current && current.address === launchAddress) {
+    if (current && isSamePeerTarget(current, launch)) {
       if (result.ok && outcome.address) markPeerAddressGood(current, outcome.address)
       recordPeerDiagnosis(current, result)
       await this.saveSettings({ internal: true })
@@ -444,6 +444,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async removePeer(id: string): Promise<void> {
     this.settings.peers = this.settings.peers.filter((peer) => peer.id !== id)
     delete this.state.peers[id]
+    this.engine.forgetPeer(id)
     await this.saveSettings()
     await this.saveState()
     this.notify(this.t('toast.removePeer'))

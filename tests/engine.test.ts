@@ -15,7 +15,8 @@ import { SyncLock } from '../src/platform/sync-lock'
 import { peerConnectionState } from '../src/core/diagnosis'
 import { sha256 } from '../src/core/hash'
 import { toBase64 } from '../src/core/bytes'
-import { tempFilePathFor } from '../src/platform/atomic-file'
+import { backupFilePathFor, tempFilePathFor } from '../src/platform/atomic-file'
+import type { DownloadResumeStore } from '../src/platform/download-resume'
 
 const httpFn: HttpFn = async (req) => {
   const res = await fetch(req.url, { method: 'POST', headers: req.headers, body: req.body })
@@ -1434,8 +1435,10 @@ describe('S3 review response R1-R5', () => {
     for (let i = 1; i <= 6; i += 1) seed[`notes/f${i}.md`] = `file ${i}`
     let stateCalls = 0
     const createdAt: string[] = []
+    const { http: countedHttp, hosts } = countingHttp()
     const w = new Node('device-b', seed, {
       clock: new ManualClock(),
+      http: countedHttp,
       createWsClient: (opts) => {
         createdAt.push(opts.address)
         return transportFrom({
@@ -1468,6 +1471,7 @@ describe('S3 review response R1-R5', () => {
       const first = await w.engine.syncPeer('device-a', false)
       expect(first.ok).toBe(false)
       expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+      hosts.length = 0
       const second = await w.engine.syncPeer('device-a', false)
       expect(second.ok).toBe(false)
       expect(second.error).toBe('delete-guard')
@@ -1475,6 +1479,7 @@ describe('S3 review response R1-R5', () => {
       expect(peer.lastGoodAddress).toBe('127.0.0.1:9902')
       expect(peer.lastDiscoveredAddress).toBe('127.0.0.1:9903')
       expect(createdAt).toEqual(['127.0.0.1:9901', '127.0.0.1:9901'])
+      expect(hosts).toEqual([])
       expect(retryOf(w)).toMatchObject({ failures: 0, stopped: false })
       expect(w.port.files.has('notes/f1.md')).toBe(true)
       // timer cleared after reset
@@ -2041,6 +2046,195 @@ describe('S5 HTTP data-plane error propagation', () => {
       a.engine.dispose()
       b.engine.dispose()
       a.server?.close()
+    }
+  })
+})
+
+describe('S4 review response F1-F5', () => {
+  function retryOf(node: Node, peerId = 'device-a') {
+    return node.engine.status().peers.find((item) => item.peer.id === peerId)?.retry
+  }
+
+  it('F1: startup scan recovers backup before scanning, keeps old target and records no deletion', async () => {
+    const oldText = 'old-note'
+    const port = new MemoryPort({ 'notes/a.md': oldText })
+    const w = new Node('device-b', {}, { port, clock: new ManualClock() })
+    try {
+      const oldBytes = new TextEncoder().encode(oldText)
+      w.state.files['notes/a.md'] = { hash: sha256(oldBytes), size: oldBytes.length, mtime: 1 }
+      // 崩溃点：目标已移为备份、temp 已写、尚未换入
+      await port.remove('notes/a.md')
+      await port.write(backupFilePathFor('notes/a.md', 'crash'), oldBytes)
+      await port.write(tempFilePathFor('notes/a.md', 'crash'), new TextEncoder().encode('new-note'))
+      await w.engine.init()
+      expect(port.text('notes/a.md')).toBe(oldText)
+      expect(w.state.files['notes/a.md']?.deleted).toBeFalsy()
+      expect(w.engine.manifest().files['notes/a.md']).toBeTruthy()
+      expect([...port.files.keys()].filter((path) => path.includes('.bz-sync-bak') || path.includes('.bz-sync-tmp'))).toEqual([])
+
+      // 崩溃点：temp 写完、目标仍是旧内容 → 恢复清理孤儿 temp，不产生删除
+      await port.write(tempFilePathFor('notes/a.md', 'orphan'), new TextEncoder().encode('newer'))
+      await w.engine.scanAll()
+      expect(port.text('notes/a.md')).toBe(oldText)
+      expect(port.files.has(tempFilePathFor('notes/a.md', 'orphan'))).toBe(false)
+      expect(w.state.files['notes/a.md']?.deleted).toBeFalsy()
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('F2: device identity is checked before flushPending writes pending file/delete/record operations', async () => {
+    const port = new MemoryPort({ 'notes/existing.md': 'existing' })
+    const calls = { state: 0, putFile: 0, deleteFile: 0, putData: 0, commit: 0 }
+    const w = new Node('device-b', {}, {
+      port,
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            calls.state += 1
+            return manifestFor('device-evil', {})
+          },
+          putFile: async () => {
+            calls.putFile += 1
+          },
+          deleteFile: async () => {
+            calls.deleteFile += 1
+          },
+          putData: async () => {
+            calls.putData += 1
+          },
+          commit: async () => {
+            calls.commit += 1
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const existingBytes = new TextEncoder().encode('existing')
+      w.state.files['notes/existing.md'] = { hash: sha256(existingBytes), size: existingBytes.length, mtime: 1 }
+      w.state.pendingPush = [
+        { peerId: 'device-a', kind: 'file', path: 'notes/existing.md' },
+        { peerId: 'device-a', kind: 'file', path: 'notes/deleted.md' },
+        { peerId: 'device-a', kind: 'record', path: '', collection: 'c', id: '1' },
+      ]
+      const pendingBefore = JSON.parse(JSON.stringify(w.state.pendingPush)) as typeof w.state.pendingPush
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('device-mismatch')
+      expect(calls).toEqual({ state: 1, putFile: 0, deleteFile: 0, putData: 0, commit: 0 })
+      expect(w.state.pendingPush).toEqual(pendingBefore)
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: true })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('F3a: disabling encryption in flight stops candidate traversal before probing later candidates', async () => {
+    let release: () => void = () => {}
+    let startedResolve: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let stateCalls = 0
+    let httpCalls = 0
+    const createdAt: string[] = []
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      http: async () => {
+        httpCalls += 1
+        throw new Error('network')
+      },
+      createWsClient: (opts) => {
+        createdAt.push(opts.address)
+        return transportFrom({
+          state: async () => {
+            stateCalls += 1
+            if (stateCalls === 1) {
+              startedResolve()
+              await gate
+              throw new SyncHttpError('http-404', 404)
+            }
+            return manifestFor('device-a')
+          },
+        })
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = '127.0.0.1:9902'
+      peer.lastDiscoveredAddress = '127.0.0.1:9903'
+      const syncing = w.engine.syncPeer('device-a', false)
+      await started
+      w.settings.encryption = false
+      w.engine.settingsChanged()
+      release()
+      const report = await syncing
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('http-404')
+      expect(httpCalls).toBe(0)
+      expect(createdAt).toEqual(['127.0.0.1:9901'])
+      expect(stateCalls).toBe(1)
+      expect(peer.address).toBe('127.0.0.1:9901')
+      expect(peer.lastGoodAddress).toBe('127.0.0.1:9902')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('F5: forgetPeer clears the shared download resume store for a removed peer id', async () => {
+    const stores: DownloadResumeStore[] = []
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      createWsClient: (opts) => {
+        if (opts.downloadSessions) stores.push(opts.downloadSessions)
+        return transportFrom({ state: async () => manifestFor('device-a') })
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      expect((await w.engine.syncPeer('device-a', false)).ok).toBe(true)
+      expect(stores).toHaveLength(1)
+      stores[0]!.set('notes/x.md', { parts: [], received: 0, total: 10, hash: 'h', at: Date.now() })
+      expect(stores[0]!.size()).toBe(1)
+      w.engine.forgetPeer('device-a')
+      expect((await w.engine.syncPeer('device-a', true)).ok).toBe(true)
+      expect(stores).toHaveLength(2)
+      expect(stores[1]).not.toBe(stores[0])
+      expect(stores[1]!.size()).toBe(0)
+    } finally {
+      w.engine.dispose()
     }
   })
 })

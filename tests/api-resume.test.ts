@@ -94,6 +94,62 @@ describe('chunked upload resume', () => {
     expect(sha256(await port.read('big.bin'))).toBe(hash)
   })
 
+  it('rejects invalid totals, negative/fractional offsets, empty chunks and size overruns without changing session state or at', async () => {
+    const port = new MemoryPort({})
+    const deps = depsOf(port)
+    const ctx: ApiContext = { peerId: 'phone', pending: new Map(), locks: new Map() }
+    const bytes = new Uint8Array(10).fill(7)
+    const hash = sha256(bytes)
+    for (const total of [-1, 1.5, Number.NaN]) {
+      const res = await handleApiRequest(deps, ctx, {
+        op: 'file-put', path: 'bad.bin', offset: 0, total, hash, data: '',
+      })
+      expect(res, String(total)).toEqual({ ok: false, error: 'invalid-total' })
+      expect(ctx.pending.size).toBe(0)
+    }
+    for (const offset of [-1, 0.5]) {
+      const res = await handleApiRequest(deps, ctx, {
+        op: 'file-put', path: 'bad.bin', offset, total: 10, hash, data: toBase64(bytes.subarray(0, 5)),
+      })
+      expect(res, String(offset)).toEqual({ ok: false, error: 'offset-mismatch', received: 0 })
+      expect(ctx.pending.size).toBe(0)
+    }
+    const first = (await handleApiRequest(deps, ctx, {
+      op: 'file-put', path: 'p.bin', offset: 0, total: 10, hash, data: toBase64(bytes.subarray(0, 5)),
+    })) as { ok: boolean; received?: number }
+    expect(first).toMatchObject({ ok: true, complete: false, received: 5 })
+    const entry = ctx.pending.get('phone:p.bin')!
+    const fixedAt = Date.now() - 1_000
+    entry.at = fixedAt
+
+    for (const offset of [-1, 5.5, 0]) {
+      const res = await handleApiRequest(deps, ctx, {
+        op: 'file-put', path: 'p.bin', offset, total: 10, hash, data: toBase64(bytes.subarray(5)),
+      })
+      expect(res, String(offset)).toEqual({ ok: false, error: 'offset-mismatch', received: 5 })
+      expect(entry.at, String(offset)).toBe(fixedAt)
+      expect(entry.received, String(offset)).toBe(5)
+    }
+    const emptyChunk = await handleApiRequest(deps, ctx, {
+      op: 'file-put', path: 'p.bin', offset: 5, total: 10, hash, data: '',
+    })
+    expect(emptyChunk).toEqual({ ok: false, error: 'size-mismatch' })
+    expect(entry.at).toBe(fixedAt)
+    expect(entry.received).toBe(5)
+    expect(entry.parts).toHaveLength(1)
+    const overrun = await handleApiRequest(deps, ctx, {
+      op: 'file-put', path: 'p.bin', offset: 5, total: 10, hash, data: toBase64(new Uint8Array(6).fill(8)),
+    })
+    expect(overrun).toEqual({ ok: false, error: 'size-mismatch' })
+    expect(entry.at).toBe(fixedAt)
+    expect(entry.received).toBe(5)
+    const done = await handleApiRequest(deps, ctx, {
+      op: 'file-put', path: 'p.bin', offset: 5, total: 10, hash, data: toBase64(bytes.subarray(5)),
+    })
+    expect(done).toMatchObject({ ok: true, complete: true, hash })
+    expect(await port.read('p.bin')).toEqual(bytes)
+  })
+
   it('rejects duplicate first/duplicate/skipped offsets with received and never appends them', async () => {
     const port = new MemoryPort({})
     const deps = depsOf(port)
