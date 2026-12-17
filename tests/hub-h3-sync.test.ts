@@ -1547,4 +1547,33 @@ describe('H5 remote record collection discovery', () => {
     expect(ids).toEqual(['h1', 'h2'])
     expect(aBook.books[0]!.notes.highlights[1]!.text).toBe('two')
   })
+
+  it('bz-bill devices auto-merge different fields of the same record without a conflict', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    expect((await aT.bootstrapVaultMeta({ name: 'H5 bill merge vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const base = { id: 't1', amount: -100, note: 'base', updatedAt: 1 }
+    const A = makeDevice('device-a', { [ledger]: `${JSON.stringify(base)}\n` })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    const rowOf = (port: MemoryPort): Record<string, unknown> =>
+      JSON.parse(port.text(ledger).trim().split('\n')[0]!) as Record<string, unknown>
+    expect(rowOf(B.port)).toMatchObject({ amount: -100, note: 'base' })
+
+    A.port.set(ledger, enc(`${JSON.stringify({ ...base, amount: -200, updatedAt: 2 })}\n`))
+    B.port.set(ledger, enc(`${JSON.stringify({ ...base, note: 'edited by B', updatedAt: 2 })}\n`))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    const merged = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(merged.ok, merged.error).toBe(true)
+    expect(merged.conflicts).toBe(0)
+    expect(rowOf(B.port)).toMatchObject({ amount: -200, note: 'edited by B', updatedAt: 2 })
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect(rowOf(A.port)).toMatchObject({ amount: -200, note: 'edited by B', updatedAt: 2 })
+  })
 })
