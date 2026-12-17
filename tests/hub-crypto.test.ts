@@ -1,6 +1,6 @@
-import { createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, hkdfSync } from 'node:crypto'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   HUB_KEY_LABEL,
@@ -18,10 +18,17 @@ import {
   sealHubVaultMeta,
 } from '../src/core/hub-crypto'
 import {
+  canonicalHubVaultMetaJson,
+  HUB_MAX_ENVELOPE_BYTES,
+  HUB_MAX_META_BYTES,
+  HUB_MAX_PLAIN_BYTES,
+  HUB_VAULT_META_KEY,
   hubFileLogicalKey,
   hubRecordLogicalKey,
+  hubVaultMetaEntryMeta,
   type HubEntryMeta,
   type HubVaultMeta,
+  type HubVaultMetaEntryMeta,
 } from '../src/core/hub-protocol'
 
 /** 独立期望值：Node 自带 hkdf / base64url，不调用被测实现。 */
@@ -55,7 +62,12 @@ describe('hub HKDF-SHA256', () => {
       expect(b64url(keys[name])).toBe(expected[name])
     }
     expect(await deriveHubKey(vk, HUB_KEY_LABEL.blob)).toEqual(keys.blob)
-    expect(new Set(Object.values(keys).map(b64url)).size).toBe(5)
+    expect(
+      new Set(
+        [keys.blob, keys.blobNonce, keys.meta, keys.key, keys.vaultMeta].map(b64url),
+      ).size,
+    ).toBe(5)
+    expect(keys.vkCheck.length).toBe(16)
   })
 
   it('supports 1/16/32/64 byte outputs, matches node hkdfSync, and prefixes stay stable', async () => {
@@ -369,9 +381,13 @@ describe('hub entry meta AEAD', () => {
     await expect(
       sealHubMeta(new Uint8Array(31), { vaultId, key: metaKey, v: 1, meta: fileMeta }),
     ).rejects.toThrow('bad-vault-key')
-    // `_vaultmeta` is a valid reserved key shape for the meta AEAD.
-    const vm = await sealHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, meta: fileMeta })
-    expect(await openHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, metaC: vm })).toEqual(fileMeta)
+    // `_vaultmeta` is reserved for k:'v' meta only — file/record meta cannot masquerade for it (M-2).
+    await expect(
+      sealHubMeta(vk, { vaultId, key: HUB_VAULT_META_KEY, v: 1, meta: fileMeta }),
+    ).rejects.toThrow('bad-meta')
+    await expect(
+      sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: vaultEntryMeta }),
+    ).rejects.toThrow('bad-meta')
   })
 })
 
@@ -381,7 +397,91 @@ const vaultMeta: HubVaultMeta = {
   format: 'bz-hub/1',
   minClient: '0.2.0',
 }
+const vaultEntryMeta = hubVaultMetaEntryMeta(vaultMeta, 1_800_000_000_002)
 const wrongVk = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
+
+describe('hub _vaultmeta entry meta (k:v, H0 M-2)', () => {
+  it('hubVaultMetaEntryMeta binds the canonical vault meta JSON (sha256 + byte length)', () => {
+    // Independent expectation: fixed-order JSON + node sha256.
+    const canonical = JSON.stringify({
+      name: '我的库',
+      createdAt: 1_800_000_000_000,
+      format: 'bz-hub/1',
+      minClient: '0.2.0',
+    })
+    expect(canonicalHubVaultMetaJson(vaultMeta)).toBe(canonical)
+    expect(vaultEntryMeta).toEqual({
+      k: 'v',
+      h: createHash('sha256').update(canonical, 'utf8').digest('hex'),
+      s: Buffer.byteLength(canonical, 'utf8'),
+      m: 1_800_000_000_002,
+    })
+    // Property order of the input object must not change h/s.
+    const reordered: HubVaultMeta = {
+      minClient: vaultMeta.minClient,
+      format: vaultMeta.format,
+      createdAt: vaultMeta.createdAt,
+      name: vaultMeta.name,
+    }
+    expect(hubVaultMetaEntryMeta(reordered, 5)).toEqual(
+      hubVaultMetaEntryMeta(vaultMeta, 5),
+    )
+    expect(() => hubVaultMetaEntryMeta({ ...vaultMeta, format: 'x' as 'bz-hub/1' }, 1)).toThrow(
+      'bad-vault-meta',
+    )
+    // h really binds the plaintext of the vault-meta blob: the canonical JSON is what was sealed.
+    const entryWithWrongHash: HubVaultMetaEntryMeta = { ...vaultEntryMeta, h: 'f'.repeat(64) }
+    expect(entryWithWrongHash.h).not.toBe(vaultEntryMeta.h)
+  })
+
+  it('round-trips k:v meta under _vaultmeta only, and rejects wrong v / key / tamper', async () => {
+    const metaC = await sealHubMeta(vk, {
+      vaultId,
+      key: HUB_VAULT_META_KEY,
+      v: 1,
+      meta: vaultEntryMeta,
+    })
+    expect(await openHubMeta(vk, { vaultId, key: HUB_VAULT_META_KEY, v: 1, metaC })).toEqual(
+      vaultEntryMeta,
+    )
+    await expect(
+      openHubMeta(vk, { vaultId, key: HUB_VAULT_META_KEY, v: 2, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+    await expect(
+      openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+    await expect(
+      openHubMeta(wrongVk, { vaultId, key: HUB_VAULT_META_KEY, v: 1, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+    await expect(
+      openHubMeta(vk, { vaultId: otherVaultId, key: HUB_VAULT_META_KEY, v: 1, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+    const raw = Buffer.from(metaC, 'base64url')
+    const tampered = Buffer.from(raw)
+    tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1
+    await expect(
+      openHubMeta(vk, {
+        vaultId,
+        key: HUB_VAULT_META_KEY,
+        v: 1,
+        metaC: tampered.toString('base64url'),
+      }),
+    ).rejects.toThrow('meta-decrypt-failed')
+  })
+
+  it('rejects a k:v meta opened under a normal key even when the AEAD is valid', async () => {
+    // Built with Node directly under the ordinary entry key to prove the semantic key binding is enforced.
+    const metaC = nodeSealMeta(metaKey, 1, JSON.stringify(vaultEntryMeta))
+    await expect(openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC })).rejects.toThrow(
+      'bad-meta',
+    )
+    // And a file meta sealed under _vaultmeta by Node is rejected on open as well.
+    const bad = nodeSealMeta(HUB_VAULT_META_KEY, 1, JSON.stringify(fileMeta))
+    await expect(
+      openHubMeta(vk, { vaultId, key: HUB_VAULT_META_KEY, v: 1, metaC: bad }),
+    ).rejects.toThrow('bad-meta')
+  })
+})
 
 describe('hub vault meta and VK verification', () => {
   it('seals to the independently precomputed BZB1 vector deterministically and opens it', async () => {
@@ -503,5 +603,120 @@ describe('hub derived-key reuse (hot path for H2/H3)', () => {
     await expect(sealHubBlob(new Uint8Array(31), vaultId, plain, keys)).rejects.toThrow(
       'bad-vault-key',
     )
+  })
+
+  it('rejects HubDerivedKeys that were derived from another VK (M-4 binding)', async () => {
+    const keysOtherVk = await deriveHubKeys(wrongVk)
+    const sealed = await sealHubBlob(vk, vaultId, plain)
+    const metaC = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta })
+    const vaultEnvelope = await sealHubVaultMeta(vk, vaultId, vaultMeta)
+    await expect(sealHubBlob(vk, vaultId, plain, keysOtherVk)).rejects.toThrow(
+      'derived-key-mismatch',
+    )
+    await expect(openHubBlob(vk, vaultId, sealed.bytes, keysOtherVk)).rejects.toThrow(
+      'derived-key-mismatch',
+    )
+    await expect(hubEntryKey(vk, 'f\0a.md', keysOtherVk)).rejects.toThrow('derived-key-mismatch')
+    await expect(
+      sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta }, keysOtherVk),
+    ).rejects.toThrow('derived-key-mismatch')
+    await expect(
+      openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC }, keysOtherVk),
+    ).rejects.toThrow('derived-key-mismatch')
+    await expect(sealHubVaultMeta(vk, vaultId, vaultMeta, keysOtherVk)).rejects.toThrow(
+      'derived-key-mismatch',
+    )
+    await expect(
+      openHubVaultMeta(vk, vaultId, vaultEnvelope.bytes, keysOtherVk),
+    ).rejects.toThrow('derived-key-mismatch')
+
+    const keys = await deriveHubKeys(vk)
+    const tamperedCheck: typeof keys = { ...keys, vkCheck: keys.vkCheck.slice() }
+    tamperedCheck.vkCheck[0] = tamperedCheck.vkCheck[0]! ^ 1
+    await expect(sealHubBlob(vk, vaultId, plain, tamperedCheck)).rejects.toThrow(
+      'derived-key-mismatch',
+    )
+  })
+})
+
+describe('hub crypto size limits (H0 M-3)', () => {
+  it('rejects envelope-length arrays before encrypting/decrypting (plaintext/meta 64 MiB upper bound)', async () => {
+    const tooBig = new Uint8Array(HUB_MAX_ENVELOPE_BYTES + 1)
+    tooBig.set(Uint8Array.from([0x42, 0x5a, 0x42, 0x31, 0]))
+    await expect(sealHubBlob(vk, vaultId, tooBig)).rejects.toThrow('blob-too-large')
+    await expect(openHubBlob(vk, vaultId, tooBig)).rejects.toThrow('blob-too-large')
+    await expect(openHubVaultMeta(vk, vaultId, tooBig)).rejects.toThrow('blob-too-large')
+  })
+
+  it('enforces the 16 KiB metaC limit on seal and open and accepts a meta just under it', async () => {
+    const fits = await sealHubMeta(vk, {
+      vaultId,
+      key: metaKey,
+      v: 1,
+      meta: { ...fileMeta, p: 'a'.repeat(8_000) },
+    })
+    expect(fits.length).toBeLessThanOrEqual(HUB_MAX_META_BYTES)
+    const opened = await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: fits })
+    expect(opened.k).toBe('f')
+    expect(opened.k === 'f' ? opened.p.length : 0).toBe(8_000)
+
+    await expect(
+      sealHubMeta(vk, {
+        vaultId,
+        key: metaKey,
+        v: 1,
+        meta: { ...fileMeta, p: 'a'.repeat(HUB_MAX_META_BYTES) },
+      }),
+    ).rejects.toThrow('meta-too-large')
+    await expect(
+      openHubMeta(vk, {
+        vaultId,
+        key: metaKey,
+        v: 1,
+        metaC: 'A'.repeat(HUB_MAX_META_BYTES + 1),
+      }),
+    ).rejects.toThrow('meta-too-large')
+    await expect(
+      openHubMeta(vk, {
+        vaultId,
+        key: HUB_VAULT_META_KEY,
+        v: 1,
+        metaC: 'A'.repeat(HUB_MAX_META_BYTES + 1),
+      }),
+    ).rejects.toThrow('meta-too-large')
+  })
+})
+
+describe('hub crypto WebCrypto availability (H0 L-4)', () => {
+  it('surfaces webcrypto-unavailable instead of masking it as a decrypt failure', async () => {
+    const keys = await deriveHubKeys(vk)
+    const sealed = await sealHubBlob(vk, vaultId, plain)
+    const metaC = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta })
+    const vaultEnvelope = await sealHubVaultMeta(vk, vaultId, vaultMeta)
+
+    const win = window as unknown as { crypto?: Crypto }
+    const savedWindowCrypto = win.crypto
+    vi.stubGlobal('crypto', undefined)
+    win.crypto = undefined
+    try {
+      await expect(openHubBlob(vk, vaultId, sealed.bytes, keys)).rejects.toThrow(
+        'webcrypto-unavailable',
+      )
+      await expect(
+        openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC }, keys),
+      ).rejects.toThrow('webcrypto-unavailable')
+      await expect(openHubVaultMeta(vk, vaultId, vaultEnvelope.bytes, keys)).rejects.toThrow(
+        'webcrypto-unavailable',
+      )
+    } finally {
+      vi.unstubAllGlobals()
+      win.crypto = savedWindowCrypto
+    }
+    // Sanity: after restoring, the same calls still work.
+    expect(await openHubBlob(vk, vaultId, sealed.bytes, keys)).toEqual(plain)
+    expect(
+      await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC }, keys),
+    ).toEqual(fileMeta)
+    expect(await openHubVaultMeta(vk, vaultId, vaultEnvelope.bytes, keys)).toEqual(vaultMeta)
   })
 })

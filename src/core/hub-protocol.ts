@@ -6,7 +6,8 @@
  * `obsidian://bz-sync-hub?v=1&hub=<https URL>&vaultId=<16B b64url>&inviteId=<id>&inviteSecret=<32B b64url>&vk=<32B b64url>&expiresAt=<ms>`。
  * 深链与 LAN 的 `obsidian://bz-sync-pair` 完全独立（见 hub-design §5.5/§6.8）。
  */
-import { fromBase64, toBase64 } from './bytes'
+import { fromBase64, toBase64, utf8Encode } from './bytes'
+import { sha256Text } from './hash'
 import { MAX_FILE_BYTES, type Platform } from './types'
 
 /** `/bz/v1` 的主版本号（healthz.protocol） */
@@ -29,6 +30,18 @@ export const HUB_ENTRY_KEY_LENGTH = 22
 export const HUB_VAULT_META_KEY = '_vaultmeta'
 /** 默认单 blob 明文上限（与插件 MAX_FILE_BYTES 对齐） */
 export const HUB_MAX_PLAIN_BYTES = MAX_FILE_BYTES
+/** BZB1 envelope 固定开销：`"BZB1"`(4) + flags(1) + nonce(12) + GCM tag(16) = 33 字节 */
+export const HUB_BLOB_OVERHEAD_BYTES = 4 + 1 + 12 + 16
+/** 合法 BZB1 envelope 的字节上限（明文上限 + 固定开销） */
+export const HUB_MAX_ENVELOPE_BYTES = HUB_MAX_PLAIN_BYTES + HUB_BLOB_OVERHEAD_BYTES
+/** 单条 entry metaC（base64url 字符串）上限 16 KiB（hub-design §4.5） */
+export const HUB_MAX_META_BYTES = 16 * 1024
+/** 邀请深链总长度上限（防超长输入） */
+export const HUB_MAX_INVITE_LINK_LENGTH = 4096
+/** hub 基址（含反代前缀）长度上限 */
+export const HUB_MAX_HUB_URL_LENGTH = 2048
+/** hub 基址 pathname 长度上限 */
+export const HUB_MAX_HUB_PATH_LENGTH = 1024
 
 // ---------------------------------------------------------------------------
 // 深链
@@ -91,7 +104,23 @@ export interface HubRecordMeta {
   t?: number
 }
 
-export type HubEntryMeta = HubFileMeta | HubRecordMeta
+/**
+ * `_vaultmeta` 条目的 metaC 明文（第三种、也是唯一合法的 `_vaultmeta` meta 形状，H0 M-2 定稿）。
+ * 只允许 key = HUB_VAULT_META_KEY；它绑定 `sealHubVaultMeta` 的库信息 blob：
+ *  - `h` = sha256(utf8(canonicalHubVaultMetaJson(meta)))（64 位小写 hex）
+ *  - `s` = 上面 canonical JSON 的 UTF-8 字节数
+ *  - `m` = 该条目的更新时间（毫秒）
+ * 新设备：openHubMeta(..., key:'_vaultmeta') → 取 h/s 下载并解 blob → 校验 h/s → openHubVaultMeta。
+ */
+export interface HubVaultMetaEntryMeta {
+  k: 'v'
+  h: string
+  s: number
+  m: number
+  t?: number
+}
+
+export type HubEntryMeta = HubFileMeta | HubRecordMeta | HubVaultMetaEntryMeta
 
 /** `_vaultmeta` 的 AEAD 明文（库名只在这里出现） */
 export interface HubVaultMeta {
@@ -310,20 +339,38 @@ export function isHubEntryKey(value: string): boolean {
   )
 }
 
-/** 文件 / 记录的逻辑 key（§4.2）：伪名由它经 HMAC 派生。 */
+/** 逻辑 key 的一段：必须是非空字符串且不含 NUL（否则 `\0` 拼接可碰撞，H0 L-2）。 */
+function assertLogicalPart(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) {
+    throw new Error('bad-logical-key')
+  }
+}
+
+/** 文件 / 记录的逻辑 key（§4.2）：伪名由它经 HMAC 派生。空段或含 `\0` 抛 `bad-logical-key`。 */
 export function hubFileLogicalKey(path: string): string {
+  assertLogicalPart(path)
   return `f\0${path}`
 }
 
 export function hubRecordLogicalKey(collection: string, recordId: string): string {
+  assertLogicalPart(collection)
+  assertLogicalPart(recordId)
   return `d\0${collection}\0${recordId}`
 }
 
-/** 规范化 hub 基址：只接受 https、无 userinfo/query/hash，去尾斜杠。 */
+/** 规范化 hub 基址：只接受 https、无 userinfo/query/hash/空白，长度受限，去尾斜杠。 */
 export function normalizeHubUrl(value: string): string | null {
   if (typeof value !== 'string') return null
   const text = value.trim()
-  if (!text || /\s/.test(text)) return null
+  if (!text || text.length > HUB_MAX_HUB_URL_LENGTH || /\s/.test(text)) return null
+  if (!/^https:\/\//i.test(text)) return null
+  // 裸 authority 里带 '@'（含 `https://@host` 这种空 userinfo）一律拒绝。
+  const afterScheme = text.slice('https://'.length)
+  const authorityEnd = afterScheme.search(/[/?#]/)
+  const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd)
+  if (!authority || authority.includes('@')) return null
+  // 空 query（`?`）/ 空 fragment（`#`）也拒绝，不能靠 URL 解析器把它们吞掉。
+  if (text.includes('?') || text.includes('#')) return null
   let url: URL
   try {
     url = new URL(text)
@@ -333,6 +380,7 @@ export function normalizeHubUrl(value: string): string | null {
   if (url.protocol !== 'https:' || !url.hostname) return null
   if (url.username || url.password) return null
   if (url.search || url.hash) return null
+  if (url.pathname.length > HUB_MAX_HUB_PATH_LENGTH) return null
   const pathname = url.pathname.replace(/\/+$/, '')
   return `${url.origin}${pathname}`
 }
@@ -372,6 +420,15 @@ export function isHubEntryMeta(value: unknown): value is HubEntryMeta {
       value.i.length > 0
     )
   }
+  if (value.k === 'v') {
+    return (
+      typeof value.s === 'number' &&
+      Number.isSafeInteger(value.s) &&
+      value.s >= 0 &&
+      typeof value.m === 'number' &&
+      Number.isFinite(value.m)
+    )
+  }
   return false
 }
 
@@ -387,6 +444,27 @@ export function isHubVaultMeta(value: unknown): value is HubVaultMeta {
     typeof value.minClient === 'string' &&
     value.minClient.length > 0
   )
+}
+
+/** `HubVaultMeta` 的规范 JSON（固定字段顺序；`sealHubVaultMeta` 的明文就是它，entry meta 的 h 绑定它）。 */
+export function canonicalHubVaultMetaJson(meta: HubVaultMeta): string {
+  return JSON.stringify({
+    name: meta.name,
+    createdAt: meta.createdAt,
+    format: meta.format,
+    minClient: meta.minClient,
+  })
+}
+
+/**
+ * 生成 `_vaultmeta` 条目的 `metaC` 明文（k:'v'）：h/s 绑定库信息 blob 的规范 JSON，m 为条目更新时间。
+ * H3 用 `sealHubMeta(vk, { vaultId, key: HUB_VAULT_META_KEY, v, meta: hubVaultMetaEntryMeta(meta, now) })`。
+ */
+export function hubVaultMetaEntryMeta(meta: HubVaultMeta, mtime: number): HubVaultMetaEntryMeta {
+  if (!isHubVaultMeta(meta)) throw new Error('bad-vault-meta')
+  if (typeof mtime !== 'number' || !Number.isFinite(mtime)) throw new Error('bad-entry-mtime')
+  const json = canonicalHubVaultMetaJson(meta)
+  return { k: 'v', h: sha256Text(json), s: utf8Encode(json).length, m: mtime }
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +505,8 @@ const INVITE_PARAMS = ['v', 'hub', 'vaultId', 'inviteId', 'inviteSecret', 'vk', 
  */
 export function parseHubInviteLink(input: string, opts?: { now?: number }): HubInviteParse {
   const fail = (reason: HubInviteParseError): HubInviteParse => ({ ok: false, reason })
+  if (typeof input !== 'string') return fail('malformed')
+  if (input.length > HUB_MAX_INVITE_LINK_LENGTH) return fail('malformed')
   const text = input.trim()
   if (!text) return fail('malformed')
   let url: URL
@@ -436,6 +516,10 @@ export function parseHubInviteLink(input: string, opts?: { now?: number }): HubI
     return fail('malformed')
   }
   if (url.protocol !== 'obsidian:' || url.hostname !== HUB_INVITE_ACTION) return fail('action')
+  // 外层 URL 只接受裸 `obsidian://bz-sync-hub?...`（或单个 `/`）：拒绝 userinfo、端口、额外 path、fragment。
+  if (url.username || url.password || url.port) return fail('malformed')
+  if (url.pathname !== '' && url.pathname !== '/') return fail('malformed')
+  if (url.hash || text.includes('#')) return fail('malformed')
   for (const name of INVITE_PARAMS) {
     if (url.searchParams.getAll(name).length > 1) return fail('malformed')
   }

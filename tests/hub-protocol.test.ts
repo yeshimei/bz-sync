@@ -1,10 +1,17 @@
+import { createHash } from 'node:crypto'
+
 import { describe, expect, it } from 'vitest'
 
 import {
   buildHubInviteLink,
+  canonicalHubVaultMetaJson,
   fromBase64Url,
+  HUB_MAX_HUB_PATH_LENGTH,
+  HUB_MAX_HUB_URL_LENGTH,
+  HUB_MAX_INVITE_LINK_LENGTH,
   hubFileLogicalKey,
   hubRecordLogicalKey,
+  hubVaultMetaEntryMeta,
   isHubBlobId,
   isHubEntryKey,
   isHubEntryMeta,
@@ -17,6 +24,7 @@ import {
   parseHubInviteLink,
   toBase64Url,
   type HubInvitePayload,
+  type HubVaultMeta,
 } from '../src/core/hub-protocol'
 
 /** 独立的 base64url 期望值：用 Node 自带编码，不调用被测实现。 */
@@ -105,6 +113,44 @@ describe('hub invite rejection', () => {
     expect(parseHubInviteLink(link, { now: Number.POSITIVE_INFINITY })).toEqual({
       ok: false,
       reason: 'expired',
+    })
+  })
+
+  it('does not throw on non-string input and rejects oversized links (H0 L-1)', () => {
+    const link = buildHubInviteLink(invite)
+    for (const bad of [null, undefined, 123, {}, []]) {
+      expect(parseHubInviteLink(bad as unknown as string)).toEqual({
+        ok: false,
+        reason: 'malformed',
+      })
+    }
+    const padded = `${link}&pad=${'x'.repeat(HUB_MAX_INVITE_LINK_LENGTH)}`
+    expect(padded.length).toBeGreaterThan(HUB_MAX_INVITE_LINK_LENGTH)
+    expect(parseHubInviteLink(padded, { now: NOW })).toEqual({ ok: false, reason: 'malformed' })
+    // Exactly at the limit is still structurally parsed.
+    const full = link + '&' + 'x'.repeat(HUB_MAX_INVITE_LINK_LENGTH - link.length - 1)
+    expect(full.length).toBe(HUB_MAX_INVITE_LINK_LENGTH)
+    expect(parseHubInviteLink(full, { now: NOW })).toEqual({ ok: true, invite })
+  })
+
+  it('rejects extra outer path, userinfo, port and fragment on the obsidian URL', () => {
+    const link = buildHubInviteLink(invite)
+    const query = link.slice(link.indexOf('?'))
+    for (const bad of [
+      `obsidian://bz-sync-hub/extra${query}`,
+      `obsidian://bz-sync-hub//${query}`,
+      `obsidian://user@bz-sync-hub${query}`,
+      `obsidian://user:pw@bz-sync-hub${query}`,
+      `obsidian://bz-sync-hub:123${query}`,
+      `${link}#frag`,
+      `${link}#`,
+    ]) {
+      expect(parseHubInviteLink(bad, { now: NOW })).toEqual({ ok: false, reason: 'malformed' })
+    }
+    // A single trailing slash on the action is tolerated.
+    expect(parseHubInviteLink(`obsidian://bz-sync-hub/${query}`, { now: NOW })).toEqual({
+      ok: true,
+      invite,
     })
   })
 
@@ -222,11 +268,20 @@ describe('hub protocol primitives', () => {
     expect(isHubEntryKey('f\0notes/a.md')).toBe(false)
   })
 
-  it('builds logical entry keys', () => {
+  it('builds logical entry keys and rejects empty parts or embedded NUL (H0 L-2)', () => {
     expect(hubFileLogicalKey('notes/a.md')).toBe('f\0notes/a.md')
     expect(hubRecordLogicalKey('bz-bill:transactions', 'rec-1')).toBe(
       'd\0bz-bill:transactions\0rec-1',
     )
+    for (const bad of ['', 'a\0b', '\0', null, undefined]) {
+      expect(() => hubFileLogicalKey(bad as unknown as string)).toThrow('bad-logical-key')
+    }
+    expect(() => hubRecordLogicalKey('a\0b', 'c')).toThrow('bad-logical-key')
+    expect(() => hubRecordLogicalKey('a', 'b\0c')).toThrow('bad-logical-key')
+    expect(() => hubRecordLogicalKey('', 'c')).toThrow('bad-logical-key')
+    expect(() => hubRecordLogicalKey('a', '')).toThrow('bad-logical-key')
+    // NUL separator collisions are no longer constructible.
+    expect(() => hubRecordLogicalKey('a\0b', 'c')).toThrow('bad-logical-key')
   })
 
   it('validates entry meta shapes', () => {
@@ -245,6 +300,47 @@ describe('hub protocol primitives', () => {
     expect(isHubEntryMeta({ k: 'f', p: 'a', h, s: 1.5, m: NOW })).toBe(false)
     expect(isHubEntryMeta({ k: 'd', c: 'c', i: '', h })).toBe(false)
     expect(isHubEntryMeta({ k: 'd', c: 'c', i: 'i', h, t: 'now' })).toBe(false)
+    // k:'v' — the reserved _vaultmeta entry meta (H0 M-2).
+    expect(isHubEntryMeta({ k: 'v', h, s: 123, m: NOW })).toBe(true)
+    expect(isHubEntryMeta({ k: 'v', h, s: 0, m: NOW, t: NOW })).toBe(true)
+    expect(isHubEntryMeta({ k: 'v', h, s: -1, m: NOW })).toBe(false)
+    expect(isHubEntryMeta({ k: 'v', h, s: 1.5, m: NOW })).toBe(false)
+    expect(isHubEntryMeta({ k: 'v', h: 'xyz', s: 1, m: NOW })).toBe(false)
+    expect(isHubEntryMeta({ k: 'v', h: h.toUpperCase(), s: 1, m: NOW })).toBe(false)
+    expect(isHubEntryMeta({ k: 'v', h, s: 1 })).toBe(false)
+    expect(isHubEntryMeta({ k: 'v', h, s: 1, m: NOW, t: 'now' })).toBe(false)
+  })
+
+  it('hubVaultMetaEntryMeta binds the canonical vault meta JSON with sha256 + byte length', () => {
+    const meta: HubVaultMeta = {
+      name: '我的库',
+      createdAt: 1_800_000_000_000,
+      format: 'bz-hub/1',
+      minClient: '0.2.0',
+    }
+    const canonical = JSON.stringify({
+      name: '我的库',
+      createdAt: 1_800_000_000_000,
+      format: 'bz-hub/1',
+      minClient: '0.2.0',
+    })
+    expect(canonicalHubVaultMetaJson(meta)).toBe(canonical)
+    expect(hubVaultMetaEntryMeta(meta, NOW)).toEqual({
+      k: 'v',
+      h: createHash('sha256').update(canonical, 'utf8').digest('hex'),
+      s: Buffer.byteLength(canonical, 'utf8'),
+      m: NOW,
+    })
+    // Field order of the input object does not change the binding.
+    const reordered: HubVaultMeta = {
+      minClient: meta.minClient,
+      format: meta.format,
+      createdAt: meta.createdAt,
+      name: meta.name,
+    }
+    expect(hubVaultMetaEntryMeta(reordered, NOW)).toEqual(hubVaultMetaEntryMeta(meta, NOW))
+    expect(() => hubVaultMetaEntryMeta({ ...meta, name: '' }, NOW)).toThrow('bad-vault-meta')
+    expect(() => hubVaultMetaEntryMeta(meta, Number.NaN)).toThrow('bad-entry-mtime')
   })
 
   it('validates vault meta shapes', () => {
@@ -282,8 +378,25 @@ describe('hub protocol primitives', () => {
       'not a url',
       '',
       'https://sync.example.com/a b',
+      // H0 L-1 hardening: bare '@' authority, empty query/hash markers and size limits.
+      'https://@sync.example.com',
+      'https://@sync.example.com/hub',
+      'https://sync.example.com/hub?',
+      'https://sync.example.com/hub#',
+      `https://sync.example.com/${'a'.repeat(HUB_MAX_HUB_PATH_LENGTH)}`,
+      `https://${'a'.repeat(HUB_MAX_HUB_URL_LENGTH)}.example.com`,
     ]) {
       expect(normalizeHubUrl(bad)).toBeNull()
     }
+    // Build refuses an overlong hub URL too.
+    expect(() =>
+      buildHubInviteLink({
+        ...invite,
+        hubUrl: `https://sync.example.com/${'a'.repeat(HUB_MAX_HUB_PATH_LENGTH)}`,
+      }),
+    ).toThrow('bad-hub-invite')
+    // A path right at the limit is accepted (and still normalized).
+    const atLimit = `https://sync.example.com/${'a'.repeat(HUB_MAX_HUB_PATH_LENGTH - 1)}`
+    expect(normalizeHubUrl(atLimit)).toBe(atLimit)
   })
 })

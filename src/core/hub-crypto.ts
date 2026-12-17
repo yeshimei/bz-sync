@@ -19,9 +19,14 @@ import { bytesEqual, concatBytes, utf8Decode, utf8Encode } from './bytes'
 import { randomBytes } from './crypto'
 import { sha256 } from './hash'
 import {
+  canonicalHubVaultMetaJson,
   fromBase64Url,
   HUB_ENTRY_KEY_LENGTH,
+  HUB_MAX_ENVELOPE_BYTES,
+  HUB_MAX_META_BYTES,
+  HUB_MAX_PLAIN_BYTES,
   HUB_SECRET_BYTES,
+  HUB_VAULT_META_KEY,
   isHubEntryKey,
   isHubEntryMeta,
   isHubInviteId,
@@ -48,7 +53,8 @@ export const HUB_KEY_BYTES = 32
 
 function webCrypto(): Crypto | undefined {
   if (typeof window !== 'undefined' && window.crypto) return window.crypto
-  return (globalThis as unknown as { crypto?: Crypto }).crypto
+  // Node 22（hub 服务端/测试）有全局 WebCrypto；不用 globalThis，避免 obsidianmd/no-global-this。
+  return typeof crypto !== 'undefined' ? crypto : undefined
 }
 
 function subtle(): SubtleCrypto {
@@ -104,15 +110,16 @@ async function aesGcmSeal(
 }
 
 async function aesGcmOpen(
+  sub: SubtleCrypto,
   key: Uint8Array,
   nonce: Uint8Array,
   cipherAndTag: Uint8Array,
   aad: Uint8Array,
 ): Promise<Uint8Array> {
-  const imported = await subtle().importKey('raw', arrayBufferOf(key), { name: 'AES-GCM' }, false, [
+  const imported = await sub.importKey('raw', arrayBufferOf(key), { name: 'AES-GCM' }, false, [
     'decrypt',
   ])
-  const plain = await subtle().decrypt(
+  const plain = await sub.decrypt(
     {
       name: 'AES-GCM',
       iv: arrayBufferOf(nonce),
@@ -125,6 +132,11 @@ async function aesGcmOpen(
   return new Uint8Array(plain)
 }
 
+/** 只把 WebCrypto 的认证失败（OperationError）映射成 decrypt-failed；环境/其它异常原样抛出。 */
+function isWebCryptoOperationError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'OperationError'
+}
+
 function assertVaultKey(vk: Uint8Array): void {
   if (vk.length !== HUB_SECRET_BYTES) throw new Error('bad-vault-key')
 }
@@ -133,13 +145,41 @@ function assertVaultId(vaultId: string): void {
   if (!isHubVaultId(vaultId)) throw new Error('bad-vault-id')
 }
 
-/** 从 VK 派生的五把 32 字节密钥（只在设备端内存里） */
+/** `vkCheck` 的域分离标签（H0 M-4：derived 复用参数绑定来源 VK）。 */
+const DERIVED_CHECK_CONTEXT = 'bz-sync/hub/v1/derived-check'
+
+/** 从 VK 派生的五把 32 字节密钥（只在设备端内存里）。 */
 export interface HubDerivedKeys {
-  blob: Uint8Array
-  blobNonce: Uint8Array
-  meta: Uint8Array
-  key: Uint8Array
-  vaultMeta: Uint8Array
+  readonly blob: Uint8Array
+  readonly blobNonce: Uint8Array
+  readonly meta: Uint8Array
+  readonly key: Uint8Array
+  readonly vaultMeta: Uint8Array
+  /** `HMAC-SHA256(K_key, "bz-sync/hub/v1/derived-check" || vk)[0..16]`：把缓存对象绑定回来源 VK。 */
+  readonly vkCheck: Uint8Array
+}
+
+function bytesEqualConstantTime(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) diff |= (a[i] ?? 0) ^ (b[i] ?? 0)
+  return diff === 0
+}
+
+/** 使用预派生 key 前校验它确实来自这个 VK；错配抛 `derived-key-mismatch`（H0 M-4）。 */
+async function verifyDerived(vk: Uint8Array, derived: HubDerivedKeys): Promise<HubDerivedKeys> {
+  assertVaultKey(vk)
+  if (derived.key?.length !== HUB_KEY_BYTES || derived.vkCheck?.length !== 16) {
+    throw new Error('derived-key-mismatch')
+  }
+  const expected = (
+    await hmacSha256(
+      derived.key,
+      concatBytes([utf8Encode(DERIVED_CHECK_CONTEXT), vk]),
+    )
+  ).slice(0, 16)
+  if (!bytesEqualConstantTime(derived.vkCheck, expected)) throw new Error('derived-key-mismatch')
+  return derived
 }
 
 /**
@@ -176,7 +216,7 @@ export async function deriveHubKey(
   return hkdfSha256(vk, new Uint8Array(0), label, length)
 }
 
-/** 一次派生 design §5.1 的全部五把 key；VK 必须是 32 字节。 */
+/** 一次派生 design §5.1 的全部五把 key（并带上来来源 VK 的 vkCheck）；VK 必须是 32 字节。 */
 export async function deriveHubKeys(vk: Uint8Array): Promise<HubDerivedKeys> {
   assertVaultKey(vk)
   const [blob, blobNonce, meta, key, vaultMeta] = await Promise.all([
@@ -186,7 +226,10 @@ export async function deriveHubKeys(vk: Uint8Array): Promise<HubDerivedKeys> {
     deriveHubKey(vk, HUB_KEY_LABEL.key),
     deriveHubKey(vk, HUB_KEY_LABEL.vaultMeta),
   ])
-  return { blob, blobNonce, meta, key, vaultMeta }
+  const vkCheck = (
+    await hmacSha256(key, concatBytes([utf8Encode(DERIVED_CHECK_CONTEXT), vk]))
+  ).slice(0, 16)
+  return { blob, blobNonce, meta, key, vaultMeta, vkCheck }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +255,7 @@ function blobAad(vaultId: string): Uint8Array {
 
 /** BZB1 容器的公共头解析：`"BZB1" || flags(0) || nonce(12) || cipher||tag`。 */
 function bzb1Parts(envelope: Uint8Array): { nonce: Uint8Array; cipher: Uint8Array } {
+  if (envelope.length > HUB_MAX_ENVELOPE_BYTES) throw new Error('blob-too-large')
   if (envelope.length < BLOB_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-blob-envelope')
   if (!bytesEqual(envelope.subarray(0, 4), BLOB_MAGIC)) throw new Error('bad-blob-envelope')
   if (envelope[4] !== BLOB_FLAG_NONE) throw new Error('bad-blob-flags')
@@ -238,7 +282,8 @@ export async function sealHubBlob(
 ): Promise<SealedHubBlob> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
-  const keys = derived ?? (await deriveHubKeys(vk))
+  if (plain.length > HUB_MAX_PLAIN_BYTES) throw new Error('blob-too-large')
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
   const nonce = (
     await hmacSha256(
       keys.blobNonce,
@@ -260,11 +305,13 @@ export async function openHubBlob(
   assertVaultKey(vk)
   assertVaultId(vaultId)
   const { nonce, cipher } = bzb1Parts(envelope)
-  const keys = derived ?? (await deriveHubKeys(vk))
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
+  const sub = subtle()
   try {
-    return await aesGcmOpen(keys.blob, nonce, cipher, blobAad(vaultId))
-  } catch {
-    throw new Error('blob-decrypt-failed')
+    return await aesGcmOpen(sub, keys.blob, nonce, cipher, blobAad(vaultId))
+  } catch (err) {
+    if (isWebCryptoOperationError(err)) throw new Error('blob-decrypt-failed')
+    throw err
   }
 }
 
@@ -282,7 +329,7 @@ export async function hubEntryKey(
   derived?: HubDerivedKeys,
 ): Promise<string> {
   assertVaultKey(vk)
-  const kKey = derived?.key ?? (await deriveHubKey(vk, HUB_KEY_LABEL.key))
+  const kKey = derived ? (await verifyDerived(vk, derived)).key : await deriveHubKey(vk, HUB_KEY_LABEL.key)
   const mac = await hmacSha256(
     kKey,
     concatBytes([utf8Encode(HUB_KEY_LABEL.key), utf8Encode(logicalKey)]),
@@ -322,6 +369,11 @@ function assertMetaInput(vaultId: string, key: string, v: number): void {
   if (!Number.isSafeInteger(v) || v < 1) throw new Error('bad-entry-v')
 }
 
+/** `_vaultmeta` 是保留键：它只能用 k:'v' 的 meta；k:'v' 也只能挂在 `_vaultmeta` 上（H0 M-2）。 */
+function assertEntryMetaForKey(key: string, meta: HubEntryMeta): void {
+  if ((key === HUB_VAULT_META_KEY) !== (meta.k === 'v')) throw new Error('bad-meta')
+}
+
 /**
  * `metaC = base64url("M1" || nonce(12 随机) || AES-256-GCM(K_meta, nonce, JSON(meta),
  *          AAD="bz-sync/hub/v1/meta|"||vaultId||"|"||key||"|"||v))`。
@@ -334,16 +386,19 @@ export async function sealHubMeta(
   assertVaultKey(vk)
   assertMetaInput(input.vaultId, input.key, input.v)
   if (!isHubEntryMeta(input.meta)) throw new Error('bad-meta')
+  assertEntryMetaForKey(input.key, input.meta)
   const plain = utf8Encode(JSON.stringify(input.meta))
   const nonce = randomBytes(META_NONCE_LEN)
-  const keys = derived ?? (await deriveHubKeys(vk))
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
   const cipher = await aesGcmSeal(
     keys.meta,
     nonce,
     plain,
     metaAad(input.vaultId, input.key, input.v),
   )
-  return toBase64Url(concatBytes([META_MAGIC, nonce, cipher]))
+  const metaC = toBase64Url(concatBytes([META_MAGIC, nonce, cipher]))
+  if (metaC.length > HUB_MAX_META_BYTES) throw new Error('meta-too-large')
+  return metaC
 }
 
 /** 解开并校验 meta 形状；换 VK / vaultId / key / v 或改一个字节都会被 AEAD 拒绝。 */
@@ -354,17 +409,20 @@ export async function openHubMeta(
 ): Promise<HubEntryMeta> {
   assertVaultKey(vk)
   assertMetaInput(input.vaultId, input.key, input.v)
+  if (input.metaC.length > HUB_MAX_META_BYTES) throw new Error('meta-too-large')
   const raw = fromBase64Url(input.metaC)
   if (!raw || raw.length < META_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-meta-envelope')
   if (!bytesEqual(raw.subarray(0, 2), META_MAGIC)) throw new Error('bad-meta-envelope')
   const nonce = raw.subarray(2, META_HEADER_LEN)
   const cipher = raw.subarray(META_HEADER_LEN)
-  const keys = derived ?? (await deriveHubKeys(vk))
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
+  const sub = subtle()
   let plain: Uint8Array
   try {
-    plain = await aesGcmOpen(keys.meta, nonce, cipher, metaAad(input.vaultId, input.key, input.v))
-  } catch {
-    throw new Error('meta-decrypt-failed')
+    plain = await aesGcmOpen(sub, keys.meta, nonce, cipher, metaAad(input.vaultId, input.key, input.v))
+  } catch (err) {
+    if (isWebCryptoOperationError(err)) throw new Error('meta-decrypt-failed')
+    throw err
   }
   let parsed: unknown
   try {
@@ -373,6 +431,7 @@ export async function openHubMeta(
     throw new Error('bad-meta')
   }
   if (!isHubEntryMeta(parsed)) throw new Error('bad-meta')
+  assertEntryMetaForKey(input.key, parsed)
   return parsed
 }
 
@@ -393,8 +452,9 @@ export async function sealHubVaultMeta(
   assertVaultKey(vk)
   assertVaultId(vaultId)
   if (!isHubVaultMeta(meta)) throw new Error('bad-vault-meta')
-  const keys = derived ?? (await deriveHubKeys(vk))
-  const plain = utf8Encode(JSON.stringify(meta))
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
+  const plain = utf8Encode(canonicalHubVaultMetaJson(meta))
+  if (plain.length > HUB_MAX_PLAIN_BYTES) throw new Error('blob-too-large')
   const nonce = (
     await hmacSha256(
       keys.blobNonce,
@@ -417,17 +477,20 @@ export async function openHubVaultMeta(
   assertVaultKey(vk)
   assertVaultId(vaultId)
   const { nonce, cipher } = bzb1Parts(envelope)
-  const keys = derived ?? (await deriveHubKeys(vk))
+  const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
+  const sub = subtle()
   let plain: Uint8Array
   try {
     plain = await aesGcmOpen(
+      sub,
       keys.vaultMeta,
       nonce,
       cipher,
       utf8Encode(`bz-sync/hub/v1/vault-meta|${vaultId}`),
     )
-  } catch {
-    throw new Error('vault-meta-decrypt-failed')
+  } catch (err) {
+    if (isWebCryptoOperationError(err)) throw new Error('vault-meta-decrypt-failed')
+    throw err
   }
   let parsed: unknown
   try {
