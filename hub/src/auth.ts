@@ -1,0 +1,98 @@
+/**
+ * Hub H1 认证与限速小件：令牌哈希/生成、设备 id 校验、固定窗口限速器。
+ * 纯 Node 内置（node:crypto），零 npm 依赖；不碰文件系统、不碰 HTTP。
+ */
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { Platform } from '../../src/core/types'
+
+/** 设备 id：与 H0 proof 规则一致不收 `|`，且限制为 URL path 安全的字符集（1–128）。 */
+export const HUB_DEVICE_ID_MAX_LENGTH = 128
+/** 管理员令牌至少 32 字符（高熵随机串；env 注入时校验）。 */
+export const HUB_ADMIN_TOKEN_MIN_LENGTH = 32
+
+export function sha256Hex(input: string | Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex')
+}
+
+/** 32 字节随机 base64url（无填充，43 字符） */
+export function generateToken(): string {
+  return randomBytes(32).toString('base64url')
+}
+
+export function hashToken(token: string): string {
+  return sha256Hex(Buffer.from(token, 'utf8'))
+}
+
+/** 恒定时比较两个 64 位小写 hex 的 sha256；格式不对直接 false。 */
+export function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(a) || !/^[0-9a-f]{64}$/.test(b)) return false
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
+}
+
+export function isValidAdminToken(token: unknown): token is string {
+  return (
+    typeof token === 'string' &&
+    token.length >= HUB_ADMIN_TOKEN_MIN_LENGTH &&
+    token.length <= 4096 &&
+    !/[\u0000-\u001f\u007f]/.test(token)
+  )
+}
+
+export function isValidDeviceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value)
+}
+
+export function isPlatform(value: unknown): value is Platform {
+  return value === 'desktop' || value === 'mobile'
+}
+
+export interface RateLimitResult {
+  allowed: boolean
+  remaining: number
+  /** allowed=false 时：到窗口重置还需多少秒（≥1） */
+  retryAfterSec: number
+}
+
+/**
+ * 固定窗口限速（进程内）。每个 key 在 `windowMs` 内最多 `limit` 次；
+ * 窗口从该 key 的第一次尝试开始。时钟由调用方注入，便于测试。
+ */
+export class FixedWindowRateLimiter {
+  private readonly buckets = new Map<string, { windowStart: number; count: number }>()
+
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+  ) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('bad-rate-limit')
+    if (!Number.isSafeInteger(windowMs) || windowMs < 1) throw new Error('bad-rate-window')
+  }
+
+  consume(key: string, now: number): RateLimitResult {
+    const bucket = this.buckets.get(key)
+    if (!bucket || now < bucket.windowStart || now >= bucket.windowStart + this.windowMs) {
+      this.buckets.set(key, { windowStart: now, count: 1 })
+      return { allowed: true, remaining: this.limit - 1, retryAfterSec: 0 }
+    }
+    if (bucket.count >= this.limit) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((bucket.windowStart + this.windowMs - now) / 1000),
+      )
+      return { allowed: false, remaining: 0, retryAfterSec }
+    }
+    bucket.count += 1
+    return { allowed: true, remaining: this.limit - bucket.count, retryAfterSec: 0 }
+  }
+
+  reset(): void {
+    this.buckets.clear()
+  }
+
+  /** 清掉已过窗口的 key（长期运行防内存增长）。 */
+  prune(now: number): void {
+    for (const [key, bucket] of this.buckets) {
+      if (now >= bucket.windowStart + this.windowMs) this.buckets.delete(key)
+    }
+  }
+}
