@@ -193,6 +193,8 @@ export async function handleApiRequest(
         return { ok: false, error: 'offset-mismatch', received }
       }
       const chunk = fromBase64(String(body.data || ''))
+      // 还有一个非空剩余却发空块：不得 push 空 parts/刷新 at/无限续会话（零字节文件 total===0 仍允许）
+      if (chunk.length === 0 && received < total) return { ok: false, error: 'size-mismatch' }
       if (received + chunk.length > total) return { ok: false, error: 'size-mismatch' }
       if (!upload) {
         upload = { parts: [], received: 0, total, hash, at: now }

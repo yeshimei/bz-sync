@@ -328,10 +328,15 @@ export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOpt
   }
 
   /** 整文件下载：分块连续缓存，失败后下一次从已收 offset 续；最终核对整文件 SHA-256。 */
+  private transferChunkSize(): number {
+    const raw = this.opts.maxChunk ?? CHUNK_BYTES
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : CHUNK_BYTES
+  }
+
   async download(path: string, expectedHash?: string): Promise<Uint8Array> {
     const store = this.downloadSessions
     const now = (): number => this.opts.now?.() ?? Date.now()
-    const chunk = Math.max(1, this.opts.maxChunk ?? CHUNK_BYTES)
+    const chunk = this.transferChunkSize()
     store.sweep(now())
     let session = store.get(path, now())
     if (session && expectedHash && session.hash && session.hash !== expectedHash) {
@@ -355,6 +360,10 @@ export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOpt
       session = undefined
       start = 0
       first = await this.getFile(path, 0, chunk)
+    }
+    if (!Number.isInteger(first.total) || first.total < 0) {
+      store.delete(path)
+      throw new SyncHttpError('hash-mismatch')
     }
     if (!session) {
       session = { parts: [], received: 0, total: first.total, hash: first.hash || '', at: now() }
@@ -405,7 +414,7 @@ export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOpt
 
   async putFile(path: string, bytes: Uint8Array): Promise<void> {
     const hash = sha256(bytes)
-    const chunk = Math.max(1, this.opts.maxChunk ?? CHUNK_BYTES)
+    const chunk = this.transferChunkSize()
     if (bytes.length === 0) {
       await this.call({ op: 'file-put', path, offset: 0, total: 0, hash, data: '' })
       return
