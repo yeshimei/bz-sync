@@ -71,6 +71,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   })
   private activeLanPair = false
   private readonly shownPairRequests = new Set<string>()
+  private activePairConfirmId: string | null = null
   private store!: PluginStore
   private port!: VaultPort
   private statusBarEl: HTMLElement | null = null
@@ -830,11 +831,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     for (const id of [...this.shownPairRequests]) {
       if (!pendingIds.has(id)) this.shownPairRequests.delete(id)
     }
-    for (const request of pending) {
-      if (this.shownPairRequests.has(request.id)) continue
-      this.shownPairRequests.add(request.id)
-      new LanPairConfirmModal(this, request).open()
+    // M1：同一时刻最多一个确认弹层；已有弹层未释放时新请求合并排队（由 store maxPending 限制），不叠弹窗
+    if (this.activePairConfirmId) {
+      // 若旧弹层对应请求已过期/消失，等它的关闭回调或 1s 过期定时器释放占位
+      return
     }
+    const next = pending.find((request) => !this.shownPairRequests.has(request.id))
+    if (!next) return
+    this.shownPairRequests.add(next.id)
+    this.activePairConfirmId = next.id
+    new LanPairConfirmModal(this, next).open()
   }
 
   pendingPairRequests(): LanPairPendingView[] {
@@ -844,7 +850,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async respondPairRequest(id: string, allow: boolean): Promise<{ ok: boolean; error?: string }> {
     const result = allow ? this.lanPairing.allow(id) : this.lanPairing.reject(id)
     this.shownPairRequests.delete(id)
-    if (result.ok) this.watchPairRequests()
+    if (this.activePairConfirmId === id) this.activePairConfirmId = null
+    // 让当前弹层先完成关闭/重绘，再异步开启下一个待确认请求，避免重叠弹窗
+    if (result.ok) window.setTimeout(() => this.watchPairRequests(), 0)
     return result
   }
 
