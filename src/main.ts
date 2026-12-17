@@ -72,6 +72,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private activeLanPair = false
   private readonly shownPairRequests = new Set<string>()
   private activePairConfirmId: string | null = null
+  private readonly peerChangeListeners = new Set<() => void>()
   private store!: PluginStore
   private port!: VaultPort
   private statusBarEl: HTMLElement | null = null
@@ -453,6 +454,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     await this.saveSettings()
     await this.saveState()
     this.updateStatus()
+    this.notifyPeersChanged()
     window.setTimeout(() => void this.engine.syncPeer(peer.id, true), 200)
   }
 
@@ -464,6 +466,25 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     await this.saveState()
     this.notify(this.t('toast.removePeer'))
     this.updateStatus()
+    this.notifyPeersChanged()
+  }
+
+  /** 设备列表变化（配对添加/移除/深链配对/对端接受请求）时通知已打开的设置页刷新。 */
+  subscribePeersChanged(listener: () => void): () => void {
+    this.peerChangeListeners.add(listener)
+    return () => {
+      this.peerChangeListeners.delete(listener)
+    }
+  }
+
+  private notifyPeersChanged(): void {
+    for (const listener of [...this.peerChangeListeners]) {
+      try {
+        listener()
+      } catch {
+        /* 设置页刷新失败不影响配对/移除主流程 */
+      }
+    }
   }
 
   // ───────────────────────────── 服务与配对 ─────────────────────────────
@@ -637,6 +658,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       existing.hasServer = true
       await this.saveSettings()
       this.updateStatus()
+      this.notifyPeersChanged()
     } else {
       await this.addPeer({
         id: payload.deviceId,
@@ -732,6 +754,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
             await this.saveSettings()
             this.notify(this.t('toast.paired', { name: info.deviceName }))
             this.updateStatus()
+            this.notifyPeersChanged()
           }
           return { token, peerId: this.state.deviceId }
         },

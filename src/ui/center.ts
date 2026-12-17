@@ -9,6 +9,7 @@ import { isPrivateLanIPv4, hostOfAddress } from '../platform/lan-address'
 import { LanPairModal } from './lan-pair'
 import {
   diagnosisText,
+  deleteBatchNoticeKey,
   dot,
   formatLanAddress,
   formatDateTime,
@@ -47,7 +48,7 @@ export class SyncCenterModal extends Modal {
     this.contentEl.empty()
   }
 
-  /** 删除批次操作：期间禁用/loading 所有批次按钮；!ok 提示批次已处理或不存在并刷新（R3/R9）。 */
+  /** 删除批次操作：期间禁用/loading 所有批次按钮；!ok 区分批次仍在（可重试）与已失效并刷新（R3/R9/Q4）。 */
   private async runDeleteBatchAction(batch: DeletionBatch, kind: 'keep' | 'confirm'): Promise<void> {
     if (this.deleteBatchBusy) return
     this.deleteBatchBusy = true
@@ -56,7 +57,10 @@ export class SyncCenterModal extends Modal {
       const ok = kind === 'keep'
         ? await this.host.engine.keepDeletionBatch(batch.id)
         : await this.host.engine.confirmDeletionBatch(batch.id)
-      if (!ok) this.host.notify(this.host.t('center.deleteBatch.stale'), 5000)
+      if (!ok) {
+        const stillPending = this.host.engine.listDeletionBatches().some((item) => item.id === batch.id)
+        this.host.notify(this.host.t(deleteBatchNoticeKey(stillPending)), 5000)
+      }
       this.deleteBatchBusy = false
       this.render()
       if (!ok) return
@@ -211,7 +215,7 @@ export class SyncCenterModal extends Modal {
           left.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
           left.createDiv({ text: `${found.address} · ${platformLabel(t, found.platform)}`, cls: 'bz-sync-mono bz-sync-muted' })
           makeButton(card, t('settings.discovered.pair'), () => {
-            new LanPairModal(this.host, found).open()
+            new LanPairModal(this.host, found, () => this.render()).open()
           }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
         }
       }
@@ -331,11 +335,13 @@ export class PairModal extends Modal {
   private code = ''
   private statusEl: HTMLElement | null = null
   private busy = false
+  private onPaired?: () => void
 
-  constructor(host: SyncHost, initialAddress = '') {
+  constructor(host: SyncHost, initialAddress = '', onPaired?: () => void) {
     super(host.app)
     this.host = host
     this.address = initialAddress
+    this.onPaired = onPaired
   }
 
   override onOpen(): void {
@@ -487,6 +493,12 @@ export class PairModal extends Modal {
       await this.host.addPeer(peer)
       this.host.notify(t('pair.success', { name: paired.deviceName }))
       this.close()
+      // 设置页入口传入 refresh，配对成功后立即重建设备区（弹层已先关闭，不影响居中/遮罩）
+      try {
+        this.onPaired?.()
+      } catch {
+        /* 刷新失败不影响已成功的配对 */
+      }
     } catch (error) {
       this.setStatus(diagnosisText(t, classifyFailure(error)), 'error')
     } finally {

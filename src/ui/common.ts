@@ -5,6 +5,11 @@ import type { LanAddressReason, LanAddressView } from '../platform/lan-address'
 
 export type T = (key: I18nKey, vars?: Record<string, string | number>) => string
 
+/** 删除批次操作返回 false 后的提示分类：批次仍在（远端不可达/身份协议不符/已裁剪）提示可重试，不存在才是已失效。 */
+export function deleteBatchNoticeKey(batchStillPending: boolean): I18nKey {
+  return batchStillPending ? 'center.deleteBatch.pending' : 'center.deleteBatch.stale'
+}
+
 const ADDRESS_REASON_KEYS: Record<LanAddressReason, I18nKey> = {
   loopback: 'address.reason.loopback',
   'link-local': 'address.reason.link-local',

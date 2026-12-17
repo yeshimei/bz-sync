@@ -64,4 +64,6 @@ export interface SyncHost {
   openSettings(): void
   /** 可选：让 Obsidian 在插件卸载时自动清理 UI 定时器（设置页附近设备刷新） */
   registerWindowInterval?(handle: number): void
+  /** 可选：设备列表/配置变更（配对添加、移除等）时通知已打开的设置页刷新；返回取消订阅。 */
+  subscribePeersChanged?(listener: () => void): () => void
 }
