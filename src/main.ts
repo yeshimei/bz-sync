@@ -14,12 +14,13 @@ import {
 import { emptyState } from './core/state'
 import { newDeviceId, normalizeSettings, defaultSettings, DEFAULT_PORT } from './core/settings'
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
-import { toBase64 } from './core/bytes'
+import { toBase64, utf8Encode } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
+import { buildDiagnostics, diagnosticsBaseName } from './core/diagnostics'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import { testPeerConnection } from './platform/diagnose'
 import { diagnosisText } from './ui/common'
@@ -242,6 +243,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       id: 'rescan',
       name: this.t('settings.maint.rescan'),
       callback: () => void this.rescan(),
+    })
+    this.addCommand({
+      id: 'export-diagnostics',
+      name: this.t('app.cmd.exportDiagnostics'),
+      callback: () => void this.exportDiagnostics(),
     })
   }
 
@@ -739,6 +745,60 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async gc(): Promise<void> {
     await this.engine.gcBlobs()
     this.notify(this.t('toast.gcDone'))
+  }
+
+  /** 导出脱敏诊断：markdown + json 写到插件目录的 diagnostics/ 下，提示所在目录。 */
+  async exportDiagnostics(): Promise<void> {
+    try {
+      const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
+      const now = Date.now()
+      const ledger = await this.engine.ledger.tail(2000)
+      const proc = this.nodeBuiltin('process') as { platform?: string } | null
+      const output = buildDiagnostics({
+        generatedAt: now,
+        version: this.manifest.version,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+        os: proc?.platform,
+        port: this.server?.port ?? this.settings.port,
+        serverEnabled: this.settings.serverEnabled,
+        serverRunning: Boolean(this.server),
+        wsEnabled: this.settings.wsEnabled,
+        discoveryEnabled: this.settings.discoveryEnabled,
+        encryption: this.settings.encryption,
+        autoSync: this.settings.autoSync,
+        syncIntervalSec: this.settings.syncIntervalSec,
+        deviceName: this.settings.deviceName,
+        addresses: this.addressViews().map((view) => ({
+          name: view.name,
+          address: view.address,
+          usable: view.usable,
+          ...(view.reason ? { reason: view.reason } : {}),
+        })),
+        peers: this.settings.peers.map((peer) => ({
+          name: peer.name,
+          platform: peer.platform,
+          address: peer.address,
+          transport: peer.transport,
+          lastSyncAt: peer.lastSyncAt,
+          lastSuccessAt: peer.lastSuccessAt,
+          lastFailure: peer.lastFailure
+            ? { code: peer.lastFailure.code, at: peer.lastFailure.at }
+            : undefined,
+        })),
+        errors: ledger
+          .filter((entry) => entry.action === 'error' && entry.result === 'fail')
+          .map((entry) => ({ at: entry.at, peerName: entry.peerName, detail: entry.detail })),
+        serverError: this.serverError,
+      })
+      const base = diagnosticsBaseName(now)
+      const folder = `${dir}/diagnostics`
+      await this.port.write(`${folder}/${base}.md`, utf8Encode(output.markdown))
+      await this.port.write(`${folder}/${base}.json`, utf8Encode(output.json))
+      this.notify(this.t('toast.diagnosticsExported', { path: `${folder}/` }), 8000)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.notify(this.t('toast.diagnosticsFailed', { e: message }), 7000)
+    }
   }
 
   notify(message: string, timeout = 4000): void {

@@ -34,6 +34,8 @@ export interface SyncHost {
   testPeer(id: string): Promise<Diagnosis>
   syncAll(): Promise<void>
   rescan(): Promise<void>
+  /** 导出脱敏 markdown + json 诊断到插件目录 */
+  exportDiagnostics(): Promise<void>
   cleanResolved(): Promise<void>
   gc(): Promise<void>
   openCenter(): void
