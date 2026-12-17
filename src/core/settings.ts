@@ -225,16 +225,25 @@ function normalizeStorage(raw: unknown, previous: StorageConfig | undefined, use
   if (usernameRaw === null) return null
   const password = inheritCredential(item.password, prev?.password, STORAGE_LIMITS.password)
   if (password === null) return null
-  const bucket = optionalText(item.bucket, STORAGE_LIMITS.bucket)
-  const region = optionalText(item.region, STORAGE_LIMITS.region)
+  const bucketRaw = optionalText(item.bucket, STORAGE_LIMITS.bucket)
+  const regionRaw = optionalText(item.region, STORAGE_LIMITS.region)
   const accessKeyId = inheritCredential(item.accessKeyId, prev?.accessKeyId, STORAGE_LIMITS.key)
   const secretAccessKey = inheritCredential(item.secretAccessKey, prev?.secretAccessKey, STORAGE_LIMITS.secret)
   const sessionToken = inheritCredential(item.sessionToken, prev?.sessionToken, STORAGE_LIMITS.token)
-  if (bucket === null || region === null || accessKeyId === null || secretAccessKey === null || sessionToken === null) {
+  if (bucketRaw === null || regionRaw === null || accessKeyId === null || secretAccessKey === null || sessionToken === null) {
     return null
   }
+  // S3：bucket 非法 → 省略字段（引擎报 s3-bucket-missing；UI 保存前会拦）；region 非法/缺省 → 默认 us-east-1；
+  // urlStyle 缺省 path。WebDAV 条目的这些字段原样保留（兼容旧数据）。
+  let bucket = bucketRaw
+  let region = regionRaw
   let urlStyle: StorageConfig['urlStyle']
   if (item.urlStyle === 'path' || item.urlStyle === 'virtual') urlStyle = item.urlStyle
+  if (item.kind === 's3') {
+    if (bucket !== undefined && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) bucket = undefined
+    if (region === undefined || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(region)) region = 'us-east-1'
+    urlStyle = item.urlStyle === 'virtual' ? 'virtual' : 'path'
+  }
   let spaceCode: string | undefined
   if (typeof item.spaceCode === 'string') {
     const trimmed = item.spaceCode.trim()

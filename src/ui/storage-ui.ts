@@ -1,5 +1,6 @@
 /** 直连存储 UI 的纯辅助（不依赖 DOM，可单测）：空间码/深链/掩码/指纹、错误码→文案键、地址显示。 */
 import type { I18nKey } from '../i18n/strings'
+import type { StorageConfig } from '../core/types'
 import { parseSpaceCode } from '../platform/storage-crypto'
 import type { T } from './common'
 
@@ -126,6 +127,14 @@ const STORAGE_ERROR_KEYS: Record<string, I18nKey> = {
   'storage-missing': 'storage.err.storageMissing',
   'device-missing': 'storage.err.storageMissing',
   'bad-config': 'storage.err.invalidConfig',
+  'signature-mismatch': 'storage.err.signature',
+  'access-denied': 'storage.err.accessDenied',
+  'clock-skew': 'storage.err.clockSkew',
+  'slow-down': 'storage.err.slowDown',
+  's3-list-truncated': 'storage.err.listTruncated',
+  'bad-request': 'storage.err.badRequest',
+  's3-bucket-missing': 'storage.err.s3Bucket',
+  's3-credentials-missing': 'storage.err.s3Credentials',
   'storage-error': 'storage.err.unknown',
 }
 
@@ -155,5 +164,14 @@ export function storageErrorText(t: T, code: string | undefined | null): string 
 }
 
 export function storageKindLabel(t: T, kind: string): string {
-  return kind === 'webdav' ? t('storage.kindWebdav') : kind.toUpperCase()
+  if (kind === 'webdav') return t('storage.kindWebdav')
+  if (kind === 's3') return t('storage.kindS3')
+  return kind.toUpperCase()
+}
+
+/** 列表/中心显示的地址：WebDAV = host+path；S3 = host + bucket（bucket 为空时只显示 host） */
+export function storageEndpointLabel(cfg: Pick<StorageConfig, 'kind' | 'endpoint' | 'bucket'>): string {
+  const host = storageHostLabel(cfg.endpoint)
+  if (cfg.kind === 's3' && cfg.bucket) return `${host} · ${cfg.bucket}`
+  return host
 }

@@ -200,7 +200,64 @@ describe('normalizeStorages：spaceCode / 时间 / 错误码', () => {
       }),
     ])
     expect(out[0]).toMatchObject({ kind: 's3', bucket: 'vault-bucket', region: 'auto', urlStyle: 'path', accessKeyId: 'AK', secretAccessKey: 'SK' })
-    expect(normalizeStorages([valid({ id: 's3two', kind: 's3', urlStyle: 'bogus' as unknown as 'path' })])[0]?.urlStyle).toBeUndefined()
+    expect(normalizeStorages([valid({ id: 's3two', kind: 's3', urlStyle: 'bogus' as unknown as 'path' })])[0]?.urlStyle).toBe('path')
+  })
+})
+
+describe('normalizeStorages：S3 字段规则', () => {
+  const s3 = (over: Partial<StorageConfig> = {}): StorageConfig =>
+    valid({
+      id: 's3one',
+      kind: 's3',
+      endpoint: 'https://account.r2.cloudflarestorage.com',
+      bucket: 'vault-bucket',
+      region: 'auto',
+      urlStyle: 'path',
+      accessKeyId: 'AK',
+      secretAccessKey: 'SK',
+      username: undefined,
+      password: undefined,
+      ...over,
+    })
+
+  it('bucket 规则：合法保留；非法/缺省省略字段（引擎会报 s3-bucket-missing）；region 非法/缺省 → us-east-1；urlStyle 缺省 path、virtual 保留', () => {
+    for (const bad of ['ab', 'UPPER', 'bad_bucket', '-dash', 'dot.', 'a'.repeat(64), 'has space']) {
+      const out = normalizeStorages([s3({ bucket: bad })])
+      expect(out, bad).toHaveLength(1)
+      expect(out[0]?.bucket, bad).toBeUndefined()
+    }
+    expect(normalizeStorages([s3({ bucket: undefined })])[0]?.bucket).toBeUndefined()
+    expect(normalizeStorages([s3()])[0]).toMatchObject({ bucket: 'vault-bucket', region: 'auto', urlStyle: 'path' })
+    expect(normalizeStorages([s3({ bucket: 'my.dotted-bucket' })])[0]?.bucket).toBe('my.dotted-bucket')
+    for (const badRegion of ['BAD REGION', 'us_east', '-x', 'a'.repeat(40), '']) {
+      const out = normalizeStorages([s3({ region: badRegion })])[0]!
+      expect(out.region, badRegion).toBe('us-east-1')
+    }
+    expect(normalizeStorages([s3({ region: undefined })])[0]?.region).toBe('us-east-1')
+    expect(normalizeStorages([s3({ urlStyle: 'virtual' })])[0]?.urlStyle).toBe('virtual')
+    expect(normalizeStorages([s3({ urlStyle: undefined })])[0]?.urlStyle).toBe('path')
+    // WebDAV 条目的 region/urlStyle 不受 S3 规则影响
+    expect(normalizeStorages([valid()])[0]?.region).toBeUndefined()
+    expect(normalizeStorages([valid()])[0]?.urlStyle).toBeUndefined()
+  })
+
+  it('S3 凭据：编辑时 secretAccessKey/sessionToken/accessKeyId 留空或缺失沿用同 id 旧值；非空覆盖；不同 id 不继承', () => {
+    const previous = normalizeStorages([s3({ sessionToken: 'TOK', accessKeyId: 'AK-old', secretAccessKey: 'SK-old' })])
+    const kept = normalizeStorages(
+      [s3({ secretAccessKey: '', sessionToken: '', accessKeyId: '' })],
+      previous,
+    )
+    expect(kept[0]).toMatchObject({ accessKeyId: 'AK-old', secretAccessKey: 'SK-old', sessionToken: 'TOK', bucket: 'vault-bucket', region: 'auto' })
+    const changed = normalizeStorages([s3({ accessKeyId: 'AK-new', secretAccessKey: 'SK-new', sessionToken: 'TOK-new' })], previous)
+    expect(changed[0]).toMatchObject({ accessKeyId: 'AK-new', secretAccessKey: 'SK-new', sessionToken: 'TOK-new' })
+    const other = normalizeStorages([s3({ id: 'other', secretAccessKey: '', sessionToken: '' })], previous)
+    expect(other[0]?.secretAccessKey).toBeUndefined()
+    expect(other[0]?.sessionToken).toBeUndefined()
+    // 缺省凭据仍保留条目（引擎/UI 会报 s3-credentials-missing）
+    const missing = normalizeStorages([s3({ accessKeyId: undefined, secretAccessKey: undefined })])
+    expect(missing).toHaveLength(1)
+    expect(missing[0]?.accessKeyId).toBeUndefined()
+    expect(missing[0]?.secretAccessKey).toBeUndefined()
   })
 })
 

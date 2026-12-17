@@ -59,9 +59,9 @@ import { DownloadResumeStore } from '../platform/download-resume'
 import { atomicWriteFile, recoverAtomicBackups } from '../platform/atomic-file'
 import { previewVersionContent, type VersionPreview } from './version-preview'
 import type { RawHttpFn } from '../platform/raw-http'
-import { WebdavStore } from '../platform/webdav-store'
 import { StorageDeviceTransport } from '../platform/storage-transport'
 import { parseSpaceCode } from '../platform/storage-crypto'
+import { createRemoteStore } from '../platform/storage-store'
 import { isValidStorageConfigId } from './settings'
 import {
   newStorageDeviceState,
@@ -1119,15 +1119,9 @@ export class SyncEngine {
   private async openStorageSpace(cfg: StorageConfig): Promise<StorageSpace> {
     // 保留键（__proto__/constructor/…）或非法 id 的配置直接安全拒绝：绝不把状态写到原型上
     if (!isValidStorageConfigId(cfg.id)) throw new StorageSpaceError('bad-config', 'storage id is invalid or reserved')
-    if (cfg.kind !== 'webdav') throw new StorageSpaceError('unsupported-kind', 'only WebDAV is supported')
     if (!cfg.spaceCode) throw new StorageSpaceError('space-not-configured')
     if (!this.deps.rawHttp) throw new StorageSpaceError('raw-http-unavailable')
-    const store = new WebdavStore({
-      url: cfg.endpoint,
-      username: cfg.username ?? '',
-      password: cfg.password ?? '',
-      http: this.deps.rawHttp,
-    })
+    const store = createRemoteStore(cfg, this.deps.rawHttp)
     const file = await this.loadStorageState()
     const spaceId = parseSpaceCode(cfg.spaceCode).spaceId
     let local = Object.hasOwn(file.remotes, cfg.id) ? file.remotes[cfg.id] : undefined

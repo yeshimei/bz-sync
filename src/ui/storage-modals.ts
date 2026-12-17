@@ -16,16 +16,23 @@ import {
 } from './storage-ui'
 
 interface StorageDraft {
+  kind: 'webdav' | 's3'
   name: string
   endpoint: string
   username: string
   password: string
+  bucket: string
+  region: string
+  urlStyle: 'path' | 'virtual'
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken: string
   prefix: string
   autoSync: boolean
   allowInsecureHttp: boolean
 }
 
-/** 添加/编辑一个 WebDAV 直连存储。保存前用 normalizeStorages 归一（密码留空=沿用旧值）。 */
+/** 添加/编辑一个直连存储（WebDAV / S3）。保存前用 normalizeStorages 归一（密码/密钥留空=沿用旧值）。 */
 export class StorageEditModal extends Modal {
   private host: SyncHost
   private existing: StorageConfig | null
@@ -41,10 +48,17 @@ export class StorageEditModal extends Modal {
     this.existing = existing
     this.onDone = onDone
     this.draft = {
+      kind: existing?.kind === 's3' ? 's3' : 'webdav',
       name: existing?.name ?? '',
       endpoint: existing?.endpoint ?? '',
       username: existing?.username ?? '',
       password: '',
+      bucket: existing?.bucket ?? '',
+      region: existing?.region ?? 'us-east-1',
+      urlStyle: existing?.urlStyle === 'virtual' ? 'virtual' : 'path',
+      accessKeyId: existing?.accessKeyId ?? '',
+      secretAccessKey: '',
+      sessionToken: '',
       prefix: existing?.prefix ?? '',
       autoSync: existing?.autoSync !== false,
       allowInsecureHttp: existing?.allowInsecureHttp === true,
@@ -64,20 +78,48 @@ export class StorageEditModal extends Modal {
     const t = this.host.t
     const raw: Record<string, unknown> = {
       ...(this.existing ?? {}),
-      kind: 'webdav',
+      kind: this.draft.kind,
       name: this.draft.name,
       endpoint: this.draft.endpoint,
-      username: this.draft.username,
-      password: this.draft.password,
       prefix: this.draft.prefix,
       autoSync: this.draft.autoSync,
       allowInsecureHttp: this.draft.allowInsecureHttp,
+    }
+    if (this.draft.kind === 'webdav') {
+      raw.username = this.draft.username
+      raw.password = this.draft.password
+      // 从 S3 切回 WebDAV：不保留 S3 凭据/字段
+      delete raw.bucket
+      delete raw.region
+      delete raw.urlStyle
+      delete raw.accessKeyId
+      delete raw.secretAccessKey
+      delete raw.sessionToken
+    } else {
+      raw.bucket = this.draft.bucket
+      raw.region = this.draft.region
+      raw.urlStyle = this.draft.urlStyle
+      raw.accessKeyId = this.draft.accessKeyId
+      raw.secretAccessKey = this.draft.secretAccessKey
+      raw.sessionToken = this.draft.sessionToken
+      delete raw.username
+      delete raw.password
     }
     if (!this.existing) delete raw.id
     const normalized = normalizeStorages([raw], this.host.settings.storages ?? [])[0]
     if (!normalized) {
       this.error = t('storage.invalidConfig')
       return null
+    }
+    if (normalized.kind === 's3') {
+      if (!normalized.bucket) {
+        this.error = t('storage.err.s3Bucket')
+        return null
+      }
+      if (!normalized.accessKeyId || !normalized.secretAccessKey) {
+        this.error = t('storage.err.s3Credentials')
+        return null
+      }
     }
     return normalized
   }
@@ -144,6 +186,20 @@ export class StorageEditModal extends Modal {
     el.createDiv({ text: t('storage.desc'), cls: 'bz-sync-muted bz-sync-note' })
 
     new Setting(el)
+      .setName(t('storage.field.kind'))
+      .setDesc(t('storage.field.kindDesc'))
+      .addDropdown((dropdown) => {
+        dropdown.addOption('webdav', t('storage.kindWebdav'))
+        dropdown.addOption('s3', t('storage.kindS3'))
+        dropdown.setValue(this.draft.kind)
+        dropdown.onChange((value) => {
+          this.draft.kind = value === 's3' ? 's3' : 'webdav'
+          this.error = ''
+          this.render()
+        })
+      })
+
+    new Setting(el)
       .setName(t('storage.field.name'))
       .setDesc(t('storage.field.nameDesc'))
       .addText((text) => {
@@ -164,25 +220,91 @@ export class StorageEditModal extends Modal {
         })
       })
 
-    new Setting(el)
-      .setName(t('storage.field.username'))
-      .addText((text) => {
-        text.setValue(this.draft.username)
-        text.onChange((value) => {
-          this.draft.username = value
+    if (this.draft.kind === 'webdav') {
+      new Setting(el)
+        .setName(t('storage.field.username'))
+        .addText((text) => {
+          text.setValue(this.draft.username)
+          text.onChange((value) => {
+            this.draft.username = value
+          })
         })
-      })
 
-    new Setting(el)
-      .setName(t('storage.field.password'))
-      .setDesc(t('storage.field.passwordDesc'))
-      .addText((text) => {
-        text.setValue(this.draft.password)
-        text.inputEl.type = 'password'
-        text.onChange((value) => {
-          this.draft.password = value
+      new Setting(el)
+        .setName(t('storage.field.password'))
+        .setDesc(t('storage.field.passwordDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.password)
+          text.inputEl.type = 'password'
+          text.onChange((value) => {
+            this.draft.password = value
+          })
         })
-      })
+    } else {
+      new Setting(el)
+        .setName(t('storage.field.bucket'))
+        .setDesc(t('storage.field.bucketDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.bucket)
+          text.onChange((value) => {
+            this.draft.bucket = value
+          })
+        })
+
+      new Setting(el)
+        .setName(t('storage.field.region'))
+        .setDesc(t('storage.field.regionDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.region)
+          text.onChange((value) => {
+            this.draft.region = value
+          })
+        })
+
+      new Setting(el)
+        .setName(t('storage.field.urlStyle'))
+        .setDesc(t('storage.field.urlStyleDesc'))
+        .addDropdown((dropdown) => {
+          dropdown.addOption('path', t('storage.field.urlStylePath'))
+          dropdown.addOption('virtual', t('storage.field.urlStyleVirtual'))
+          dropdown.setValue(this.draft.urlStyle)
+          dropdown.onChange((value) => {
+            this.draft.urlStyle = value === 'virtual' ? 'virtual' : 'path'
+          })
+        })
+
+      new Setting(el)
+        .setName(t('storage.field.accessKeyId'))
+        .setDesc(t('storage.field.accessKeyIdDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.accessKeyId)
+          text.onChange((value) => {
+            this.draft.accessKeyId = value
+          })
+        })
+
+      new Setting(el)
+        .setName(t('storage.field.secretAccessKey'))
+        .setDesc(t('storage.field.secretAccessKeyDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.secretAccessKey)
+          text.inputEl.type = 'password'
+          text.onChange((value) => {
+            this.draft.secretAccessKey = value
+          })
+        })
+
+      new Setting(el)
+        .setName(t('storage.field.sessionToken'))
+        .setDesc(t('storage.field.sessionTokenDesc'))
+        .addText((text) => {
+          text.setValue(this.draft.sessionToken)
+          text.inputEl.type = 'password'
+          text.onChange((value) => {
+            this.draft.sessionToken = value
+          })
+        })
+    }
 
     new Setting(el)
       .setName(t('storage.field.prefix'))

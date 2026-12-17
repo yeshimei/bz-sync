@@ -50,6 +50,8 @@ export type StorageSpaceErrorCode =
   | 'raw-http-unavailable'
   | 'storage-missing'
   | 'bad-config'
+  | 's3-bucket-missing'
+  | 's3-credentials-missing'
 
 export class StorageSpaceError extends Error {
   readonly code: StorageSpaceErrorCode

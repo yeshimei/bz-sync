@@ -8,6 +8,7 @@ import { PluginStore } from '../src/platform/storage'
 import { createSpace } from '../src/platform/storage-crypto'
 import type { StoragesLocalFile } from '../src/platform/storage-space'
 import { MemoryDav } from './helpers/memory-dav'
+import { MemoryS3 } from './helpers/memory-s3'
 import { MemoryPort } from './helpers/memory-port'
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text)
@@ -18,6 +19,8 @@ interface DeviceOpts {
   prefix?: string
   rawHttp?: boolean
   autoSync?: boolean
+  /** 用 S3 后端（MemoryS3）而不是 WebDAV（MemoryDav） */
+  s3?: MemoryS3
 }
 
 class Device {
@@ -36,16 +39,31 @@ class Device {
     this.settings.syncBillData = true
     if (opts.deleteGuardPercent !== undefined) this.settings.deleteGuardPercent = opts.deleteGuardPercent
     this.state = emptyState(`lan-${name}`)
-    const cfg: StorageConfig = {
-      id: 'webdav1',
-      name: 'Nextcloud',
-      kind: 'webdav',
-      autoSync: opts.autoSync !== false,
-      endpoint: dav.endpoint,
-      username: 'alice',
-      password: 'app-password',
-      spaceCode,
-    }
+    const s3 = opts.s3
+    const cfg: StorageConfig = s3
+      ? {
+          id: 's3one',
+          name: 'S3 bucket',
+          kind: 's3',
+          autoSync: opts.autoSync !== false,
+          endpoint: s3.endpoint,
+          bucket: s3.bucket,
+          region: s3.region,
+          urlStyle: 'path',
+          accessKeyId: s3.accessKeyId,
+          secretAccessKey: s3.secretAccessKey,
+          spaceCode,
+        }
+      : {
+          id: 'webdav1',
+          name: 'Nextcloud',
+          kind: 'webdav',
+          autoSync: opts.autoSync !== false,
+          endpoint: dav.endpoint,
+          username: 'alice',
+          password: 'app-password',
+          spaceCode,
+        }
     if (opts.prefix !== undefined) cfg.prefix = opts.prefix
     this.settings.storages = [cfg]
     this.engine = new SyncEngine({
@@ -57,7 +75,7 @@ class Device {
       saveState: async () => {},
       saveSettings: async () => {},
       http: async () => ({ status: 200, text: '' }),
-      ...(opts.rawHttp === false ? {} : { rawHttp: dav.http }),
+      ...(opts.rawHttp === false ? {} : { rawHttp: s3 ? s3.http : dav.http }),
       isMobile: false,
       platform: 'desktop',
       deviceName: () => this.settings.deviceName,
@@ -107,15 +125,21 @@ class Device {
 async function makeDevices(
   names: string[],
   seeds: Record<string, Record<string, string>>,
-  opts: DeviceOpts = {},
-): Promise<{ dav: MemoryDav; spaceCode: string; devices: Record<string, Device> }> {
+  opts: Omit<DeviceOpts, 's3'> & { s3?: boolean } = {},
+): Promise<{ dav: MemoryDav; s3?: MemoryS3; spaceCode: string; devices: Record<string, Device> }> {
   const dav = new MemoryDav()
+  const s3 = opts.s3 ? new MemoryS3() : undefined
+  const rest: DeviceOpts = {}
+  if (opts.deleteGuardPercent !== undefined) rest.deleteGuardPercent = opts.deleteGuardPercent
+  if (opts.prefix !== undefined) rest.prefix = opts.prefix
+  if (opts.rawHttp !== undefined) rest.rawHttp = opts.rawHttp
+  if (opts.autoSync !== undefined) rest.autoSync = opts.autoSync
   const spaceCode = createSpace().spaceCode
   const devices: Record<string, Device> = {}
   for (const name of names) {
-    devices[name] = new Device(name, dav, spaceCode, seeds[name] ?? {}, opts)
+    devices[name] = new Device(name, dav, spaceCode, seeds[name] ?? {}, { ...rest, ...(s3 ? { s3 } : {}) })
   }
-  return { dav, spaceCode, devices }
+  return { dav, s3, spaceCode, devices }
 }
 
 async function stateOf(device: Device): Promise<StoragesLocalFile> {
@@ -686,14 +710,14 @@ describe('直连存储同步：并发交错、错误分类与发布中断', () =
     B.dispose()
   })
 
-  it('unsupported-kind / space-not-configured / raw-http-unavailable / storage-missing 都返回安全短码', async () => {
+  it('S3 缺字段（s3-bucket-missing）/ space-not-configured / raw-http-unavailable / storage-missing 都返回安全短码', async () => {
     const dav = new MemoryDav()
     const spaceCode = createSpace().spaceCode
     const A = new Device('A', dav, spaceCode, { 'a.md': 'A' })
     await A.init()
     const s3: StorageConfig = { ...A.storage, kind: 's3' }
     const r1 = await A.engine.syncStorage(s3, true)
-    expect(r1).toMatchObject({ ok: false, error: 'unsupported-kind', peerId: 'st:webdav1' })
+    expect(r1).toMatchObject({ ok: false, error: 's3-bucket-missing', peerId: 'st:webdav1' })
     const noSpace: StorageConfig = { ...A.storage }
     delete noSpace.spaceCode
     const r2 = await A.engine.syncStorage(noSpace, true)
@@ -892,5 +916,219 @@ describe('T2 复核修复：自身回滚接受与保留键 id', () => {
     expect((await stateOf(A)).remotes[normalized.id]!.deviceId).toBe(firstDeviceId)
     expect(Object.getPrototypeOf({})).toBe(Object.prototype)
     A.dispose()
+  })
+})
+
+describe('直连存储 S3（MemoryS3 合同，与 WebDAV 同一套引擎路径）', () => {
+  it('S3：A 发布 → B 拉全 → B 改 → A 拉回；只走 S3（无 MKCOL/PROPFIND）；每次带 SigV4 Authorization 且不发 host 头；key 布局与 WebDAV 一致', async () => {
+    const { s3, devices } = await makeDevices(
+      ['A', 'B'],
+      { A: { 'notes/a.md': 'A-content', 'b.md': 'B-content' }, B: {} },
+      { s3: true },
+    )
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    expect(A.storage.kind).toBe('s3')
+    const ra = await A.sync()
+    expect(ra.ok).toBe(true)
+    expect(ra.peerId).toBe('st:s3one')
+    const rb = await B.sync()
+    expect(rb.ok).toBe(true)
+    expect(rb.pulled).toBe(2)
+    expect(B.text('notes/a.md')).toBe('A-content')
+    expect(B.text('b.md')).toBe('B-content')
+    expect((await A.sync()).ok).toBe(true)
+    await B.write('b.md', 'B-content-2')
+    expect((await B.sync()).ok).toBe(true)
+    expect((await A.sync()).ok).toBe(true)
+    expect(A.text('b.md')).toBe('B-content-2')
+
+    const methods = new Set(s3!.calls.map((call) => call.method))
+    expect(methods.has('GET')).toBe(true)
+    expect(methods.has('PUT')).toBe(true)
+    expect([...methods].every((method) => ['GET', 'PUT', 'HEAD', 'DELETE'].includes(method))).toBe(true)
+    expect(s3!.calls.some((call) => call.method === 'PROPFIND' || call.method === 'MKCOL')).toBe(false)
+    expect(s3!.calls.every((call) => call.headers['authorization']?.startsWith('AWS4-HMAC-SHA256 '))).toBe(true)
+    expect(s3!.calls.every((call) => call.headers['host'] === undefined && call.headers['Host'] === undefined)).toBe(true)
+    expect(s3!.calls.every((call) => call.headers['x-amz-content-sha256'] !== undefined)).toBe(true)
+    const keys = [...s3!.objects.keys()]
+    expect(keys.some((key) => /^bz-sync\/v1\/[^/]+\/blobs\/[0-9a-f]{64}$/.test(key))).toBe(true)
+    expect(keys.some((key) => /^bz-sync\/v1\/[^/]+\/devices\/[0-9a-f]{16}\/manifests\/m-\d{12}-[0-9a-f]{8}\.json$/.test(key))).toBe(true)
+    A.dispose()
+    B.dispose()
+  })
+
+  it('S3：clean merge（同文件不相邻两处）与同行冲突双方各自解决后收敛', async () => {
+    const { devices } = await makeDevices(
+      ['A', 'B'],
+      { A: { 'doc.md': 'line1\nline2\nline3\nline4\nline5\n', 'c.md': 'base\n' }, B: {} },
+      { s3: true },
+    )
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    await A.write('doc.md', 'LINE1\nline2\nline3\nline4\nline5\n')
+    await B.write('doc.md', 'line1\nline2\nline3\nline4\nLINE5\n')
+    await A.sync()
+    const rb = await B.sync()
+    expect(rb.ok).toBe(true)
+    expect(rb.conflicts).toBe(0)
+    expect(rb.merged).toBeGreaterThan(0)
+    expect(B.text('doc.md')).toBe('LINE1\nline2\nline3\nline4\nLINE5\n')
+    expect((await A.sync()).ok).toBe(true)
+    expect(A.text('doc.md')).toBe('LINE1\nline2\nline3\nline4\nLINE5\n')
+
+    // 同行冲突
+    await A.write('c.md', 'from A\n')
+    await B.write('c.md', 'from B\n')
+    await A.sync()
+    const rb2 = await B.sync()
+    expect(rb2.conflicts).toBe(1)
+    const bConflict = B.engine.conflicts.list().find((item) => item.path === 'c.md' && item.status === 'open')!
+    expect(bConflict.peerId).toBe(`st:s3one:${selfDeviceId(A)}`)
+    await B.engine.resolveFileConflict(bConflict.id, 'local')
+    await settle(B.engine)
+    expect(B.text('c.md')).toBe('from B\n')
+    await A.sync()
+    const aConflict = A.engine.conflicts.list().find((item) => item.path === 'c.md' && item.status === 'open')!
+    expect(aConflict.reason).toBe('both-modified')
+    await A.engine.resolveFileConflict(aConflict.id, 'remote')
+    await settle(A.engine)
+    expect(A.text('c.md')).toBe('from B\n')
+    await B.sync()
+    expect(B.text('c.md')).toBe('from B\n')
+    expect(B.engine.conflicts.list().filter((item) => item.status === 'open')).toEqual([])
+    A.dispose()
+    B.dispose()
+  })
+
+  it('S3：删除保护（A 删 5/10 → B delete-guard → confirm 生效并进回收站）', async () => {
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 10; i += 1) files[`f${i}.md`] = `content-${i}`
+    const { devices } = await makeDevices(['A', 'B'], { A: files, B: {} }, { s3: true })
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    for (let i = 0; i < 5; i += 1) await A.remove(`f${i}.md`)
+    expect((await A.sync()).ok).toBe(true)
+    const rb = await B.sync()
+    expect(rb.ok).toBe(false)
+    expect(rb.error).toBe('delete-guard')
+    const batch = B.engine.listDeletionBatches()[0]!
+    expect(batch.direction).toBe('remote')
+    expect(batch.peerId).toBe(`st:s3one:${selfDeviceId(A)}`)
+    expect(batch.count).toBe(5)
+    expect(await B.engine.confirmDeletionBatch(batch.id)).toBe(true)
+    for (let i = 0; i < 5; i += 1) {
+      expect(B.has(`f${i}.md`)).toBe(false)
+      expect(A.has(`f${i}.md`)).toBe(false)
+    }
+    for (let i = 5; i < 10; i += 1) expect(B.has(`f${i}.md`)).toBe(true)
+    expect((await B.engine.listTrash()).length).toBeGreaterThanOrEqual(5)
+    expect((await B.sync()).ok).toBe(true)
+    expect((await A.sync()).ok).toBe(true)
+    A.dispose()
+    B.dispose()
+  })
+
+  it('S3：自身回滚 accepted 后同 id 以更大 rev 重发本地 v2（M1 路径在 S3 上也成立）', async () => {
+    const { s3, devices } = await makeDevices(['A', 'B'], { A: { 'a.md': 'v1' }, B: {} }, { s3: true })
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    const aId = selfDeviceId(A)
+    await A.write('a.md', 'v2-local')
+    expect((await A.sync()).ok).toBe(true)
+    expect((await B.sync()).ok).toBe(true)
+    expect((await A.sync()).ok).toBe(true)
+    expect((await stateOf(A)).remotes['s3one']!.observed[aId]).toBe(2)
+    const aRev2 = [...s3!.objects.keys()].find((key) => key.includes(`/devices/${aId}/manifests/m-000000000002-`))!
+    expect(aRev2).toBeTruthy()
+    s3!.objects.delete(aRev2)
+    const blocked = await A.sync()
+    expect(blocked).toMatchObject({ ok: false, error: 'remote-rollback' })
+    expect(await A.engine.acceptStorageRollback('s3one', aId)).toBe(true)
+    expect((await A.sync()).ok).toBe(true)
+    const after = (await stateOf(A)).remotes['s3one']!
+    expect(after.deviceId).toBe(aId)
+    expect(after.lastRev).toBe(3)
+    const C = new Device('C', new MemoryDav(), A.storage.spaceCode!, {}, { s3: s3! })
+    await C.init()
+    expect((await C.sync()).ok).toBe(true)
+    expect(C.text('a.md')).toBe('v2-local')
+    A.dispose()
+    B.dispose()
+    C.dispose()
+  })
+
+  it('S3：缺 bucket/凭据 → 安全短码；无 spaceCode 自动轮跳过（同 WebDAV 语义）', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'A' } }, { s3: true })
+    const A = devices['A']!
+    await A.init()
+    const noBucket: StorageConfig = { ...A.storage, bucket: undefined }
+    expect(await A.engine.syncStorage(noBucket, true)).toMatchObject({ ok: false, error: 's3-bucket-missing' })
+    const noCred: StorageConfig = { ...A.storage, secretAccessKey: undefined }
+    expect(await A.engine.syncStorage(noCred, true)).toMatchObject({ ok: false, error: 's3-credentials-missing' })
+    delete A.storage.spaceCode
+    delete A.storage.lastError
+    expect(await A.engine.syncAll(false)).toEqual([])
+    expect(A.storage.lastError).toBeUndefined()
+    A.dispose()
+  })
+
+  it('S3 记录级（bz-reader）：两边各加划线 → 并集收敛', async () => {
+    const path = 'bz-reader/storage/bz-reader.json'
+    const make = (highlights: Array<Record<string, unknown>>): string =>
+      JSON.stringify({
+        version: 1,
+        schemaVersion: 4,
+        books: [
+          {
+            id: 'b1',
+            meta: { title: 'S3 合并测试' },
+            notes: { highlights, excerpts: [], bookmarks: [] },
+            reading: { stats: { lastReadTime: 1 }, sessions: [] },
+            updatedAt: 100,
+          },
+        ],
+      })
+    const seed = make([{ id: 'h1', text: '原文', createdAt: 1 }])
+    const { devices } = await makeDevices(['A', 'B'], { A: { [path]: seed }, B: { [path]: seed } }, { s3: true })
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    await A.write(path, make([{ id: 'h1', text: '原文', createdAt: 1 }, { id: 'h2', text: '书房划线', createdAt: 2 }]))
+    await B.write(path, make([{ id: 'h1', text: '原文', createdAt: 1 }, { id: 'h3', text: '客厅想法', createdAt: 3 }]))
+    expect((await A.sync()).ok).toBe(true)
+    const rb = await B.sync()
+    expect(rb.ok).toBe(true)
+    expect(rb.conflicts).toBe(0)
+    const readIds = (device: Device): string[] => {
+      const data = JSON.parse(device.text(path)) as { books: Array<{ notes: { highlights: Array<{ id: string }> } }> }
+      return data.books[0]!.notes.highlights.map((item) => item.id).sort()
+    }
+    expect(readIds(B)).toEqual(['h1', 'h2', 'h3'])
+    expect((await A.sync()).ok).toBe(true)
+    expect(readIds(A)).toEqual(['h1', 'h2', 'h3'])
+    A.dispose()
+    B.dispose()
   })
 })

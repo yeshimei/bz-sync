@@ -55,7 +55,7 @@ import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './
 import { StorageSpaceModal } from './ui/storage-modals'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
 import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
-import { WebdavStore } from './platform/webdav-store'
+import { createRemoteStore } from './platform/storage-store'
 import { createSpace, parseSpaceCode } from './platform/storage-crypto'
 import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
 
@@ -496,13 +496,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   // ───────────────────────────── 直连存储（WebDAV） ─────────────────────────────
 
-  private storageWebdav(cfg: StorageConfig): WebdavStore {
-    return new WebdavStore({
-      url: cfg.endpoint,
-      username: cfg.username ?? '',
-      password: cfg.password ?? '',
-      http: (req) => this.rawHttp(req),
-    })
+  private storageStore(cfg: StorageConfig): ReturnType<typeof createRemoteStore> {
+    return createRemoteStore(cfg, (req) => this.rawHttp(req))
   }
 
   /** 新增/更新直连存储：归一后保存（密码留空由 normalizeStorages 沿用旧值）；无效返回 null */
@@ -511,7 +506,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const existing = input.id ? previous.find((item) => item.id === input.id) : undefined
     // 入参是完整归一后的配置（UI 用 normalizeStorages 生成）；整条替换，才能把 allowInsecureHttp / prefix 等清掉。
     // 密码留空由 normalizeStorages 的 previous 继承处理；spaceCode 等未改字段由 UI 从旧配置带上。
-    const raw: Record<string, unknown> = { ...input, kind: 'webdav' }
+    const raw: Record<string, unknown> = { ...input, kind: input.kind === 's3' ? 's3' : 'webdav' }
     if (existing) raw.id = existing.id
     const normalized = normalizeStorages([raw], previous)[0]
     if (!normalized) return null
@@ -543,8 +538,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   /** 测试连接（草稿或已保存配置）：WebdavStore.testConnection 的 MKCOL→PUT→GET→DELETE 探针；只回安全短码 */
   async testStorageConfig(config: StorageConfig): Promise<StorageTestResult> {
     try {
-      const store = this.storageWebdav(config)
-      await store.testConnection(config.prefix ?? '')
+      const store = this.storageStore(config)
+      await store.testConnection?.(config.prefix ?? '')
       return { ok: true }
     } catch (error) {
       return { ok: false, code: storageErrorCode(error) }
@@ -591,7 +586,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       const parsed = parseSpaceCode(code)
       const local = newStorageDeviceState(parsed.spaceId)
       const space = new StorageSpace({
-        store: this.storageWebdav(cfg),
+        store: this.storageStore(cfg),
         configId: cfg.id,
         spaceCode: code,
         prefix: cfg.prefix,

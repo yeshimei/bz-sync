@@ -10,7 +10,7 @@ import { LanPairModal } from './lan-pair'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
 import { StorageEditModal, StorageSpaceModal } from './storage-modals'
-import { storageErrorText, storageHostLabel, storageKindLabel } from './storage-ui'
+import { storageEndpointLabel, storageErrorText, storageKindLabel } from './storage-ui'
 
 export class SyncSettingTab extends PluginSettingTab {
   private host: SyncHost
@@ -301,7 +301,7 @@ export class SyncSettingTab extends PluginSettingTab {
       const nameRow = main.createDiv({ cls: 'bz-sync-peer-name' })
       nameRow.createSpan({ text: cfg.name })
       nameRow.createSpan({ text: storageKindLabel(t, cfg.kind), cls: 'bz-sync-tag' })
-      main.createDiv({ text: storageHostLabel(cfg.endpoint), cls: 'bz-sync-mono bz-sync-muted' })
+      main.createDiv({ text: storageEndpointLabel(cfg), cls: 'bz-sync-mono bz-sync-muted' })
       main.createDiv({
         text: cfg.lastSyncAt ? t('storage.lastSuccess', { t: formatRelative(cfg.lastSyncAt, t) }) : t('storage.neverSynced'),
         cls: 'bz-sync-muted',

@@ -22,7 +22,7 @@ import {
   platformLabel,
 } from './common'
 import type { SyncHost } from './host'
-import { storageErrorText, storageHostLabel } from './storage-ui'
+import { storageEndpointLabel, storageErrorText } from './storage-ui'
 
 export class SyncCenterModal extends Modal {
   private host: SyncHost
@@ -210,7 +210,7 @@ export class SyncCenterModal extends Modal {
         const nameRow = row.createDiv({ cls: 'bz-sync-peer-name' })
         nameRow.createSpan({ text: cfg.name })
         nameRow.createSpan({ text: t('center.storages.devices', { n: item.devices.length }), cls: 'bz-sync-tag' })
-        row.createDiv({ text: storageHostLabel(cfg.endpoint), cls: 'bz-sync-mono bz-sync-muted' })
+        row.createDiv({ text: storageEndpointLabel(cfg), cls: 'bz-sync-mono bz-sync-muted' })
         for (const device of item.devices) {
           row.createDiv({
             text: `${device.deviceName || device.deviceId.slice(0, 8)} · ${platformLabel(t, device.platform)} · ${t('storage.space.deviceRev', { r: String(device.rev).padStart(8, '0') })}${device.isSelf ? ` · ${t('storage.space.deviceSelf')}` : ''}`,

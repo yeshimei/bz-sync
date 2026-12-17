@@ -9,6 +9,7 @@ import {
   spaceFingerprint,
   storageErrorKey,
   storageErrorText,
+  storageEndpointLabel,
   storageHostLabel,
   storageKindLabel,
   storageSpaceLink,
@@ -65,7 +66,10 @@ describe('直连存储 UI 纯辅助：地址/种类/错误码', () => {
     expect(isInsecureHttpEndpoint('https://dav.example.com')).toBe(false)
     expect(isInsecureHttpEndpoint('nope')).toBe(false)
     expect(storageKindLabel(t, 'webdav')).toBe('storage.kindWebdav')
-    expect(storageKindLabel(t, 's3')).toBe('S3')
+    expect(storageKindLabel(t, 's3')).toBe('storage.kindS3')
+    expect(storageEndpointLabel({ kind: 'webdav', endpoint: 'https://dav.example.com/dav/' })).toBe('dav.example.com/dav')
+    expect(storageEndpointLabel({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'mybucket' })).toBe('s3.example.com · mybucket')
+    expect(storageEndpointLabel({ kind: 's3', endpoint: 'https://s3.example.com' })).toBe('s3.example.com')
   })
 
   it('错误码 → 文案键：HTTP 401/403/404/405/409/507/429/5xx、WebDAV、存储/加密/回滚/删除保护；未知码不显示原始 message', () => {
@@ -94,6 +98,14 @@ describe('直连存储 UI 纯辅助：地址/种类/错误码', () => {
     expect(storageErrorKey('storage-missing')).toBe('storage.err.storageMissing')
     expect(storageErrorKey('storage-error')).toBe('storage.err.unknown')
     expect(storageErrorKey('bad-config')).toBe('storage.err.invalidConfig')
+    expect(storageErrorKey('signature-mismatch')).toBe('storage.err.signature')
+    expect(storageErrorKey('access-denied')).toBe('storage.err.accessDenied')
+    expect(storageErrorKey('clock-skew')).toBe('storage.err.clockSkew')
+    expect(storageErrorKey('slow-down')).toBe('storage.err.slowDown')
+    expect(storageErrorKey('s3-list-truncated')).toBe('storage.err.listTruncated')
+    expect(storageErrorKey('bad-request')).toBe('storage.err.badRequest')
+    expect(storageErrorKey('s3-bucket-missing')).toBe('storage.err.s3Bucket')
+    expect(storageErrorKey('s3-credentials-missing')).toBe('storage.err.s3Credentials')
     expect(storageErrorKey('something else with secret')).toBeNull()
     expect(storageErrorKey(undefined)).toBeNull()
     expect(storageErrorText(t, 'http-401')).toBe('storage.err.auth')
