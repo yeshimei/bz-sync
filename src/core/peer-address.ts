@@ -46,3 +46,17 @@ export function markPeerAddressGood(peer: PeerConfig, address: string): boolean 
   peer.lastGoodAddress = normalized
   return true
 }
+
+/**
+ * 候补地址的明文模式安全口径（S3 review R1）：加密关闭时 hello.deviceId 未鉴权，
+ * 只允许用户当前配置的地址（current），绝不自动把明文 token 发给 lastGood/discovered 候补。
+ */
+export function selectPeerCandidateAddresses(
+  peer: Pick<PeerConfig, 'address' | 'lastGoodAddress' | 'lastDiscoveredAddress'>,
+  allowCandidates: boolean,
+): string[] {
+  const candidates = peerAddressCandidates(peer)
+  return (allowCandidates ? candidates : candidates.filter((candidate) => candidate.source === 'current')).map(
+    (candidate) => candidate.address,
+  )
+}

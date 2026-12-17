@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { testPeerCandidates, testPeerConnection } from '../src/platform/diagnose'
+import { selectPeerCandidateAddresses } from '../src/core/peer-address'
 import { pairWithPeer, SyncHttpError, type HttpFn } from '../src/platform/client'
 
 function helloResponse(overrides: Record<string, unknown> = {}): { status: number; text: string } {
@@ -157,6 +158,33 @@ describe('testPeerConnection', () => {
     expect(calls.filter((host) => host === '192.168.1.20:8747')).toHaveLength(1)
     expect(calls.filter((host) => host === '192.168.1.21:8747').length).toBeGreaterThanOrEqual(2)
     expect(calls.some((host) => host === '192.168.1.22:8747')).toBe(false)
+  })
+
+  it('未加密模式的候选选择只给当前地址，候选测试也不会请求 lastGood/discovered', async () => {
+    const peer = {
+      address: '192.168.1.20:8747',
+      lastGoodAddress: '192.168.1.21:8747',
+      lastDiscoveredAddress: '192.168.1.22:8747',
+    }
+    const candidates = selectPeerCandidateAddresses(peer, false)
+    const calls: string[] = []
+    const http: HttpFn = async (req) => {
+      calls.push(new URL(req.url).host)
+      return { status: 404, text: 'Not Found' }
+    }
+    const outcome = await testPeerCandidates({
+      candidates,
+      http,
+      token: 'test-token',
+      deviceId: 'me',
+      encryption: false,
+      expectedDeviceId: 'peer-1',
+      now: () => 7,
+    })
+    expect(candidates).toEqual(['192.168.1.20:8747'])
+    expect(calls).toEqual(['192.168.1.20:8747'])
+    expect(outcome.tried).toEqual(['192.168.1.20:8747'])
+    expect(outcome.result).toMatchObject({ ok: false, code: 'http-404', at: 7 })
   })
 
   it('候补测试遇不可恢复分类（设备身份不符）立即停止，不再请求后面的候补', async () => {

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { markPeerAddressGood, peerAddressCandidates, recordPeerDiscovery } from '../src/core/peer-address'
+import {
+  markPeerAddressGood,
+  peerAddressCandidates,
+  recordPeerDiscovery,
+  selectPeerCandidateAddresses,
+} from '../src/core/peer-address'
 import type { PeerConfig } from '../src/core/types'
 
 function makePeer(overrides: Partial<PeerConfig> = {}): PeerConfig {
@@ -68,6 +73,27 @@ describe('peer address memory', () => {
     expect(recordPeerDiscovery(empty, '192.168.1.7:8747')).toBe(true)
     expect(empty.address).toBe('')
     expect(empty.lastDiscoveredAddress).toBe('192.168.1.7:8747')
+  })
+
+  it('未加密模式只允许当前地址（不把明文 token 发往候补）；加密模式返回全部候选', () => {
+    const peer = makePeer({
+      address: '192.168.1.5:8747',
+      lastGoodAddress: '192.168.1.6:8747',
+      lastDiscoveredAddress: '192.168.1.7:8747',
+    })
+    expect(selectPeerCandidateAddresses(peer, false)).toEqual(['192.168.1.5:8747'])
+    expect(selectPeerCandidateAddresses(peer, true)).toEqual([
+      '192.168.1.5:8747',
+      '192.168.1.6:8747',
+      '192.168.1.7:8747',
+    ])
+    const noCurrent = makePeer({
+      address: 'not-an-address',
+      lastGoodAddress: '192.168.1.6:8747',
+      lastDiscoveredAddress: '192.168.1.7:8747',
+    })
+    expect(selectPeerCandidateAddresses(noCurrent, false)).toEqual([])
+    expect(selectPeerCandidateAddresses(noCurrent, true)).toEqual(['192.168.1.6:8747', '192.168.1.7:8747'])
   })
 
   it('只有验证成功才把归一地址同时写成当前地址与上次可用地址；非法值不动', () => {
