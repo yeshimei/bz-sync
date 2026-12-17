@@ -2,8 +2,6 @@
  * 每设备失败退避：纯函数，不读时钟、不排定时器。
  * 基数 5s → 10s → 20s → … 封顶 5min，每次带 ±20% 抖动。
  */
-import type { DiagnosisCode } from './diagnosis'
-
 export const RETRY_BASE_MS = 5_000
 export const RETRY_MAX_MS = 300_000
 export const RETRY_JITTER = 0.2
@@ -19,7 +17,7 @@ export function backoffDelay(failures: number, random: () => number = Math.rando
 }
 
 /** 这些错误重试也不会自己好：停止自动重试，直到用户处理或设置变化。 */
-export function isUnrecoverableCode(code: DiagnosisCode | string | undefined): boolean {
+export function isUnrecoverableCode(code: string | undefined): boolean {
   return (
     code === 'unauthorized' ||
     code === 'encryption-failed' ||

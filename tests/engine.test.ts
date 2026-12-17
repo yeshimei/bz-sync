@@ -500,6 +500,9 @@ describe('sync retry scheduling', () => {
     b.engine.resumeRetries()
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(retryOf(b)?.failures).toBe(1)
+    // 隐藏时自动同步入口（定时器/“note 改动”排的轮次）也不发起
+    expect(await b.engine.syncAll(false)).toEqual([])
+    expect(retryOf(b)?.failures).toBe(1)
     foreground = true
     b.engine.resumeRetries()
     await waitFor(() => retryOf(b)?.failures === 2)

@@ -472,7 +472,7 @@ export class SyncEngine {
     const state = this.ensureRetry(peerId)
     this.clearRetryTimer(state)
     if (this.disposed) return
-    const delay = backoffDelay(failures, this.clock.random)
+    const delay = backoffDelay(failures, () => this.clock.random())
     state.nextAt = this.clock.now() + delay
     state.timer = this.clock.setTimeout(() => {
       state.timer = null
@@ -584,7 +584,7 @@ export class SyncEngine {
     }
   }
 
-  /** 连接相关设置 / 配对变化：清掉计数、停止标记与定时，让自动同步重新评估。 */
+  /** 用户设置 / 配对变化：清掉计数、停止标记与定时，让自动同步重新评估。 */
   settingsChanged(): void {
     this.clearRetryTriggers()
     this.retries.clear()
@@ -594,6 +594,8 @@ export class SyncEngine {
 
   async syncAll(manual: boolean): Promise<SyncReport[]> {
     if (this.syncingAll) return []
+    // 隐藏期间不发起自动同步（定时 tick、note 去抖、恢复事件都走这里或受前台守卫）
+    if (!manual && !this.foreground()) return []
     this.syncingAll = true
     if (manual) this.clearRetryTriggers()
     this.deps.onStatus()
