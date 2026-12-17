@@ -102,38 +102,68 @@ export async function handleApiRequest(
     }
 
     case 'upload-status': {
-      const upload = ctx.pending.get(`${ctx.peerId}:${body.path}`)
-      if (!upload || upload.hash !== String(body.hash || '') || upload.total !== Number(body.total)) {
+      const uploadKey = `${ctx.peerId}:${body.path}`
+      const upload = ctx.pending.get(uploadKey)
+      if (!upload) return { ok: true, received: 0 }
+      if (Date.now() - upload.at > PENDING_TTL_MS) {
+        ctx.pending.delete(uploadKey)
+        return { ok: true, received: 0 }
+      }
+      if (upload.hash !== String(body.hash || '') || upload.total !== Number(body.total)) {
+        // total / 整文件 hash 已变：旧半截作废，下次从 0 重新开始
+        ctx.pending.delete(uploadKey)
         return { ok: true, received: 0 }
       }
       return { ok: true, received: upload.received }
     }
 
     case 'file-put': {
-      const total = Number(body.total) || 0
+      const rawTotal = Number(body.total)
       const maxBytes = deps.maxUploadBytes?.() ?? MAX_UPLOAD_BYTES
+      if (!Number.isFinite(rawTotal) || !Number.isInteger(rawTotal) || rawTotal < 0) {
+        return { ok: false, error: 'invalid-total' }
+      }
+      const total = rawTotal
       if (total > maxBytes) return { ok: false, error: 'file-too-large' }
-      const chunk = fromBase64(String(body.data || ''))
       const uploadKey = `${ctx.peerId}:${body.path}`
       const hash = String(body.hash || '')
+      const now = Date.now()
       let upload = ctx.pending.get(uploadKey)
-      if (!upload || Number(body.offset) === 0 || upload.total !== total || upload.hash !== hash) {
-        upload = { parts: [], received: 0, total, hash, at: Date.now() }
+      if (upload && now - upload.at > PENDING_TTL_MS) {
+        ctx.pending.delete(uploadKey)
+        upload = undefined
+      }
+      if (upload && (upload.total !== total || upload.hash !== hash)) {
+        // 换了文件版本/大小：丢弃旧半截，从 0 重新收
+        ctx.pending.delete(uploadKey)
+        upload = undefined
+      }
+      const received = upload?.received ?? 0
+      const offset = Number(body.offset)
+      if (!Number.isInteger(offset) || offset < 0 || offset !== received) {
+        // 重复块/跳块/错位：绝不追加，把服务端已收连续字节数带回去让客户端续或重来
+        return { ok: false, error: 'offset-mismatch', received }
+      }
+      const chunk = fromBase64(String(body.data || ''))
+      if (received + chunk.length > total) return { ok: false, error: 'size-mismatch' }
+      if (!upload) {
+        upload = { parts: [], received: 0, total, hash, at: now }
         ctx.pending.set(uploadKey, upload)
       }
       upload.parts.push(chunk)
       upload.received += chunk.length
-      upload.at = Date.now()
-      if (upload.received >= upload.total) {
+      upload.at = now
+      if (upload.received === total) {
         const all = new Uint8Array(upload.received)
         let off = 0
         for (const part of upload.parts) {
           all.set(part, off)
           off += part.length
         }
+        // 收齐后无论成败都清半截会话；hash 不符不落目标、不调用 writeFile
         ctx.pending.delete(uploadKey)
         const actual = sha256(all)
-        if (upload.hash && actual !== upload.hash) return { ok: false, error: 'hash-mismatch' }
+        if (actual !== upload.hash) return { ok: false, error: 'hash-mismatch' }
         await deps.writeFile(body.path, all)
         return { ok: true, complete: true, hash: actual }
       }
