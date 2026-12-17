@@ -24,8 +24,8 @@ describe('backoffDelay', () => {
     expect(backoffDelay(Number.NaN, () => 0.5)).toBe(5_000)
   })
 
-  it('只有认证/加密/协议/设备身份错误不可恢复，超时/不可达/未知/HTTP 状态仍可重试', () => {
-    for (const code of ['unauthorized', 'encryption-failed', 'protocol-mismatch', 'device-mismatch']) {
+  it('只有认证/加密/协议/设备身份/限速错误不可恢复，超时/不可达/未知/HTTP 状态仍可重试', () => {
+    for (const code of ['unauthorized', 'encryption-failed', 'protocol-mismatch', 'device-mismatch', 'too-many-attempts']) {
       expect(isUnrecoverableCode(code), code).toBe(true)
     }
     for (const code of ['timeout', 'unreachable', 'unknown', 'address-invalid', 'http-401', 'http-502', 'not-bz-sync', 'pair-code-wrong', undefined, '']) {
