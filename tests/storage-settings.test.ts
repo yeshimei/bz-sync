@@ -203,3 +203,27 @@ describe('normalizeStorages：spaceCode / 时间 / 错误码', () => {
     expect(normalizeStorages([valid({ id: 's3two', kind: 's3', urlStyle: 'bogus' as unknown as 'path' })])[0]?.urlStyle).toBeUndefined()
   })
 })
+
+describe('normalizeStorages：保留键 id（原型安全）', () => {
+  it('__proto__/constructor/prototype/toString/… 不被接受：重新生成 16 hex；不污染原型；再次归一保持新 id', () => {
+    const reserved = ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', '__defineGetter__']
+    for (const id of reserved) {
+      const out = normalizeStorages([{ ...valid(), id }])
+      expect(out, id).toHaveLength(1)
+      expect(out[0]!.id, id).toMatch(/^[0-9a-f]{16}$/)
+      expect(out[0]!.id, id).not.toBe(id)
+      // 再次归一（例如重载）保持新生成的 id，不换身份
+      expect(normalizeStorages(out)[0]!.id).toBe(out[0]!.id)
+    }
+    // 原型未被污染
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype)
+    expect(({} as Record<string, unknown>)['deviceId']).toBeUndefined()
+    expect(Object.prototype).not.toHaveProperty('endpoint')
+    // 用 JSON.parse 构造的带 "__proto__" 自有键的原始输入也不影响结果（id 字段是值，不是键）
+    const raw = JSON.parse('{"id":"__proto__","name":"x","kind":"webdav","endpoint":"https://dav.example.com/dav","autoSync":true}') as unknown
+    const out = normalizeStorages([raw])
+    expect(out).toHaveLength(1)
+    expect(out[0]!.id).toMatch(/^[0-9a-f]{16}$/)
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype)
+  })
+})

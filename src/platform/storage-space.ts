@@ -13,6 +13,7 @@ import { sha256 } from '../core/hash'
 import { utf8Encode } from '../core/bytes'
 import type { Manifest, Platform } from '../core/types'
 import type { PluginStore } from './storage'
+import { isValidStorageConfigId } from '../core/settings'
 import type { RemoteObjectMeta, RemoteStore } from './remote-store'
 import {
   isBlobId,
@@ -48,6 +49,7 @@ export type StorageSpaceErrorCode =
   | 'unsupported-kind'
   | 'raw-http-unavailable'
   | 'storage-missing'
+  | 'bad-config'
 
 export class StorageSpaceError extends Error {
   readonly code: StorageSpaceErrorCode
@@ -127,7 +129,8 @@ export function sanitizeStoragesLocal(raw: unknown): StoragesLocalFile {
   const out = emptyStoragesLocal()
   if (!isPlain(raw) || !isPlain(raw.remotes)) return out
   for (const [configId, value] of Object.entries(raw.remotes)) {
-    if (!configId || configId.length > 64 || !isPlain(value)) continue
+    // 只接受合法且非保留键的配置 id（旧数据里的 __proto__/constructor 等直接丢弃，绝不落到 remotes 原型上）
+    if (!isValidStorageConfigId(configId) || !isPlain(value)) continue
     if (!isValidSpaceId(value.spaceId)) continue
     const spaceId = value.spaceId
     const state = newStorageDeviceState(spaceId)
@@ -138,10 +141,14 @@ export function sanitizeStoragesLocal(raw: unknown): StoragesLocalFile {
       typeof value.lastHead === 'string' && value.lastHead !== '' && parseManifestName(value.lastHead) !== null
         ? value.lastHead
         : ''
-    if (lastRev > 0 && lastHead !== '') {
+    if (lastRev > 0) {
+      // lastHead 为空但 lastRev>0 = "接受自身回滚后待重发"状态（保留 lastRev 让新代 rev 更大，不因重载丢状态/换身份）
       state.lastRev = lastRev
       state.lastHead = lastHead
-      state.lastContentHash = typeof value.lastContentHash === 'string' && HEX64_RE.test(value.lastContentHash) ? value.lastContentHash : ''
+      state.lastContentHash =
+        lastHead !== '' && typeof value.lastContentHash === 'string' && HEX64_RE.test(value.lastContentHash)
+          ? value.lastContentHash
+          : ''
     }
     if (Array.isArray(value.dirsCreated)) {
       state.dirsCreated = [...new Set(value.dirsCreated.filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length <= 512))]
@@ -161,7 +168,8 @@ export function sanitizeStoragesLocal(raw: unknown): StoragesLocalFile {
         if (HEX64_RE.test(hash) && typeof blobId === 'string' && isBlobId(blobId)) state.blobIds[hash] = blobId
       }
     }
-    out.remotes[configId] = state
+    // 用 defineProperty 而不是赋值：即使将来 id 规则放宽，也不会触发 __proto__ setter
+    Object.defineProperty(out.remotes, configId, { value: state, enumerable: true, writable: true, configurable: true })
   }
   return out
 }
@@ -344,10 +352,21 @@ export class StorageSpace {
 
   /** 接受某台设备的回退（清除 observed 记录，下次以它的当前 manifest 为准） */
   async acceptRollback(deviceId: string): Promise<void> {
-    if (deviceId in this.local.observed) {
+    let changed = false
+    if (Object.hasOwn(this.local.observed, deviceId)) {
       delete this.local.observed[deviceId]
-      await this.saveLocal()
+      changed = true
     }
+    if (deviceId === this.local.deviceId) {
+      // 自己的命名空间回退：保留 lastRev（让重发的新代 rev 大于此前已发布/他端已见的 rev），
+      // 清空 lastHead/lastContentHash 强制重新发布当前本地内容（publishOwn 对 lastHead==='' 不换身份）。
+      if (this.local.lastHead !== '' || this.local.lastContentHash !== '') {
+        this.local.lastHead = ''
+        this.local.lastContentHash = ''
+        changed = true
+      }
+    }
+    if (changed) await this.saveLocal()
   }
 
   // ───────────────────────────── blob ─────────────────────────────
@@ -512,8 +531,10 @@ export class StorageSpace {
       if (parsed && parsed.rev > maxRev) maxRev = parsed.rev
     }
     let rotated = false
-    if (this.local.lastRev === 0 || this.local.lastHead === '') {
+    if (this.local.lastRev === 0) {
       if (ownNames.length > 0) rotated = true
+    } else if (this.local.lastHead === '') {
+      // 明确要求重新发布（例如接受自身回滚后）：不换身份，用 rev=max(lastRev,maxRev)+1 覆盖本地当前内容
     } else if (maxRev > this.local.lastRev) {
       rotated = true
     } else if (maxRev === this.local.lastRev && !ownNames.includes(this.local.lastHead)) {

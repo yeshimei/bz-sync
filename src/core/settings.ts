@@ -118,6 +118,27 @@ const STORAGE_LIMITS = {
 } as const
 const STORAGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const STORAGE_ERROR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+/** 不能用作 storage id 的保留键（否则 `file.remotes[id] = …` / 对象键会撞原型 setter 或内建方法） */
+const RESERVED_STORAGE_IDS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+  'toString',
+  'toLocaleString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
+])
+
+/** storage 配置 id 是否合法（安全字符集 + 非保留键）；手写/导入的保留键会被归一重新生成 */
+export function isValidStorageConfigId(id: unknown): id is string {
+  return typeof id === 'string' && STORAGE_ID_RE.test(id) && !RESERVED_STORAGE_IDS.has(id)
+}
 
 function normalizeStorageEndpoint(raw: unknown, allowInsecureHttp: boolean): string | null {
   if (typeof raw !== 'string') return null
@@ -183,7 +204,7 @@ function normalizeStorage(raw: unknown, previous: StorageConfig | undefined, use
   if (!endpoint) return null
   const prefix = normalizeStoragePrefix(item.prefix)
   if (prefix === null) return null
-  let id = typeof item.id === 'string' && STORAGE_ID_RE.test(item.id) ? item.id : ''
+  let id = isValidStorageConfigId(item.id) ? item.id : ''
   if (!id || usedIds.has(id)) {
     do {
       id = randomHex(8)

@@ -125,6 +125,7 @@ const STORAGE_ERROR_KEYS: Record<string, I18nKey> = {
   'peer-busy': 'storage.err.busy',
   'storage-missing': 'storage.err.storageMissing',
   'device-missing': 'storage.err.storageMissing',
+  'bad-config': 'storage.err.invalidConfig',
   'storage-error': 'storage.err.unknown',
 }
 

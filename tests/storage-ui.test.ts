@@ -93,6 +93,7 @@ describe('直连存储 UI 纯辅助：地址/种类/错误码', () => {
     expect(storageErrorKey('busy')).toBe('storage.err.busy')
     expect(storageErrorKey('storage-missing')).toBe('storage.err.storageMissing')
     expect(storageErrorKey('storage-error')).toBe('storage.err.unknown')
+    expect(storageErrorKey('bad-config')).toBe('storage.err.invalidConfig')
     expect(storageErrorKey('something else with secret')).toBeNull()
     expect(storageErrorKey(undefined)).toBeNull()
     expect(storageErrorText(t, 'http-401')).toBe('storage.err.auth')

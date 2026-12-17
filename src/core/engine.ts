@@ -62,6 +62,7 @@ import type { RawHttpFn } from '../platform/raw-http'
 import { WebdavStore } from '../platform/webdav-store'
 import { StorageDeviceTransport } from '../platform/storage-transport'
 import { parseSpaceCode } from '../platform/storage-crypto'
+import { isValidStorageConfigId } from './settings'
 import {
   newStorageDeviceState,
   storageErrorCode,
@@ -1116,6 +1117,8 @@ export class SyncEngine {
   }
 
   private async openStorageSpace(cfg: StorageConfig): Promise<StorageSpace> {
+    // 保留键（__proto__/constructor/…）或非法 id 的配置直接安全拒绝：绝不把状态写到原型上
+    if (!isValidStorageConfigId(cfg.id)) throw new StorageSpaceError('bad-config', 'storage id is invalid or reserved')
     if (cfg.kind !== 'webdav') throw new StorageSpaceError('unsupported-kind', 'only WebDAV is supported')
     if (!cfg.spaceCode) throw new StorageSpaceError('space-not-configured')
     if (!this.deps.rawHttp) throw new StorageSpaceError('raw-http-unavailable')
@@ -1127,10 +1130,10 @@ export class SyncEngine {
     })
     const file = await this.loadStorageState()
     const spaceId = parseSpaceCode(cfg.spaceCode).spaceId
-    let local = file.remotes[cfg.id]
+    let local = Object.hasOwn(file.remotes, cfg.id) ? file.remotes[cfg.id] : undefined
     if (!local || local.spaceId !== spaceId) {
       local = newStorageDeviceState(spaceId)
-      file.remotes[cfg.id] = local
+      Object.defineProperty(file.remotes, cfg.id, { value: local, enumerable: true, writable: true, configurable: true })
     }
     return new StorageSpace({
       store,
@@ -1398,7 +1401,7 @@ export class SyncEngine {
       if (batch.direction === 'remote' && batch.peerId.startsWith(prefix)) await this.deletionBatches.remove(batch.id)
     }
     const file = await this.loadStorageState()
-    if (storageId in file.remotes) {
+    if (Object.hasOwn(file.remotes, storageId)) {
       delete file.remotes[storageId]
       await this.saveStorageState()
     }

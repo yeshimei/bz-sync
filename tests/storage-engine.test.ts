@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { SyncEngine } from '../src/core/engine'
-import { defaultSettings } from '../src/core/settings'
+import { defaultSettings, normalizeStorages } from '../src/core/settings'
 import { emptyState } from '../src/core/state'
 import type { Settings, StorageConfig, SyncReport, SyncState } from '../src/core/types'
 import { PluginStore } from '../src/platform/storage'
@@ -791,5 +791,106 @@ describe('直连存储同步：并发交错、错误分类与发布中断', () =
     expect(A.engine.listDeletionBatches()).toEqual([])
     A.dispose()
     B.dispose()
+  })
+})
+
+describe('T2 复核修复：自身回滚接受与保留键 id', () => {
+  it('自身命名空间回滚：blocked=self → accept → 同步以更大 rev 重发本地 v2（远端可读、新设备拉到 v2、不换 storageDeviceId、不变不重发）', async () => {
+    const { dav, devices } = await makeDevices(['A', 'B'], { A: { 'a.md': 'v1' }, B: {} })
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    const aId = selfDeviceId(A)
+    expect((await stateOf(A)).remotes['webdav1']!.deviceId).toBe(aId)
+
+    await A.write('a.md', 'v2-local')
+    expect((await A.sync()).ok).toBe(true)
+    const stateV2 = (await stateOf(A)).remotes['webdav1']!
+    expect(stateV2.lastRev).toBe(2)
+    expect((await B.sync()).ok).toBe(true)
+    expect(B.text('a.md')).toBe('v2-local')
+    // 正常同步：observed[self] 记录到 rev2
+    expect((await A.sync()).ok).toBe(true)
+    expect((await stateOf(A)).remotes['webdav1']!.observed[aId]).toBe(2)
+
+    // 模拟对象存储整库回滚：删除 A 的 rev2 manifest 对象，只剩 rev1
+    const aRev2 = [...dav.objects.keys()].find((key) => key.includes(`/devices/${aId}/manifests/m-000000000002-`))!
+    expect(aRev2).toBeTruthy()
+    dav.objects.delete(aRev2)
+    const blocked = await A.sync()
+    expect(blocked.ok).toBe(false)
+    expect(blocked.error).toBe('remote-rollback')
+    const statusBlocked = A.engine.status().storages![0]!
+    expect(statusBlocked.blocked.some((item) => item.deviceId === aId)).toBe(true)
+    expect(statusBlocked.lastError).toBe('remote-rollback')
+
+    // 接受自身回滚 → 下一次同步以 rev3 重新发布本地 v2，不换身份
+    expect(await A.engine.acceptStorageRollback('webdav1', aId)).toBe(true)
+    const after = await A.sync()
+    expect(after.ok).toBe(true)
+    expect(after.error).toBeUndefined()
+    const stateAfter = (await stateOf(A)).remotes['webdav1']!
+    expect(stateAfter.deviceId).toBe(aId)
+    expect(stateAfter.lastRev).toBe(3)
+    expect(stateAfter.lastHead).toMatch(/^m-000000000003-/)
+    const statusAfter = A.engine.status().storages![0]!
+    expect(statusAfter.blocked).toEqual([])
+    expect(statusAfter.devices.find((device) => device.isSelf)!.rev).toBe(3)
+    expect([...dav.objects.keys()].some((key) => key.includes(`/devices/${aId}/manifests/m-000000000003-`))).toBe(true)
+
+    // 新设备 C 加入：从 A 的 rev3 清单拉到本地 v2；已有设备 B 再同步也一致无冲突
+    const C = new Device('C', dav, A.storage.spaceCode!, {})
+    await C.init()
+    const rc = await C.sync()
+    expect(rc.ok).toBe(true)
+    expect(C.text('a.md')).toBe('v2-local')
+    expect((await B.sync()).ok).toBe(true)
+    expect(B.text('a.md')).toBe('v2-local')
+    expect(B.engine.conflicts.list().filter((item) => item.status === 'open')).toEqual([])
+
+    // 内容不变 → 不再重发（rev 保持 3）
+    const puts = manifestPuts(dav)
+    expect((await A.sync()).ok).toBe(true)
+    expect(manifestPuts(dav)).toBe(puts)
+    expect((await stateOf(A)).remotes['webdav1']!.lastRev).toBe(3)
+    A.dispose()
+    B.dispose()
+    C.dispose()
+  })
+
+  it('手写保留键 id（__proto__）的配置：同步安全拒绝 bad-config，不污染原型、不写原型状态；归一后合法 id 可正常同步并持久化', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'A' } })
+    const A = devices['A']!
+    A.storage.id = '__proto__'
+    await A.init()
+    const bad = await A.engine.syncStorage(A.storage, true)
+    expect(bad).toMatchObject({ ok: false, error: 'bad-config' })
+    expect(A.storage.lastError).toBe('bad-config')
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype)
+    expect(({} as Record<string, unknown>)['deviceId']).toBeUndefined()
+    const store = new PluginStore(A.port, '.obsidian/plugins/bz-sync')
+    const raw = await store.readJson<{ remotes?: Record<string, unknown> }>('storages.json', {})
+    expect(Object.hasOwn(raw, '__proto__')).toBe(false)
+    expect(raw.remotes === undefined || !Object.hasOwn(raw.remotes, '__proto__')).toBe(true)
+    expect(raw.remotes === undefined || Object.getPrototypeOf(raw.remotes) === Object.prototype).toBe(true)
+
+    // 归一重建合法 id 后可正常同步并持久化（后续同步不换 deviceId）
+    const normalized = normalizeStorages([A.storage])[0]!
+    expect(normalized.id).toMatch(/^[0-9a-f]{16}$/)
+    expect(normalized.id).not.toBe('__proto__')
+    A.storage.id = normalized.id
+    delete A.storage.lastError
+    expect((await A.engine.syncStorage(A.storage, true)).ok).toBe(true)
+    const saved = (await stateOf(A)).remotes[normalized.id]!
+    expect(saved.deviceId).toMatch(/^[0-9a-f]{16}$/)
+    const firstDeviceId = saved.deviceId
+    expect((await A.engine.syncStorage(A.storage, true)).ok).toBe(true)
+    expect((await stateOf(A)).remotes[normalized.id]!.deviceId).toBe(firstDeviceId)
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype)
+    A.dispose()
   })
 })

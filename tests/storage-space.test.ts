@@ -490,8 +490,8 @@ describe('StorageStateStore：持久化与损坏回退', () => {
     expect(state.spaceId).toBe(space.spaceId)
     expect(state.deviceId).toMatch(/^[0-9a-f]{16}$/)
     expect(state.deviceId).not.toBe('bad-device')
-    // lastHead 不合法 → 发布记录整组清空
-    expect(state.lastRev).toBe(0)
+    // lastHead 不合法 → 保留 lastRev（不因重载丢"待重发"进度/换身份），清 lastHead/lastContentHash 强制重新发布
+    expect(state.lastRev).toBe(5)
     expect(state.lastHead).toBe('')
     expect(state.lastContentHash).toBe('')
     expect(state.dirsCreated).toEqual(['ok'])
@@ -541,5 +541,86 @@ describe('StorageDeviceTransport', () => {
     expect((await transport.state()).files['a.md']!.hash).toBe(sha256(utf8('hello transport')))
     expect(Object.keys((await transport.state()).files)).toEqual(['a.md'])
     transport.close()
+  })
+})
+
+describe('接受自身回滚（M1）与本地状态原型安全（M2）', () => {
+  it('自身命名空间回退 → acceptRollback(self) 后 publishOwn 以更大 rev 重发当前本地内容；不变不重发', async () => {
+    const dav = new MemoryDav()
+    const h = await makeSpace(dav)
+    await h.space.ensureDirs()
+    const v1 = makeManifest(h.local.deviceId, { 'a.md': 'v1' })
+    const v2 = makeManifest(h.local.deviceId, { 'a.md': 'v2-local' })
+    const r1 = await h.space.publishOwn(v1, sourcesFor(['v1']))
+    const r2 = await h.space.publishOwn(v2, sourcesFor(['v2-local']))
+    expect(r2.rev).toBe(2)
+    const selfIdBefore = h.local.deviceId
+    // 模拟整库回滚：远端自己的 rev2 对象被删，只剩 rev1
+    dav.objects.delete(h.space.manifestKey(h.local.deviceId, r2.name))
+    // 本机 observed[self] 已见 rev2（正常同步时会记录）
+    h.local.observed[h.local.deviceId] = 2
+    const blocked = await h.space.listDeviceManifests()
+    expect(blocked.devices).toEqual([])
+    expect(blocked.blocked).toEqual([
+      { deviceId: h.local.deviceId, deviceName: `设备-${h.local.deviceId.slice(0, 4)}`, rev: 1, observedRev: 2 },
+    ])
+    await h.space.acceptRollback(h.local.deviceId)
+    expect(h.local.observed[h.local.deviceId]).toBeUndefined()
+    expect(h.local.lastRev).toBe(2)
+    expect(h.local.lastHead).toBe('')
+    expect(h.local.lastContentHash).toBe('')
+    // 重新发布：不换身份（deviceId 不变），rev = max(lastRev 2, 远端 maxRev 1)+1 = 3，内容仍是本地 v2
+    const republished = await h.space.publishOwn(v2, sourcesFor(['v2-local']))
+    expect(republished.published).toBe(true)
+    expect(republished.rev).toBe(3)
+    expect(republished.name).toMatch(/^m-000000000003-[0-9a-f]{8}\.json$/)
+    expect(h.local.deviceId).toBe(selfIdBefore)
+    const listing = await h.space.listDeviceManifests()
+    const self = listing.devices.find((device) => device.deviceId === h.local.deviceId)!
+    expect(self.rev).toBe(3)
+    expect(self.manifest.files['a.md']!.hash).toBe(sha256(utf8('v2-local')))
+    expect(self.manifest.prev).toBe('')
+    expect(listing.blocked).toEqual([])
+    // 新 manifest 对象在远端存在（rev2 被删后 rev3 是唯一可读的 v2 代）
+    expect(dav.objects.has(h.space.manifestKey(h.local.deviceId, republished.name))).toBe(true)
+    // 之后内容不变 → 不再重发（rev 保持 3）
+    const puts = manifestObjects(dav, h.local.deviceId).length
+    const again = await h.space.publishOwn(v2, sourcesFor(['v2-local']))
+    expect(again.published).toBe(false)
+    expect(again.rev).toBe(3)
+    expect(manifestObjects(dav, h.local.deviceId).length).toBe(puts)
+  })
+
+  it('本地状态：__proto__/constructor 等保留键的 remotes 条目被丢弃、不污染原型；lastRev>0+lastHead=""（待重发态）重载后保留', async () => {
+    const space = createSpace()
+    const parsed = parseSpaceCode(space.spaceCode)
+    const port = new MemoryPort()
+    const store = new PluginStore(port, '.obsidian/plugins/bz-sync/.store')
+    const states = new StorageStateStore(store)
+    const raw = JSON.parse(
+      JSON.stringify({
+        version: 1,
+        remotes: {
+          ['__proto__']: { spaceId: parsed.spaceId, deviceId: '0123456789abcdef' },
+          constructor: { spaceId: parsed.spaceId, deviceId: '0123456789abcdef' },
+          ok: { spaceId: parsed.spaceId, deviceId: '0123456789abcdef', lastRev: 5, lastHead: '', lastContentHash: '' },
+        },
+      }),
+    ) as unknown
+    // 模拟 JSON.parse 得到的 own "__proto__" 键
+    expect(Object.hasOwn(raw as object, 'remotes')).toBe(true)
+    await store.writeJson('storages.json', raw)
+    const loaded = await states.load()
+    expect(Object.keys(loaded.remotes)).toEqual(['ok'])
+    expect(Object.hasOwn(loaded.remotes, '__proto__')).toBe(false)
+    expect(Object.hasOwn(loaded.remotes, 'constructor')).toBe(false)
+    expect(Object.getPrototypeOf(loaded.remotes)).toBe(Object.prototype)
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype)
+    const state = loaded.remotes['ok']!
+    expect(state.lastRev).toBe(5)
+    expect(state.lastHead).toBe('')
+    expect(state.lastContentHash).toBe('')
+    expect(state.deviceId).toBe('0123456789abcdef')
+    expect(state.spaceId).toBe(parsed.spaceId)
   })
 })
