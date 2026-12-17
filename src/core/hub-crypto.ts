@@ -15,8 +15,9 @@
  *             "BZB1" || 0 || nonce || AES-256-GCM(K_vaultMeta, nonce, P, AAD="bz-sync/hub/v1/vault-meta|"||vaultId)
  *             nonce 与 blob 同一公式；解不开即 VK 不对。
  */
-import { concatBytes, utf8Encode } from './bytes'
-import { HUB_SECRET_BYTES } from './hub-protocol'
+import { bytesEqual, concatBytes, utf8Encode } from './bytes'
+import { sha256 } from './hash'
+import { HUB_SECRET_BYTES, toBase64Url } from './hub-protocol'
 
 /** design §5.1 的五个 HKDF 标签 */
 export const HUB_KEY_LABEL = {
@@ -57,6 +58,57 @@ async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array
     ['sign'],
   )
   return new Uint8Array(await subtle().sign('HMAC', imported, arrayBufferOf(data)))
+}
+
+function sha256Bytes(bytes: Uint8Array): Uint8Array {
+  const text = sha256(bytes)
+  const out = new Uint8Array(text.length / 2)
+  for (let i = 0; i < out.length; i += 1) out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+
+async function aesGcmSeal(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  plain: Uint8Array,
+  aad: Uint8Array,
+): Promise<Uint8Array> {
+  const imported = await subtle().importKey('raw', arrayBufferOf(key), { name: 'AES-GCM' }, false, [
+    'encrypt',
+  ])
+  const cipher = await subtle().encrypt(
+    {
+      name: 'AES-GCM',
+      iv: arrayBufferOf(nonce),
+      additionalData: arrayBufferOf(aad),
+      tagLength: 128,
+    },
+    imported,
+    arrayBufferOf(plain),
+  )
+  return new Uint8Array(cipher)
+}
+
+async function aesGcmOpen(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  cipherAndTag: Uint8Array,
+  aad: Uint8Array,
+): Promise<Uint8Array> {
+  const imported = await subtle().importKey('raw', arrayBufferOf(key), { name: 'AES-GCM' }, false, [
+    'decrypt',
+  ])
+  const plain = await subtle().decrypt(
+    {
+      name: 'AES-GCM',
+      iv: arrayBufferOf(nonce),
+      additionalData: arrayBufferOf(aad),
+      tagLength: 128,
+    },
+    imported,
+    arrayBufferOf(cipherAndTag),
+  )
+  return new Uint8Array(plain)
 }
 
 function assertVaultKey(vk: Uint8Array): void {
@@ -117,4 +169,72 @@ export async function deriveHubKeys(vk: Uint8Array): Promise<HubDerivedKeys> {
     deriveHubKey(vk, HUB_KEY_LABEL.vaultMeta),
   ])
   return { blob, blobNonce, meta, key, vaultMeta }
+}
+
+// ---------------------------------------------------------------------------
+// 确定性 blob 封包（hub-design §5.2）
+// ---------------------------------------------------------------------------
+
+/** 封包结果：`bytes` 是上传给 hub 的完整密文（含头与 tag），`blobId` 按密文寻址。 */
+export interface SealedHubBlob {
+  blobId: string
+  bytes: Uint8Array
+}
+
+/** BZB1 头：魔数 4B + flags 1B（v1 只允许 0=none；压缩将来才加）+ 确定性 nonce 12B */
+const BLOB_MAGIC = Uint8Array.from([0x42, 0x5a, 0x42, 0x31])
+const BLOB_FLAG_NONE = 0
+const BLOB_NONCE_LEN = 12
+const GCM_TAG_LEN = 16
+const BLOB_HEADER_LEN = 4 + 1 + BLOB_NONCE_LEN
+
+function blobAad(vaultId: string): Uint8Array {
+  return utf8Encode(`bz-sync/hub/v1/blob|${vaultId}`)
+}
+
+/** `base64url(SHA-256(envelope))`（32 字节 → 43 字符，无填充）。 */
+export function hubBlobId(envelope: Uint8Array): string {
+  return toBase64Url(sha256Bytes(envelope))
+}
+
+/**
+ * 封包一段明文：同一 VK、同一 vault、同一明文 → 同一密文与 blobId（确定性 nonce）。
+ * AAD 只绑 vaultId（不绑路径），同内容可去重；防调包靠 meta 里的明文哈希。
+ */
+export async function sealHubBlob(
+  vk: Uint8Array,
+  vaultId: string,
+  plain: Uint8Array,
+): Promise<SealedHubBlob> {
+  assertVaultKey(vk)
+  const keys = await deriveHubKeys(vk)
+  const nonce = (
+    await hmacSha256(
+      keys.blobNonce,
+      concatBytes([utf8Encode(HUB_KEY_LABEL.blobNonce), plain]),
+    )
+  ).slice(0, BLOB_NONCE_LEN)
+  const cipher = await aesGcmSeal(keys.blob, nonce, plain, blobAad(vaultId))
+  const bytes = concatBytes([BLOB_MAGIC, Uint8Array.of(BLOB_FLAG_NONE), nonce, cipher])
+  return { blobId: hubBlobId(bytes), bytes }
+}
+
+/** 解包并认证；头/flags/尾部任一字节被改、换 VK 或换 vaultId 都会失败。 */
+export async function openHubBlob(
+  vk: Uint8Array,
+  vaultId: string,
+  envelope: Uint8Array,
+): Promise<Uint8Array> {
+  assertVaultKey(vk)
+  if (envelope.length < BLOB_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-blob-envelope')
+  if (!bytesEqual(envelope.subarray(0, 4), BLOB_MAGIC)) throw new Error('bad-blob-envelope')
+  if (envelope[4] !== BLOB_FLAG_NONE) throw new Error('bad-blob-flags')
+  const nonce = envelope.subarray(5, BLOB_HEADER_LEN)
+  const cipher = envelope.subarray(BLOB_HEADER_LEN)
+  const keys = await deriveHubKeys(vk)
+  try {
+    return await aesGcmOpen(keys.blob, nonce, cipher, blobAad(vaultId))
+  } catch {
+    throw new Error('blob-decrypt-failed')
+  }
 }

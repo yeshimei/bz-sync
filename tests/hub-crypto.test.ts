@@ -7,6 +7,9 @@ import {
   deriveHubKey,
   deriveHubKeys,
   hkdfSha256,
+  hubBlobId,
+  openHubBlob,
+  sealHubBlob,
 } from '../src/core/hub-crypto'
 
 /** 独立期望值：Node 自带 hkdf / base64url，不调用被测实现。 */
@@ -80,5 +83,85 @@ describe('hub HKDF-SHA256', () => {
     // RFC 5869 upper bound 255 * HashLen is allowed.
     const max = await hkdfSha256(vk, undefined, 'x', 255 * 32)
     expect(max.length).toBe(255 * 32)
+  })
+})
+
+/** 16B vaultId 的 base64url：独立期望值用 Node 编码算。 */
+const vaultId = b64url(Uint8Array.from({ length: 16 }, (_, i) => i))
+const otherVaultId = b64url(Uint8Array.from({ length: 16 }, (_, i) => i + 100))
+const plain = new TextEncoder().encode('hello hub')
+
+describe('hub blob envelope', () => {
+  it('seals to the independently precomputed BZB1 vector and opens it back', async () => {
+    const sealed = await sealHubBlob(vk, vaultId, plain)
+    expect(b64url(sealed.bytes)).toBe(
+      'QlpCMQALLRA_RiXZwKLSLWV_-cAGy0q-D1UEtRWmWsJJrYAwqwggMjyO',
+    )
+    expect(sealed.blobId).toBe('kJIuVC_6sFxQf0zeiWAL2nyVJquy3ub0exfgK-wefhA')
+    expect(hubBlobId(sealed.bytes)).toBe(sealed.blobId)
+    // "BZB1" + flags 0
+    expect(Array.from(sealed.bytes.subarray(0, 5))).toEqual([0x42, 0x5a, 0x42, 0x31, 0])
+    expect(await openHubBlob(vk, vaultId, sealed.bytes)).toEqual(plain)
+  })
+
+  it('is deterministic per (vk, vault, plaintext) but differs across vaults and plaintexts', async () => {
+    const a = await sealHubBlob(vk, vaultId, plain)
+    const b = await sealHubBlob(vk, vaultId, plain)
+    expect(a.bytes).toEqual(b.bytes)
+    expect(a.blobId).toBe(b.blobId)
+
+    const otherVault = await sealHubBlob(vk, otherVaultId, plain)
+    expect(otherVault.blobId).not.toBe(a.blobId)
+    await expect(openHubBlob(vk, otherVaultId, a.bytes)).rejects.toThrow('blob-decrypt-failed')
+    await expect(openHubBlob(vk, vaultId, otherVault.bytes)).rejects.toThrow('blob-decrypt-failed')
+
+    const otherPlain = await sealHubBlob(vk, vaultId, new TextEncoder().encode('hello hub!'))
+    expect(otherPlain.blobId).not.toBe(a.blobId)
+
+    const wrongVk = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
+    const otherKey = await sealHubBlob(wrongVk, vaultId, plain)
+    expect(otherKey.blobId).not.toBe(a.blobId)
+    await expect(openHubBlob(wrongVk, vaultId, a.bytes)).rejects.toThrow('blob-decrypt-failed')
+  })
+
+  it('round-trips empty and binary plaintexts (empty-file vector)', async () => {
+    const empty = await sealHubBlob(vk, vaultId, new Uint8Array(0))
+    expect(empty.blobId).toBe('ty-Um7WaI0B2jaHouB6Paj1VY44CnVxgXWHMXQK_o8Y')
+    // header(5) + nonce(12) + tag(16), no ciphertext bytes
+    expect(empty.bytes.length).toBe(4 + 1 + 12 + 16)
+    expect(await openHubBlob(vk, vaultId, empty.bytes)).toEqual(new Uint8Array(0))
+
+    const bin = Uint8Array.from([0, 255, 1, 254, 2, 253])
+    const sealed = await sealHubBlob(vk, vaultId, bin)
+    expect(await openHubBlob(vk, vaultId, sealed.bytes)).toEqual(bin)
+  })
+
+  it('rejects 1-byte tampering anywhere, truncation and a bad header', async () => {
+    const sealed = await sealHubBlob(vk, vaultId, plain)
+    for (const index of [0, 3, 4, 5, 16, 17, 20, sealed.bytes.length - 1]) {
+      const tampered = sealed.bytes.slice()
+      tampered[index] = (tampered[index] ?? 0) ^ 1
+      await expect(openHubBlob(vk, vaultId, tampered)).rejects.toThrow()
+    }
+    // Dropping the last byte still leaves a well-formed header, so GCM authentication fails.
+    await expect(openHubBlob(vk, vaultId, sealed.bytes.slice(0, -1))).rejects.toThrow(
+      'blob-decrypt-failed',
+    )
+    await expect(openHubBlob(vk, vaultId, sealed.bytes.slice(0, 17))).rejects.toThrow(
+      'bad-blob-envelope',
+    )
+    const badFlag = sealed.bytes.slice()
+    badFlag[4] = 1
+    await expect(openHubBlob(vk, vaultId, badFlag)).rejects.toThrow('bad-blob-flags')
+    const badMagic = sealed.bytes.slice()
+    badMagic[0] = 0x41
+    await expect(openHubBlob(vk, vaultId, badMagic)).rejects.toThrow('bad-blob-envelope')
+  })
+
+  it('rejects a bad vault key length before touching the envelope', async () => {
+    await expect(sealHubBlob(new Uint8Array(31), vaultId, plain)).rejects.toThrow('bad-vault-key')
+    await expect(openHubBlob(new Uint8Array(33), vaultId, new Uint8Array(40))).rejects.toThrow(
+      'bad-vault-key',
+    )
   })
 })
