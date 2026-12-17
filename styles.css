@@ -330,6 +330,36 @@
   font-size: 1.15em;
 }
 
+/* 直连存储空间码（71 字符）：在弹层内完整换行，不裁切/不横向滚动；不影响 6 位配对码 */
+.bz-sync-space-code-row {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 6px 0;
+}
+
+.bz-sync-space-code {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-monospace);
+  font-size: 1em;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.35;
+  color: var(--interactive-accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+}
+
 .bz-sync-pair-server {
   margin-bottom: 14px;
 }

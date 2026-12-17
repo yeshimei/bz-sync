@@ -218,6 +218,32 @@ describe('直连存储同步：基础发布/拉取', () => {
     expect(manual[0]!.ok).toBe(true)
     A.dispose()
   })
+
+  it('未加入空间的存储（无 spaceCode）：自动轮跳过不报错；手动同步给 space-not-configured；补上空间码后自动轮纳入', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'A' } })
+    const A = devices['A']!
+    delete A.storage.spaceCode
+    await A.init()
+    // 自动轮（autoSync=true）：跳过没有 spaceCode 的存储，不写 lastError、不产生失败台账
+    expect(await A.engine.syncAll(false)).toEqual([])
+    expect(A.storage.lastError).toBeUndefined()
+    expect(A.engine.status().lastError).toBeUndefined()
+    expect(A.engine.status().storages![0]!.lastError).toBeUndefined()
+    expect((await A.engine.ledger.tail(50)).filter((entry) => entry.result === 'fail')).toEqual([])
+    // 手动：明确错误码 space-not-configured（UI 映射为「未加入同步空间或空间码无效」）
+    const manual = await A.engine.syncAll(true)
+    expect(manual).toHaveLength(1)
+    expect(manual[0]).toMatchObject({ ok: false, error: 'space-not-configured' })
+    expect(A.storage.lastError).toBe('space-not-configured')
+    // 用户创建/加入空间（保存 spaceCode）后：清错误，自动轮正常纳入
+    A.storage.spaceCode = createSpace().spaceCode
+    delete A.storage.lastError
+    const reports = await A.engine.syncAll(false)
+    expect(reports.map((report) => report.peerId)).toEqual(['st:webdav1'])
+    expect(reports[0]!.ok).toBe(true)
+    expect(A.storage.lastError).toBeUndefined()
+    A.dispose()
+  })
 })
 
 describe('直连存储同步：合并与冲突', () => {

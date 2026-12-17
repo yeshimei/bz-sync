@@ -867,6 +867,9 @@ export class SyncEngine {
       }
       for (const storage of settings.storages ?? []) {
         if (!storage.autoSync && !manual) continue
+        // 尚未创建/加入空间（没有 spaceCode）的存储不算"已配置"：自动轮跳过，避免无意义的 space-not-configured 失败；
+        // 手动同步仍会执行并给出明确提示（storage.err.space）。
+        if (!manual && !storage.spaceCode) continue
         reports.push(await this.syncStorage(storage, manual))
       }
     } finally {

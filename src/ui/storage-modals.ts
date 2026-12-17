@@ -413,10 +413,10 @@ export class StorageSpaceModal extends Modal {
     if (cfg.spaceCode) {
       const card = makeCard(el, 'bz-sync-qr-card')
       card.createDiv({ text: t('storage.space.code'), cls: 'bz-sync-section-title' })
-      const codeRow = card.createDiv('bz-sync-code-row')
+      const codeRow = card.createDiv('bz-sync-code-row bz-sync-space-code-row')
       codeRow.createDiv({
         text: this.reveal ? cfg.spaceCode : maskSpaceCode(cfg.spaceCode),
-        cls: 'bz-sync-code',
+        cls: 'bz-sync-code bz-sync-space-code',
       })
       makeButton(codeRow, this.reveal ? t('storage.space.hide') : t('storage.space.show'), () => {
         this.reveal = !this.reveal
