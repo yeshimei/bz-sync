@@ -237,26 +237,153 @@ export class DeletionBatchStore {
   private store: PluginStore
   private items: DeletionBatch[] = []
   private loaded = false
+  private readonly log: (message: string) => void
 
-  constructor(store: PluginStore) {
+  constructor(store: PluginStore, log: (message: string) => void = () => undefined) {
     this.store = store
+    this.log = log
+  }
+
+  private sanitize(raw: unknown): DeletionBatch[] {
+    if (!Array.isArray(raw)) {
+      this.log('deletion batch index ignored: root is not an array')
+      return []
+    }
+    const out: DeletionBatch[] = []
+    const list = raw as unknown[]
+    for (let index = 0; index < list.length; index += 1) {
+      const item: unknown = list[index]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        this.log(`deletion batch ignored: entry ${index} is not an object`)
+        continue
+      }
+      const value = item as Record<string, unknown>
+      const id = typeof value.id === 'string' ? value.id.trim() : ''
+      if (!id) {
+        this.log(`deletion batch ignored: entry ${index} has invalid id`)
+        continue
+      }
+      if (value.direction !== 'remote' && value.direction !== 'local') {
+        this.log(`deletion batch ignored: ${id} has invalid direction`)
+        continue
+      }
+      const direction = value.direction
+      const peerId = value.peerId === undefined ? '' : typeof value.peerId === 'string' ? value.peerId : null
+      if (peerId === null || (direction === 'remote' && !peerId)) {
+        this.log(`deletion batch ignored: ${id} has invalid peerId`)
+        continue
+      }
+      const peerName = value.peerName === undefined ? '' : typeof value.peerName === 'string' ? value.peerName : null
+      if (peerName === null) {
+        this.log(`deletion batch ignored: ${id} has invalid peerName`)
+        continue
+      }
+      const createdAt =
+        value.createdAt === undefined
+          ? 0
+          : typeof value.createdAt === 'number' && Number.isFinite(value.createdAt) && value.createdAt >= 0
+            ? value.createdAt
+            : null
+      if (createdAt === null) {
+        this.log(`deletion batch ignored: ${id} has invalid createdAt`)
+        continue
+      }
+      if (!Array.isArray(value.files)) {
+        this.log(`deletion batch ignored: ${id} has invalid files`)
+        continue
+      }
+      const files: DeletionBatch['files'] = []
+      const rawFiles = value.files as unknown[]
+      for (let fileIndex = 0; fileIndex < rawFiles.length; fileIndex += 1) {
+        const rawFile: unknown = rawFiles[fileIndex]
+        if (!rawFile || typeof rawFile !== 'object' || Array.isArray(rawFile)) {
+          this.log(`deletion batch ${id}: dropped invalid file ${fileIndex}`)
+          continue
+        }
+        const file = rawFile as Record<string, unknown>
+        const path = typeof file.path === 'string' ? file.path.trim() : ''
+        if (!path || typeof file.hash !== 'string') {
+          this.log(`deletion batch ${id}: dropped invalid file ${fileIndex}`)
+          continue
+        }
+        files.push({ path, hash: file.hash })
+      }
+      if (files.length === 0) {
+        this.log(`deletion batch ignored: ${id} has no valid files`)
+        continue
+      }
+      const count =
+        value.count === undefined
+          ? files.length
+          : typeof value.count === 'number' && Number.isFinite(value.count) && value.count >= 0
+            ? Math.floor(value.count)
+            : null
+      if (count === null) {
+        this.log(`deletion batch ignored: ${id} has invalid count`)
+        continue
+      }
+      const total =
+        value.total === undefined
+          ? files.length
+          : typeof value.total === 'number' && Number.isFinite(value.total) && value.total >= 0
+            ? Math.floor(value.total)
+            : null
+      if (total === null) {
+        this.log(`deletion batch ignored: ${id} has invalid total`)
+        continue
+      }
+      const percent =
+        value.percent === undefined
+          ? 0
+          : typeof value.percent === 'number' && Number.isFinite(value.percent) && value.percent >= 0 && value.percent <= 100
+            ? value.percent
+            : null
+      if (percent === null) {
+        this.log(`deletion batch ignored: ${id} has invalid percent`)
+        continue
+      }
+      out.push({ id, direction, peerId, peerName, createdAt, files, count, total, percent })
+    }
+    return out
   }
 
   async load(): Promise<void> {
     if (this.loaded) return
-    const raw = await this.store.readJson<DeletionBatch[]>('deletion-batches/index.json', [])
-    this.items = Array.isArray(raw)
-      ? raw.filter(
-          (item): item is DeletionBatch =>
-            Boolean(
-              item &&
-                typeof item.id === 'string' &&
-                (item.direction === 'remote' || item.direction === 'local') &&
-                Array.isArray(item.files),
-            ),
-        )
-      : []
+    const text = await this.store.readText('deletion-batches/index.json')
+    if (text === null || !text.trim()) {
+      this.items = []
+      this.loaded = true
+      return
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(text) as unknown
+    } catch {
+      // 损坏 JSON 不静默抹掉：保留原文件并另存一份备份，后续 save 才会写新索引
+      const backup = `deletion-batches/index.corrupt-${Date.now()}.json`
+      try {
+        await this.store.writeText(backup, text)
+      } catch {
+        /* 备份失败也至少记日志，不静默 */
+      }
+      this.log(`deletion batch index corrupt; preserved backup ${backup}`)
+      this.items = []
+      this.loaded = true
+      return
+    }
+    const clean = this.sanitize(raw)
+    const hadInvalid = !Array.isArray(raw) || clean.length !== raw.length
+    this.items = clean
     this.loaded = true
+    if (hadInvalid) {
+      try {
+        await this.store.writeText(`deletion-batches/index.invalid-${Date.now()}.json`, text)
+      } catch {
+        /* 维护备份失败不阻断已清洗内存索引 */
+      }
+      await this.save()
+      this.log('deletion batch index sanitized: invalid entries dropped')
+    }
   }
 
   list(): DeletionBatch[] {
@@ -283,15 +410,27 @@ export class DeletionBatchStore {
 
   async remove(id: string): Promise<void> {
     await this.load()
+    const before = this.items.length
     this.items = this.items.filter((item) => item.id !== id)
-    await this.save()
+    if (this.items.length !== before) await this.save()
+  }
+
+  /** 移除设备时清掉该 peer 的远端待确认批次，返回移除数量。 */
+  async removeRemoteForPeer(peerId: string): Promise<number> {
+    await this.load()
+    const next = this.items.filter((item) => !(item.direction === 'remote' && item.peerId === peerId))
+    const removed = this.items.length - next.length
+    if (removed > 0) {
+      this.items = next
+      await this.save()
+    }
+    return removed
   }
 
   private async save(): Promise<void> {
     await this.store.writeJsonAtomic('deletion-batches/index.json', this.items)
   }
 }
-
 export interface UndoEntry {
   id: string
   at: number

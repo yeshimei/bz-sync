@@ -163,7 +163,7 @@ export class SyncEngine {
     this.foreground = deps.isForeground ?? (() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
     this.blobs = new BlobStore(deps.store)
     this.conflicts = new ConflictStore(deps.store)
-    this.deletionBatches = new DeletionBatchStore(deps.store)
+    this.deletionBatches = new DeletionBatchStore(deps.store, (message) => deps.log?.(message))
     this.undo = new UndoStore(deps.store)
     this.ledger = new LedgerStore(deps.store)
     this.versions = new VersionStore(
@@ -207,9 +207,13 @@ export class SyncEngine {
     }
   }
 
-  /** 设备已移除/重配：丢掉该 peer 的下载续传缓存（纯内存），避免复用 id 时续到旧会话。 */
-  forgetPeer(peerId: string): void {
+  /** 设备已移除/重配：丢掉该 peer 的下载续传缓存、待确认远端批次与遗留 pendingPush，避免复用 id 时串旧状态。 */
+  async forgetPeer(peerId: string): Promise<void> {
     this.downloadStores.delete(peerId)
+    await this.deletionBatches.load()
+    await this.deletionBatches.removeRemoteForPeer(peerId)
+    this.deps.state.pendingPush = this.deps.state.pendingPush.filter((entry) => entry.peerId !== peerId)
+    this.deps.onStatus()
   }
 
   dispose(): void {
@@ -341,7 +345,12 @@ export class SyncEngine {
       }
     }
     // 本机待确认删除批次：这些路径仍缺文件时不重复建批次/不产生墓碑；已恢复的路径从批次中剔除
-    const localBatches = this.deletionBatches.list().filter((batch) => batch.direction === 'local')
+    // deleteGuardPercent=0 关闭本机保护也适用于已有本机批次：清掉批次，让缺失路径按普通删除建墓碑
+    let localBatches = this.deletionBatches.list().filter((batch) => batch.direction === 'local')
+    if (settings.deleteGuardPercent <= 0 && localBatches.length > 0) {
+      for (const batch of localBatches) await this.deletionBatches.remove(batch.id)
+      localBatches = []
+    }
     const pendingLocalPaths = new Set<string>()
     for (const batch of localBatches) {
       for (const item of batch.files) pendingLocalPaths.add(item.path)
@@ -379,7 +388,10 @@ export class SyncEngine {
     }
     const remainingDeletes = paired.remainingDeletes
     if (remainingDeletes.length > 0) {
-      const active = this.deletionBatches.list().find((batch) => batch.direction === 'local')
+      const active =
+        settings.deleteGuardPercent > 0
+          ? this.deletionBatches.list().find((batch) => batch.direction === 'local')
+          : undefined
       if (active) {
         // 已有待确认本机删除批次：新缺文件并入同一批，不重复弹
         const existing = new Map(active.files.map((item) => [item.path, item] as const))
@@ -1047,9 +1059,8 @@ export class SyncEngine {
       await this.deletionBatches.load()
       const deletePlans = plans.filter((item) => item.action === 'delete-local')
       // 改名（同轮旧路径删除 + 新路径同 hash 的远端新增）不计入删除阈值；旧路径仍按普通计划删除
-      const addedRemote: PathHash[] = plans
-        .filter((item) => item.action === 'pull' && item.localHash === '' && !base[item.path])
-        .map((item) => ({ path: item.path, hash: item.remoteHash }))
+      // 新路径从 remote.files 中 base 没有的项构造（包含本地已有同 hash 新副本、规划器不出 pull 的情况）
+      const addedRemote: PathHash[] = this.remoteAddedPaths(remote, base)
       const paired = pairMovedPaths(
         deletePlans.map((item) => ({ path: item.path, hash: item.localHash })),
         addedRemote,
@@ -1326,6 +1337,46 @@ export class SyncEngine {
     }
   }
 
+  /** 远端新增路径：base 没有该路径且当前远端不是墓碑（含本地已有同 hash 副本、l===r 无 plan 的情况）。 */
+  private remoteAddedPaths(remote: Manifest, base: Record<string, string>): PathHash[] {
+    const added: PathHash[] = []
+    for (const [path, meta] of Object.entries(remote.files)) {
+      if (!meta || meta.deleted || !meta.hash) continue
+      if (base[path]) continue
+      added.push({ path, hash: meta.hash })
+    }
+    return added
+  }
+
+  /** 删除保护阈值实际计入的远端删除路径（排除改名配对）。 */
+  private remoteCountedDeletePaths(remote: Manifest, base: Record<string, string>): Set<string> {
+    const plans = planFiles(this.deps.state.files, remote.files, base)
+    const deletePlans = plans.filter((item) => item.action === 'delete-local')
+    const paired = pairMovedPaths(
+      deletePlans.map((item) => ({ path: item.path, hash: item.localHash })),
+      this.remoteAddedPaths(remote, base),
+    )
+    return new Set(paired.remainingDeletes.map((item) => item.path))
+  }
+
+  /** 确认远端批次前重新取对端当前清单（WS→HTTP 当轮回退；失败抛错由调用方 fail-closed）。 */
+  private async fetchRemoteStateForConfirm(peer: PeerConfig): Promise<Manifest> {
+    const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
+    const encryption = this.deps.settings().encryption
+    let client: PeerTransport | null = null
+    try {
+      client = this.makePeerClient(peer, encryption, primary)
+      return await client.state()
+    } catch (error) {
+      if (primary !== 'ws' || !this.isTransportFailure(error)) throw error
+      client?.close?.()
+      client = this.makePeerClient(peer, encryption, 'http')
+      return await client.state()
+    } finally {
+      client?.close?.()
+    }
+  }
+
   private async applyFilePlan(
     client: PeerTransport,
     peer: PeerConfig,
@@ -1519,11 +1570,19 @@ export class SyncEngine {
     }
   }
 
+  /** 区分「文件确实不存在」与「读取/IO 失败」：前者返回 undefined，后者抛出，禁止把读失败当已删除。 */
   private async readIfExists(path: string): Promise<Uint8Array | undefined> {
     try {
       return await this.deps.port.read(path)
-    } catch {
-      return undefined
+    } catch (error) {
+      let present = false
+      try {
+        present = await this.deps.port.exists(path)
+      } catch {
+        throw error instanceof Error ? error : new Error(String(error))
+      }
+      if (!present) return undefined
+      throw error instanceof Error ? error : new Error(String(error))
     }
   }
 
@@ -1537,13 +1596,13 @@ export class SyncEngine {
     }
   }
 
-  private async trashFile(
+  /** 用调用方已读取的同一份字节做版本快照、回收站副本与删除，不再二次读（消除确认删除的 TOCTOU 窗口）。 */
+  private async trashBytes(
     path: string,
+    bytes: Uint8Array,
     peer: { peerId?: string; peerName?: string } = {},
     batchId?: string,
   ): Promise<void> {
-    const bytes = await this.readIfExists(path)
-    if (!bytes) return
     const resolvedName =
       peer.peerName ?? (peer.peerId ? this.peerVersionMeta(peer.peerId, peer.peerName).peerName : undefined)
     await this.snapshotFile(path, bytes, 'delete', {
@@ -1554,6 +1613,16 @@ export class SyncEngine {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     await this.deps.store.writeBinary(`trash/${stamp}/${path}`, bytes)
     await this.deps.port.remove(path)
+  }
+
+  private async trashFile(
+    path: string,
+    peer: { peerId?: string; peerName?: string } = {},
+    batchId?: string,
+  ): Promise<void> {
+    const bytes = await this.readIfExists(path)
+    if (!bytes) return
+    await this.trashBytes(path, bytes, peer, batchId)
   }
 
   // ───────────────────────────── 数据 ─────────────────────────────
@@ -2002,20 +2071,29 @@ export class SyncEngine {
     const batch = this.deletionBatches.find(id)
     if (!batch) return false
     const state = this.deps.state
+    const batchPaths = new Set(batch.files.map((entry) => entry.path))
     if (batch.direction === 'remote') {
       const peerExists = this.deps.settings().peers.some((peer) => peer.id === batch.peerId)
       const peerBase = state.peers[batch.peerId]
       for (const entry of batch.files) {
-        const exists = await this.deps.port.exists(entry.path).catch(() => false)
+        const exists = await this.deps.port.exists(entry.path)
         if (!exists) continue
         if (peerBase?.files) delete peerBase.files[entry.path]
         if (peerExists && state.files[entry.path] && !state.files[entry.path]!.deleted) {
-          state.pendingPush.push({ peerId: batch.peerId, kind: 'file', path: entry.path })
+          const already = state.pendingPush.some(
+            (pending) => pending.peerId === batch.peerId && pending.kind === 'file' && pending.path === entry.path,
+          )
+          if (!already) state.pendingPush.push({ peerId: batch.peerId, kind: 'file', path: entry.path })
         }
       }
     } else {
+      // R1（S6 review）：保留本机时，先清掉所有 peer 中指向本批路径的 file pendingPush；
+      // 否则下次 flushPending 会把对端文件当删除推送，保留下来的文件反而在两端消失。
+      state.pendingPush = state.pendingPush.filter(
+        (pending) => !(pending.kind === 'file' && batchPaths.has(pending.path)),
+      )
       for (const entry of batch.files) {
-        const exists = await this.deps.port.exists(entry.path).catch(() => false)
+        const exists = await this.deps.port.exists(entry.path)
         if (exists) continue
         // 不写墓碑：移除本地条目/各对端基线，下次同步按「对端有、本地无基线」拉回；对端也删则自然相同不传播
         if (state.files[entry.path]) {
@@ -2041,73 +2119,132 @@ export class SyncEngine {
    */
   async confirmDeletionBatch(id: string): Promise<boolean> {
     return this.runLocalWrite(async () => {
-    await this.deletionBatches.load()
-    const batch = this.deletionBatches.find(id)
-    if (!batch) return false
-    const state = this.deps.state
-    if (batch.direction === 'remote') {
-      for (const entry of batch.files) {
-        const bytes = await this.readIfExists(entry.path)
-        if (!bytes) {
+      await this.deletionBatches.load()
+      const batch = this.deletionBatches.find(id)
+      if (!batch) return false
+      const state = this.deps.state
+      const settings = this.deps.settings()
+      if (batch.direction === 'remote') {
+        if (settings.deleteGuardPercent <= 0) {
+          await this.deletionBatches.remove(id)
+          this.deps.onStatus()
+          return false
+        }
+        const peer = settings.peers.find((item) => item.id === batch.peerId)
+        if (!peer) {
+          await this.deletionBatches.remove(id)
+          this.deps.onStatus()
+          return false
+        }
+        // R2（S6 review）：确认前向该 peer 取当前清单重算删除计划；对端已不再要求这一批 → 自动关闭不执行；
+        // 不可达/身份不符/部分失效 → fail-closed：不删、保留（或裁剪）批次，由用户刷新后重试。
+        let remote: Manifest
+        try {
+          remote = await this.fetchRemoteStateForConfirm(peer)
+        } catch {
+          this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+          return false
+        }
+        if (remote.deviceId !== peer.id) {
+          this.deps.log(`confirm deletion batch ${id}: remote identity mismatch`)
+          return false
+        }
+        const base = state.peers[peer.id]?.files ?? {}
+        const counted = this.remoteCountedDeletePaths(remote, base)
+        const still = batch.files.filter((entry) => counted.has(entry.path))
+        if (still.length === 0) {
+          await this.deletionBatches.remove(id)
+          this.deps.onStatus()
+          return false
+        }
+        if (still.length !== batch.files.length) {
+          const total = countUndeletedFiles(state.files)
+          await this.deletionBatches.update({
+            ...batch,
+            files: still,
+            count: still.length,
+            total,
+            percent: total > 0 ? Math.round((still.length / total) * 100) : 0,
+          })
+          this.deps.onStatus()
+          return false
+        }
+        // R8：先完整预读，任何读失败都不进入删除/写状态阶段（批次保留可重试）；同一份字节用于 hash 校验+trash/快照。
+        const snapshots = new Map<string, Uint8Array | undefined>()
+        for (const entry of batch.files) {
+          snapshots.set(entry.path, await this.readIfExists(entry.path))
+        }
+        for (const entry of batch.files) {
+          const bytes = snapshots.get(entry.path)
+          if (!bytes) {
+            if (state.files[entry.path] && !state.files[entry.path]!.deleted) {
+              setLocalFile(state, entry.path, null)
+            }
+            continue
+          }
+          const currentHash = sha256(bytes)
+          if (currentHash === entry.hash) {
+            await this.trashBytes(
+              entry.path,
+              bytes,
+              { peerId: batch.peerId, peerName: batch.peerName },
+              batch.id,
+            )
+            setLocalFile(state, entry.path, null)
+            await this.ledger.append({
+              at: Date.now(),
+              peerId: batch.peerId,
+              peerName: batch.peerName,
+              action: 'delete-local',
+              path: entry.path,
+              result: 'ok',
+            })
+          } else if (!this.hasOpenConflict('file', entry.path, batch.peerId)) {
+            const baseBytes = await this.blobs.get(entry.hash)
+            await this.conflicts.add(
+              {
+                kind: 'file',
+                path: entry.path,
+                label: entry.path.slice(entry.path.lastIndexOf('/') + 1),
+                reason: 'delete-modify',
+                peerId: batch.peerId,
+                peerName: batch.peerName,
+                localHash: currentHash,
+                remoteHash: '',
+                baseHash: entry.hash,
+                localSize: bytes.length,
+                remoteSize: 0,
+                localMtime: state.files[entry.path]?.mtime,
+              },
+              { base: baseBytes ?? undefined, local: bytes },
+            )
+            await this.ledger.append({
+              at: Date.now(),
+              peerId: batch.peerId,
+              peerName: batch.peerName,
+              action: 'conflict',
+              path: entry.path,
+              result: 'conflict',
+            })
+          }
+        }
+      } else {
+        // 本地批次：先预检所有路径是否存在；存在性检查抛错同样中止且保留批次，不把错误当缺失写墓碑。
+        const exists = new Map<string, boolean>()
+        for (const entry of batch.files) {
+          exists.set(entry.path, await this.deps.port.exists(entry.path))
+        }
+        for (const entry of batch.files) {
+          if (exists.get(entry.path)) continue
           if (state.files[entry.path] && !state.files[entry.path]!.deleted) {
             setLocalFile(state, entry.path, null)
           }
-          continue
-        }
-        const currentHash = sha256(bytes)
-        if (currentHash === entry.hash) {
-          await this.trashFile(entry.path, { peerId: batch.peerId, peerName: batch.peerName }, batch.id)
-          setLocalFile(state, entry.path, null)
-          await this.ledger.append({
-            at: Date.now(),
-            peerId: batch.peerId,
-            peerName: batch.peerName,
-            action: 'delete-local',
-            path: entry.path,
-            result: 'ok',
-          })
-        } else if (!this.hasOpenConflict('file', entry.path, batch.peerId)) {
-          const baseBytes = await this.blobs.get(entry.hash)
-          await this.conflicts.add(
-            {
-              kind: 'file',
-              path: entry.path,
-              label: entry.path.slice(entry.path.lastIndexOf('/') + 1),
-              reason: 'delete-modify',
-              peerId: batch.peerId,
-              peerName: batch.peerName,
-              localHash: currentHash,
-              remoteHash: '',
-              baseHash: entry.hash,
-              localSize: bytes.length,
-              remoteSize: 0,
-              localMtime: state.files[entry.path]?.mtime,
-            },
-            { base: baseBytes ?? undefined, local: bytes },
-          )
-          await this.ledger.append({
-            at: Date.now(),
-            peerId: batch.peerId,
-            peerName: batch.peerName,
-            action: 'conflict',
-            path: entry.path,
-            result: 'conflict',
-          })
         }
       }
-    } else {
-      for (const entry of batch.files) {
-        const exists = await this.deps.port.exists(entry.path).catch(() => false)
-        if (exists) continue
-        if (state.files[entry.path] && !state.files[entry.path]!.deleted) {
-          setLocalFile(state, entry.path, null)
-        }
-      }
-    }
-    await this.deletionBatches.remove(id)
-    await this.deps.saveState()
-    this.deps.onStatus()
-    return true
+      await this.deletionBatches.remove(id)
+      await this.deps.saveState()
+      this.deps.onStatus()
+      return true
     })
   }
 
