@@ -80,6 +80,18 @@ describe('lanAddresses', () => {
     ])
   })
 
+  it('普通 en… 数字开头网卡名不误判为 Ethernet（enterprise1 / English 2 落 other）', () => {
+    const nets: NetworkInterfaceMap = {
+      enterprise1: [{ family: 'IPv4', address: '192.168.11.1', internal: false }],
+      'English 2': [{ family: 'IPv4', address: '192.168.11.2', internal: false }],
+      enp0s3: [{ family: 'IPv4', address: '192.168.11.3', internal: false }],
+    }
+    const all = allLanAddresses(nets)
+    expect(all.find((entry) => entry.name === 'enterprise1')).toMatchObject({ kind: 'other', usable: true })
+    expect(all.find((entry) => entry.name === 'English 2')).toMatchObject({ kind: 'other', usable: true })
+    expect(all.find((entry) => entry.name === 'enp0s3')).toMatchObject({ kind: 'ethernet', usable: true })
+  })
+
   it('私有段边界严格，空网卡不给可用地址，host 解析兼容 host:port', () => {
     for (const good of ['10.0.0.1', '10.255.255.255', '172.16.0.1', '172.31.255.254', '192.168.0.1', '192.168.255.255']) {
       expect(isPrivateLanIPv4(good), good).toBe(true)

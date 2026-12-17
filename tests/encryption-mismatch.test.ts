@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 
 import { timingSafeEqual } from '../src/core/crypto'
 import { classifyFailure } from '../src/core/diagnosis'
-import { sha256 } from '../src/core/hash'
 import type { Manifest } from '../src/core/types'
 import { PeerClient, SyncHttpError, type HttpFn } from '../src/platform/client'
 import { testPeerConnection } from '../src/platform/diagnose'
