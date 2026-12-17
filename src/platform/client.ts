@@ -272,6 +272,11 @@ export interface PeerTransport {
    * 只在 runPeerSync 的 hadPending 分支调用；普通 commit 仍只按 agreed payload 提交。
    */
   commitPending?(): Promise<void>
+  /**
+   * 可选（Hub）：只读成功（0-op commit）后显式确认设备游标（POST /cursor）。由 runPeerSync 在成功、
+   * 无新冲突、基线/state 保存后 best-effort 调用；失败不影响本轮成功。LAN/Ws 不实现。
+   */
+  confirmCursor?(seq: number): Promise<void>
   close?(): void
 }
 

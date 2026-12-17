@@ -103,10 +103,10 @@ async function restartEnv(env: Env): Promise<Env> {
 
 interface FetchCounter {
   fetchImpl: typeof fetch
-  counts: { blobPost: number; blobPatch: number; blobGet: number; head: number; commit: number }
+  counts: { blobPost: number; blobPatch: number; blobGet: number; head: number; commit: number; cursor: number }
 }
 function countingFetch(): FetchCounter {
-  const counts = { blobPost: 0, blobPatch: 0, blobGet: 0, head: 0, commit: 0 }
+  const counts = { blobPost: 0, blobPatch: 0, blobGet: 0, head: 0, commit: 0, cursor: 0 }
   const fetchImpl: typeof fetch = async (input, init) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -118,6 +118,7 @@ function countingFetch(): FetchCounter {
     }
     if (url.includes('/bz/v1/head')) counts.head += 1
     if (url.includes('/bz/v1/commit')) counts.commit += 1
+    if (url.includes('/bz/v1/cursor')) counts.cursor += 1
     return fetch(input, init)
   }
   return { fetchImpl, counts }
@@ -1100,5 +1101,141 @@ describe('H3 review C: conflict resolution via pending flush converges on hub', 
         expect(A.port.text(ledger)).toContain('A edit')
       }
     }
+  })
+})
+
+describe('H4 cursor confirmation from engine', () => {
+  async function deviceStatus(env: Env): Promise<{ seq: number; devices: Array<{ deviceId: string; cursor: number }> }> {
+    const res = await fetch(`${env.baseUrl}/bz/v1/admin/vaults/${env.vaultId}/status`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(res.status).toBe(200)
+    return (await res.json()) as { seq: number; devices: Array<{ deviceId: string; cursor: number }> }
+  }
+  function cursorOf(st: { devices: Array<{ deviceId: string; cursor: number }> }, deviceId: string): number {
+    return st.devices.find((d) => d.deviceId === deviceId)!.cursor
+  }
+
+  it('read-only pull confirms server cursor via /cursor without /commit; writes are confirmed by commit itself; repeat is local no-op', async () => {
+    const setup = await setupSynced({ 'notes/a.md': 'alpha' })
+    const { env, A, B, aT, bT, peerA, peerB, countsA, countsB } = setup
+    let st = await deviceStatus(env)
+    expect(cursorOf(st, 'device-b')).toBe(0)
+
+    // A has local files: its commit updates device-a cursor, so no /cursor POST is needed.
+    countsA.cursor = 0
+    const rA = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(rA.ok, rA.error).toBe(true)
+    expect(countsA.commit).toBeGreaterThan(0)
+    expect(countsA.cursor).toBe(0)
+    st = await deviceStatus(env)
+    expect(st.seq).toBe(2)
+    expect(cursorOf(st, 'device-a')).toBe(2)
+    expect(cursorOf(st, 'device-b')).toBe(0)
+
+    // B is a pure reader (0 ops): no /commit POST, but /cursor confirms seq 2.
+    countsB.commit = 0
+    countsB.cursor = 0
+    const rB = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(rB.ok, rB.error).toBe(true)
+    expect(rB.pulled).toBe(1)
+    expect(countsB.commit).toBe(0)
+    expect(countsB.cursor).toBe(1)
+    st = await deviceStatus(env)
+    expect(st.seq).toBe(2)
+    expect(cursorOf(st, 'device-b')).toBe(2)
+    expect(bT.lastConfirmedSeq).toBe(2)
+
+    // Same transport, same seq, no changes: lastConfirmedSeq short-circuits the extra POST.
+    countsB.commit = 0
+    countsB.cursor = 0
+    const rB2 = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(rB2.ok, rB2.error).toBe(true)
+    expect(countsB.commit).toBe(0)
+    expect(countsB.cursor).toBe(0)
+    expect((await deviceStatus(env)).seq).toBe(2)
+
+    // A writes another file: commit sets device-a cursor 3; A still sends no /cursor.
+    A.port.set('notes/b.md', new TextEncoder().encode('beta'))
+    countsA.commit = 0
+    countsA.cursor = 0
+    const rA2 = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(rA2.ok, rA2.error).toBe(true)
+    expect(countsA.commit).toBe(1)
+    expect(countsA.cursor).toBe(0)
+    st = await deviceStatus(env)
+    expect(st.seq).toBe(3)
+    expect(cursorOf(st, 'device-a')).toBe(3)
+
+    // B pulls the new file (0 ops) and confirms seq 3 via /cursor.
+    countsB.commit = 0
+    countsB.cursor = 0
+    const rB3 = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(rB3.ok, rB3.error).toBe(true)
+    expect(rB3.pulled).toBe(1)
+    expect(countsB.commit).toBe(0)
+    expect(countsB.cursor).toBe(1)
+    st = await deviceStatus(env)
+    expect(st.seq).toBe(3)
+    expect(cursorOf(st, 'device-b')).toBe(3)
+  })
+
+  it('conflicts and failed cursor confirmations do not advance cursor or fail the sync; next clean sync confirms', async () => {
+    const setup = await setupSynced({ 'notes/c.md': 'base' })
+    const { env, A, B, aT, bT, peerA, peerB, countsB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    expect(cursorOf(await deviceStatus(env), 'device-b')).toBe(2)
+
+    A.port.set('notes/c.md', new TextEncoder().encode('A edit'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true) // seq 3
+    B.port.set('notes/c.md', new TextEncoder().encode('B edit'))
+    countsB.cursor = 0
+    const conflict = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(conflict.ok).toBe(true)
+    expect(conflict.conflicts).toBe(1)
+    expect(countsB.cursor).toBe(0) // conflicts > 0 → no confirmCursor call
+    let st = await deviceStatus(env)
+    expect(st.seq).toBe(3)
+    expect(cursorOf(st, 'device-b')).toBe(2)
+
+    // Resolve by keeping remote: pending put is identical to head (0 ops), clean sync confirms seq 3.
+    const item = B.engine.listConflicts().find((c) => c.path === 'notes/c.md' && c.status === 'open')!
+    await B.engine.resolveFileConflict(item.id, 'remote')
+    countsB.cursor = 0
+    const resolved = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(resolved.ok, resolved.error).toBe(true)
+    expect(resolved.conflicts).toBe(0)
+    expect(countsB.cursor).toBe(1)
+    st = await deviceStatus(env)
+    expect(cursorOf(st, 'device-b')).toBe(3)
+    expect(bT.lastConfirmedSeq).toBe(3)
+
+    // A adds a new file (seq 4). B pulls it while /cursor fails: sync still succeeds and baseline advances,
+    // but server cursor stays 3; the next clean sync re-confirms and advances to 4.
+    A.port.set('notes/d.md', new TextEncoder().encode('delta'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true) // seq 4
+    const originalConfirm = bT.confirmCursor.bind(bT)
+    bT.confirmCursor = async (): Promise<void> => {
+      throw new SyncHttpError('network')
+    }
+    countsB.cursor = 0
+    const bestEffort = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bestEffort.ok, bestEffort.error).toBe(true)
+    expect(bestEffort.pulled).toBe(1)
+    expect(B.port.text('notes/d.md')).toBe('delta')
+    expect(B.state.peers[peerB.id]?.files['notes/d.md']).toMatch(/^[0-9a-f]{64}$/)
+    st = await deviceStatus(env)
+    expect(st.seq).toBe(4)
+    expect(cursorOf(st, 'device-b')).toBe(3) // cursor POST was swallowed (but engine best-effort continued)
+    expect(countsB.commit).toBe(0)
+    bT.confirmCursor = originalConfirm
+    countsB.cursor = 0
+    const reconfirm = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(reconfirm.ok, reconfirm.error).toBe(true)
+    expect(reconfirm.conflicts).toBe(0)
+    expect(countsB.cursor).toBe(1)
+    st = await deviceStatus(env)
+    expect(cursorOf(st, 'device-b')).toBe(4)
   })
 })

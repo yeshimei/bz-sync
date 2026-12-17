@@ -186,6 +186,7 @@ export class HubPeerTransport implements PeerTransport {
   private head: HeadSnapshot | undefined
   private staged = new Map<string, Staged>()
   private _vaultMeta: HubVaultMeta | undefined
+  private _lastConfirmedSeq = 0
 
   constructor(options: HubPeerTransportOptions) {
     if (
@@ -230,6 +231,11 @@ export class HubPeerTransport implements PeerTransport {
   /** 最近一次 state() 解出的库信息（只含库名/创建时间等；H6 显示用）。 */
   get vaultMeta(): HubVaultMeta | undefined {
     return this._vaultMeta
+  }
+
+  /** 内存中已确认（commit 成功或 /cursor 成功）的最大 seq；H4 不持久（H6 才接 settings.cursor）。 */
+  get lastConfirmedSeq(): number {
+    return this._lastConfirmedSeq
   }
 
   private async keys(): Promise<HubDerivedKeys> {
@@ -670,6 +676,8 @@ export class HubPeerTransport implements PeerTransport {
     // 新 commitId 每次调用随机；不跨同步复用；不做自动重试/重放（stale 由引擎下一轮重新 state/规划）。
     const res = await this.requestJson('POST', '/commit', { commitId: randomHex(16), ops })
     if (res.ok !== true || typeof res.seq !== 'number') throw new SyncHttpError('bad-response')
+    // commit 已由服务端把本设备 cursor 设为 seq'；记录到内存，后续 confirmCursor(旧 observedSeq) 可跳过。
+    this._lastConfirmedSeq = Math.max(this._lastConfirmedSeq, res.seq)
     this.head = undefined
   }
 
@@ -771,6 +779,27 @@ export class HubPeerTransport implements PeerTransport {
       throw toSyncError(error)
     } finally {
       this.staged.clear()
+    }
+  }
+
+  /**
+   * H4：显式确认设备游标（POST /cursor {seq}）。只读成功(0-op commit)时由 runPeerSync 调；
+   * 单调：seq <= lastConfirmedSeq 时本地短路不发请求；成功用响应 cursor 更新内存 lastConfirmedSeq。
+   * 不修改 head/staged；失败抛 SyncHttpError（engine 外层 best-effort 吞掉，不影响本轮）。
+   */
+  async confirmCursor(seq: number): Promise<void> {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new SyncHttpError('bad-request')
+    }
+    if (seq <= this._lastConfirmedSeq) return
+    try {
+      const res = await this.requestJson('POST', '/cursor', { seq })
+      if (res.ok !== true || typeof res.cursor !== 'number' || !Number.isSafeInteger(res.cursor)) {
+        throw new SyncHttpError('bad-response')
+      }
+      this._lastConfirmedSeq = Math.max(this._lastConfirmedSeq, res.cursor)
+    } catch (error) {
+      throw toSyncError(error)
     }
   }
 

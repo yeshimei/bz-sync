@@ -1311,6 +1311,16 @@ export class SyncEngine {
       if (report.conflicts > 0 && settings.notifyOnConflict) {
         this.deps.notifyConflicts?.(report.conflicts)
       }
+      // H4：只读成功（0-op commit）后显式确认设备游标；有 ops 的 commit 已由 server 设 cursor。
+      // 只在本轮 report.ok/无新冲突/基线+state 已保存后调用；best-effort：失败只记日志，不 fail 本轮、
+      // 不回滚基线，也不自动循环重试（下一轮成功会再确认）。LAN/Ws 未实现该可选方法 → 零行为变化。
+      if (report.conflicts === 0 && client.confirmCursor) {
+        try {
+          await client.confirmCursor(remote.rev)
+        } catch (error) {
+          this.deps.log(`cursor confirm failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     } finally {
       await client.unlock()
     }
