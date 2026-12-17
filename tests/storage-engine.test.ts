@@ -740,4 +740,30 @@ describe('直连存储同步：并发交错、错误分类与发布中断', () =
     expect((await stateOf(A)).remotes['webdav1']!.lastRev).toBe(1)
     A.dispose()
   })
+
+  it('forgetStorage：清掉 st: 基线、pendingPush 与本地存储状态，不动本地文件与远端对象', async () => {
+    const { dav, devices } = await makeDevices(['A', 'B'], { A: { 'a.md': 'A' }, B: {} })
+    const A = devices['A']!
+    const B = devices['B']!
+    await A.init()
+    await B.init()
+    await A.sync()
+    await B.sync()
+    await A.sync()
+    const bId = selfDeviceId(B)
+    expect(Object.keys(A.state.peers)).toEqual([`st:webdav1:${bId}`])
+    expect((await stateOf(A)).remotes['webdav1']).toBeTruthy()
+    A.state.pendingPush.push({ peerId: `st:webdav1:${bId}`, kind: 'file', path: 'a.md' })
+    const remoteObjects = dav.objects.size
+    await A.engine.forgetStorage('webdav1')
+    expect(Object.keys(A.state.peers)).toEqual([])
+    expect(A.state.pendingPush.filter((entry) => entry.peerId.startsWith('st:webdav1:'))).toEqual([])
+    expect((await stateOf(A)).remotes['webdav1']).toBeUndefined()
+    expect(A.has('a.md')).toBe(true)
+    expect(A.text('a.md')).toBe('A')
+    expect(dav.objects.size).toBe(remoteObjects)
+    expect(A.engine.listDeletionBatches()).toEqual([])
+    A.dispose()
+    B.dispose()
+  })
 })

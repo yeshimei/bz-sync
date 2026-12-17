@@ -509,7 +509,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async saveStorage(input: Partial<StorageConfig>): Promise<StorageConfig | null> {
     const previous = this.settings.storages ?? []
     const existing = input.id ? previous.find((item) => item.id === input.id) : undefined
-    const raw: Record<string, unknown> = { ...(existing ?? {}), ...input, kind: 'webdav' }
+    // 入参是完整归一后的配置（UI 用 normalizeStorages 生成）；整条替换，才能把 allowInsecureHttp / prefix 等清掉。
+    // 密码留空由 normalizeStorages 的 previous 继承处理；spaceCode 等未改字段由 UI 从旧配置带上。
+    const raw: Record<string, unknown> = { ...input, kind: 'webdav' }
     if (existing) raw.id = existing.id
     const normalized = normalizeStorages([raw], previous)[0]
     if (!normalized) return null
