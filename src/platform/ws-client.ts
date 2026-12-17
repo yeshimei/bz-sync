@@ -204,8 +204,21 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
           return
         }
         const key = this.opts.encryption ? keyFromToken(this.opts.token) : null
-        void openValue(frame.body, key).then(
-          (value) => call.resolve(value),
+        void openValue<Record<string, unknown>>(frame.body, key).then(
+          (value) => {
+            const payload = value as { ok?: unknown; error?: unknown } & Record<string, unknown>
+            if (payload && typeof payload === 'object' && payload.ok === false) {
+              call.reject(
+                new SyncHttpError(
+                  typeof payload.error === 'string' && payload.error ? payload.error : 'server-error',
+                  200,
+                  payload,
+                ),
+              )
+              return
+            }
+            call.resolve(value)
+          },
           () => call.reject(new SyncHttpError('bad-envelope')),
         )
         return
