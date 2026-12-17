@@ -54,6 +54,7 @@ import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../p
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerConnection } from '../platform/diagnose'
 import { DownloadResumeStore } from '../platform/download-resume'
 import { atomicWriteFile, recoverAtomicBackups } from '../platform/atomic-file'
+import { previewVersionContent, type VersionPreview } from './version-preview'
 
 /** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
 export interface EngineClock {
@@ -165,7 +166,13 @@ export class SyncEngine {
     this.deletionBatches = new DeletionBatchStore(deps.store)
     this.undo = new UndoStore(deps.store)
     this.ledger = new LedgerStore(deps.store)
-    this.versions = new VersionStore(deps.store)
+    this.versions = new VersionStore(
+      deps.store,
+      20,
+      100 * 1024 * 1024,
+      () => deps.settings().versionRetentionDays ?? 30,
+      () => this.clock.now(),
+    )
   }
 
   async init(): Promise<void> {
@@ -1132,9 +1139,11 @@ export class SyncEngine {
       }
       const agreed: Record<string, string> = {}
       let newConflicts = 0
+      // 同一轮同步（含多文件 pull/merge/delete）共享 batchId，便于恢复中心按批全部恢复
+      const syncBatchId = this.newVersionBatch('sync')
 
       for (const item of plans) {
-        const outcome = await this.applyFilePlan(client, peer, item, remote)
+        const outcome = await this.applyFilePlan(client, peer, item, remote, syncBatchId)
         if (outcome.conflict) newConflicts += 1
         if (outcome.hash !== undefined) agreed[item.path] = outcome.hash
         if (outcome.counted) {
@@ -1275,7 +1284,23 @@ export class SyncEngine {
     state.pendingPush = keep
   }
 
-  private async snapshotFile(path: string, bytes: Uint8Array | null, source: VersionEntry['source']): Promise<void> {
+  private newVersionBatch(prefix: string): string {
+    return `${prefix}-${Date.now().toString(36)}-${randomHex(4)}`
+  }
+
+  private peerVersionMeta(peerId: string | undefined, fallbackName?: string): { peerId?: string; peerName?: string } {
+    if (!peerId) return {}
+    const known = this.deps.settings().peers.find((peer) => peer.id === peerId)
+    const peerName = (known?.name ?? fallbackName ?? '').trim()
+    return { peerId, ...(peerName ? { peerName } : {}) }
+  }
+
+  private async snapshotFile(
+    path: string,
+    bytes: Uint8Array | null,
+    source: VersionEntry['source'],
+    meta: { peerId?: string; peerName?: string; batchId?: string } = {},
+  ): Promise<void> {
     if (!bytes || bytes.length === 0) return
     const hash = sha256(bytes)
     await this.blobs.put(hash, bytes)
@@ -1286,7 +1311,19 @@ export class SyncEngine {
       mtime: Date.now(),
       at: Date.now(),
       source,
+      ...(meta.peerId ? { peerId: meta.peerId } : {}),
+      ...(meta.peerName ? { peerName: meta.peerName } : {}),
+      ...(meta.batchId ? { batchId: meta.batchId } : {}),
     })
+  }
+
+  private queuePushForAllPeers(path: string): void {
+    for (const peer of this.deps.settings().peers) {
+      const exists = this.deps.state.pendingPush.some(
+        (entry) => entry.peerId === peer.id && entry.kind === 'file' && entry.path === path,
+      )
+      if (!exists) this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path })
+    }
   }
 
   private async applyFilePlan(
@@ -1294,22 +1331,24 @@ export class SyncEngine {
     peer: PeerConfig,
     item: PlanItem,
     remote: Manifest,
+    batchId: string,
   ): Promise<{ hash?: string; counted?: string; conflict?: boolean }> {
     const state = this.deps.state
+    const meta = { ...this.peerVersionMeta(peer.id, peer.name), batchId }
     try {
       if (item.action === 'pull') {
         const bytes = await client.download(item.path, item.remoteHash)
         const current = await this.deps.port.read(item.path).catch(() => null)
-        await this.snapshotFile(item.path, current, 'pull')
+        await this.snapshotFile(item.path, current, 'pull', meta)
         await atomicWriteFile(this.deps.port, item.path, bytes)
-        await this.snapshotFile(item.path, bytes, 'pull')
+        await this.snapshotFile(item.path, bytes, 'pull', meta)
         setLocalFile(state, item.path, { hash: item.remoteHash, size: bytes.length, mtime: Date.now() })
         await this.rememberText(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'pull', item.path, 'ok', bytes.length))
         return { hash: item.remoteHash, counted: 'pull' }
       }
       if (item.action === 'delete-local') {
-        await this.trashFile(item.path)
+        await this.trashFile(item.path, { peerId: peer.id, peerName: peer.name }, batchId)
         setLocalFile(state, item.path, null)
         await this.ledger.append(this.entry(peer, 'delete-local', item.path, 'ok'))
         return { hash: '', counted: 'delete-local' }
@@ -1321,7 +1360,7 @@ export class SyncEngine {
           setLocalFile(state, item.path, { hash, size: bytes.length, mtime: Date.now() })
           return {}
         }
-        await this.snapshotFile(item.path, bytes, 'push')
+        await this.snapshotFile(item.path, bytes, 'push', meta)
         await client.putFile(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'push', item.path, 'ok', bytes.length))
         return { hash: item.localHash, counted: 'push' }
@@ -1332,7 +1371,7 @@ export class SyncEngine {
         return { hash: '', counted: 'delete-remote' }
       }
       if (item.action === 'merge') {
-        return await this.mergeFile(client, peer, item)
+        return await this.mergeFile(client, peer, item, batchId)
       }
       // conflict
       const created = await this.createFileConflict(client, peer, item, remote)
@@ -1348,7 +1387,9 @@ export class SyncEngine {
     client: PeerTransport,
     peer: PeerConfig,
     item: PlanItem,
+    batchId: string,
   ): Promise<{ hash?: string; counted?: string; conflict?: boolean }> {
+    const meta = { ...this.peerVersionMeta(peer.id, peer.name), batchId }
     const localBytes = await this.deps.port.read(item.path)
     const remoteBytes = await client.download(item.path, item.remoteHash)
     const baseBytes = await this.blobs.get(item.baseHash)
@@ -1366,9 +1407,9 @@ export class SyncEngine {
     if (result.clean) {
       const out = utf8Encode(result.text)
       await this.undo.push({ path: item.path, label: 'auto-merge', before: localBytes, after: out })
-      await this.snapshotFile(item.path, localBytes, 'merge')
+      await this.snapshotFile(item.path, localBytes, 'merge', meta)
       await atomicWriteFile(this.deps.port, item.path, out)
-      await this.snapshotFile(item.path, out, 'merge')
+      await this.snapshotFile(item.path, out, 'merge', meta)
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
       await this.rememberText(item.path, out)
       await client.putFile(item.path, out)
@@ -1496,10 +1537,20 @@ export class SyncEngine {
     }
   }
 
-  private async trashFile(path: string): Promise<void> {
+  private async trashFile(
+    path: string,
+    peer: { peerId?: string; peerName?: string } = {},
+    batchId?: string,
+  ): Promise<void> {
     const bytes = await this.readIfExists(path)
     if (!bytes) return
-    await this.snapshotFile(path, bytes, 'delete')
+    const resolvedName =
+      peer.peerName ?? (peer.peerId ? this.peerVersionMeta(peer.peerId, peer.peerName).peerName : undefined)
+    await this.snapshotFile(path, bytes, 'delete', {
+      ...(peer.peerId ? { peerId: peer.peerId } : {}),
+      ...(resolvedName ? { peerName: resolvedName } : {}),
+      batchId: batchId ?? this.newVersionBatch('delete'),
+    })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     await this.deps.store.writeBinary(`trash/${stamp}/${path}`, bytes)
     await this.deps.port.remove(path)
@@ -1798,6 +1849,7 @@ export class SyncEngine {
     return this.runLocalWrite(async () => {
     const item = this.conflicts.find(id)
     if (!item || item.kind !== 'file') return
+    const resolveBatchId = this.newVersionBatch('resolve')
     const localBytes = await this.readIfExists(item.path)
     const before = localBytes ?? new Uint8Array()
     let out: Uint8Array | null = null
@@ -1814,7 +1866,11 @@ export class SyncEngine {
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
     } else {
       await this.undo.push({ path: item.path, label: 'resolve', before })
-      await this.trashFile(item.path)
+      await this.trashFile(
+        item.path,
+        { ...(item.peerId ? { peerId: item.peerId } : {}), ...(item.peerName ? { peerName: item.peerName } : {}) },
+        resolveBatchId,
+      )
       setLocalFile(this.deps.state, item.path, null)
     }
     this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path })
@@ -2000,7 +2056,7 @@ export class SyncEngine {
         }
         const currentHash = sha256(bytes)
         if (currentHash === entry.hash) {
-          await this.trashFile(entry.path)
+          await this.trashFile(entry.path, { peerId: batch.peerId, peerName: batch.peerName }, batch.id)
           setLocalFile(state, entry.path, null)
           await this.ledger.append({
             at: Date.now(),
@@ -2084,43 +2140,85 @@ export class SyncEngine {
     return clean ? this.versions.list(clean) : []
   }
 
-  /** 从历史版本恢复：先给当前内容留一份快照，再写回，下一次同步会当成普通本地修改推出去。 */
-  async restoreVersion(path: string, hash: string): Promise<void> {
-    return this.runLocalWrite(async () => {
-    const clean = normalizeVaultPath(path)
-    if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
-      throw new Error('path-not-syncable')
-    }
+  /** 全部路径的历史版本（恢复中心按来源设备+批次分组）。 */
+  allVersions(): VersionEntry[] {
+    return this.versions.list()
+  }
+
+  versionUsage(): { count: number; bytes: number } {
+    return this.versions.usage()
+  }
+
+  /** 只读预览：缺失 blob 返回 missing，不抛错；二进制仅元数据。 */
+  async previewVersion(hash: string): Promise<VersionPreview> {
     const bytes = await this.blobs.get(hash)
-    if (!bytes) throw new Error('version-missing')
-    const current = await this.deps.port.read(clean).catch(() => null)
-    if (current && current.length > 0) {
-      const currentHash = sha256(current)
-      await this.blobs.put(currentHash, current)
+    return previewVersionContent(bytes)
+  }
+
+  /**
+   * 从历史版本恢复：先给当前内容留一份快照，再写回；写回后进入所有 peer 的 pendingPush 并触发同步；
+   * 同时写 UndoStore，让「撤销上次同步改动」可回滚最近一次恢复。blob 缺失报 version-missing 不删当前。
+   */
+  async restoreVersion(path: string, hash: string, batchId?: string): Promise<void> {
+    return this.runLocalWrite(async () => {
+      const clean = normalizeVaultPath(path)
+      if (!clean) throw new Error('bad-path')
+      if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+        throw new Error('path-not-syncable')
+      }
+      const bytes = await this.blobs.get(hash)
+      if (!bytes) throw new Error('version-missing')
+      const restoreBatchId = batchId ?? this.newVersionBatch('restore')
+      const current = await this.deps.port.read(clean).catch(() => null)
+      if (current && current.length > 0) {
+        await this.snapshotFile(clean, current, 'snapshot', { batchId: restoreBatchId })
+      }
+      await atomicWriteFile(this.deps.port, clean, bytes)
+      await this.blobs.put(hash, bytes)
       await this.versions.record({
         path: clean,
-        hash: currentHash,
-        size: current.length,
+        hash,
+        size: bytes.length,
         mtime: Date.now(),
         at: Date.now(),
         source: 'snapshot',
+        batchId: restoreBatchId,
       })
+      setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
+      this.queuePushForAllPeers(clean)
+      await this.undo.push({
+        path: clean,
+        label: 'restore-version',
+        before: current ?? new Uint8Array(),
+        after: bytes,
+      })
+      this.noteChange('modify', clean)
+      await this.deps.saveState()
+      this.deps.onStatus()
+      void this.syncAll(false)
+    })
+  }
+
+  /** 同批「全部恢复」：逐项执行/报告，一项失败不中止其余；同批共享 batchId。 */
+  async restoreVersions(
+    items: Array<{ path: string; hash: string }>,
+  ): Promise<Array<{ path: string; hash: string; ok: boolean; error?: string }>> {
+    const batchId = items.length > 1 ? this.newVersionBatch('restore-batch') : undefined
+    const reports: Array<{ path: string; hash: string; ok: boolean; error?: string }> = []
+    for (const item of items) {
+      try {
+        await this.restoreVersion(item.path, item.hash, batchId)
+        reports.push({ path: item.path, hash: item.hash, ok: true })
+      } catch (error) {
+        reports.push({
+          path: item.path,
+          hash: item.hash,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
     }
-    await atomicWriteFile(this.deps.port, clean, bytes)
-    await this.blobs.put(hash, bytes)
-    await this.versions.record({
-      path: clean,
-      hash,
-      size: bytes.length,
-      mtime: Date.now(),
-      at: Date.now(),
-      source: 'snapshot',
-    })
-    setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
-    this.noteChange('modify', clean)
-    await this.deps.saveState()
-    })
+    return reports
   }
 
   private async runInboundWrite<T>(work: () => Promise<T>): Promise<T> {
@@ -2132,56 +2230,43 @@ export class SyncEngine {
     }
   }
 
-  async applyIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
-    return this.runInboundWrite(() => this.writeIncomingFile(path, bytes))
+  async applyIncomingFile(path: string, bytes: Uint8Array, peerId?: string): Promise<void> {
+    return this.runInboundWrite(() => this.writeIncomingFile(path, bytes, peerId))
   }
 
-  private async writeIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
+  private async writeIncomingFile(path: string, bytes: Uint8Array, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
       throw new Error('path-not-syncable')
     }
+    const meta = { ...this.peerVersionMeta(peerId), batchId: this.newVersionBatch('incoming') }
     const old = await this.deps.port.read(clean).catch(() => null)
     if (old && old.length > 0) {
       const oldHash = sha256(old)
       await this.blobs.put(oldHash, old)
-      await this.versions.record({
-        path: clean,
-        hash: oldHash,
-        size: old.length,
-        mtime: Date.now(),
-        at: Date.now(),
-        source: 'pull',
-      })
+      await this.snapshotFile(clean, old, 'pull', meta)
     }
     await atomicWriteFile(this.deps.port, clean, bytes)
     const hash = sha256(bytes)
     await this.blobs.put(hash, bytes)
-    await this.versions.record({
-      path: clean,
-      hash,
-      size: bytes.length,
-      mtime: Date.now(),
-      at: Date.now(),
-      source: 'pull',
-    })
+    await this.snapshotFile(clean, bytes, 'pull', meta)
     setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
     await this.rememberText(clean, bytes)
     await this.deps.saveState()
   }
 
-  async applyIncomingDelete(path: string): Promise<void> {
-    return this.runInboundWrite(() => this.deleteIncomingFile(path))
+  async applyIncomingDelete(path: string, peerId?: string): Promise<void> {
+    return this.runInboundWrite(() => this.deleteIncomingFile(path, peerId))
   }
 
-  private async deleteIncomingFile(path: string): Promise<void> {
+  private async deleteIncomingFile(path: string, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
       throw new Error('path-not-syncable')
     }
-    await this.trashFile(clean)
+    await this.trashFile(clean, this.peerVersionMeta(peerId), this.newVersionBatch('delete'))
     setLocalFile(this.deps.state, clean, null)
     await this.deps.saveState()
   }
@@ -2255,35 +2340,54 @@ export class SyncEngine {
 
   async restoreTrash(name: string): Promise<string | null> {
     return this.runLocalWrite(async () => {
-    const bytes = await this.deps.store.readBinary(name)
-    if (!bytes) return null
-    const rest = name.slice('trash/'.length)
-    const slash = rest.indexOf('/')
-    if (slash < 0) return null
-    const path = normalizeVaultPath(rest.slice(slash + 1))
-    if (!path) return null
-    await this.deps.port.mkdir(parentDir(path))
-    await atomicWriteFile(this.deps.port, path, bytes)
-    setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
-    await this.rememberText(path, bytes)
-    for (const peer of this.deps.settings().peers) {
-      if (!peer.hasServer || !peer.address) continue
-      this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path })
-    }
-    await this.deps.saveState()
-    await this.deps.store.remove(name)
-    await this.ledger.append({
-      at: Date.now(),
-      peerId: '',
-      peerName: '',
-      action: 'push',
-      path,
-      result: 'ok',
-      bytes: bytes.length,
-      detail: 'restore',
-    })
-    this.deps.onStatus()
-    return path
+      const bytes = await this.deps.store.readBinary(name)
+      if (!bytes) return null
+      const rest = name.slice('trash/'.length)
+      const slash = rest.indexOf('/')
+      if (slash < 0) return null
+      const path = normalizeVaultPath(rest.slice(slash + 1))
+      if (!path) return null
+      const restoreBatchId = this.newVersionBatch('restore-trash')
+      const current = await this.deps.port.read(path).catch(() => null)
+      if (current && current.length > 0) {
+        await this.snapshotFile(path, current, 'snapshot', { batchId: restoreBatchId })
+      }
+      await this.deps.port.mkdir(parentDir(path))
+      await atomicWriteFile(this.deps.port, path, bytes)
+      await this.blobs.put(sha256(bytes), bytes)
+      await this.versions.record({
+        path,
+        hash: sha256(bytes),
+        size: bytes.length,
+        mtime: Date.now(),
+        at: Date.now(),
+        source: 'snapshot',
+        batchId: restoreBatchId,
+      })
+      setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
+      await this.rememberText(path, bytes)
+      this.queuePushForAllPeers(path)
+      await this.undo.push({
+        path,
+        label: 'restore-trash',
+        before: current ?? new Uint8Array(),
+        after: bytes,
+      })
+      await this.deps.saveState()
+      await this.deps.store.remove(name)
+      await this.ledger.append({
+        at: Date.now(),
+        peerId: '',
+        peerName: '',
+        action: 'push',
+        path,
+        result: 'ok',
+        bytes: bytes.length,
+        detail: 'restore',
+      })
+      this.deps.onStatus()
+      void this.syncAll(false)
+      return path
     })
   }
 

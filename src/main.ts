@@ -18,6 +18,7 @@ import { toBase64 } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
+import type { VersionPreview } from './core/version-preview'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
 import { isSamePeerTarget, markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
@@ -41,7 +42,7 @@ import type { DiscoveredPeer } from './platform/discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
 import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
-import { VersionsModal } from './ui/versions'
+import { RestoreCenterModal, VersionsModal } from './ui/versions'
 import { PluginStore } from './platform/storage'
 import { VaultPort } from './platform/vault-port'
 import { createT, type I18nKey, type Lang } from './i18n/strings'
@@ -700,12 +701,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         getManifest: () => this.engine.manifest(),
         readFile: (path) => this.readVaultFile(path),
         readFileCached: (path) => this.readVaultFileCached(path),
-        writeFile: async (path, bytes) => {
-          await this.engine.applyIncomingFile(path, bytes)
+        writeFile: async (path, bytes, peerId) => {
+          await this.engine.applyIncomingFile(path, bytes, peerId)
           this.invalidateVaultFile(normalizeVaultPath(path))
         },
-        deleteFile: async (path) => {
-          await this.engine.applyIncomingDelete(path)
+        deleteFile: async (path, peerId) => {
+          await this.engine.applyIncomingDelete(path, peerId)
           this.invalidateVaultFile(normalizeVaultPath(path))
         },
         getData: async (collection, ids) => this.engine.incomingData(collection, ids),
@@ -968,12 +969,34 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.engine.fileVersions(path)
   }
 
+  allVersions(): VersionEntry[] {
+    return this.engine.allVersions()
+  }
+
+  versionUsage(): { count: number; bytes: number } {
+    return this.engine.versionUsage()
+  }
+
+  previewVersion(hash: string): Promise<VersionPreview> {
+    return this.engine.previewVersion(hash)
+  }
+
   async restoreVersion(path: string, hash: string): Promise<void> {
     await this.engine.restoreVersion(path, hash)
   }
 
+  restoreVersions(
+    items: Array<{ path: string; hash: string }>,
+  ): Promise<Array<{ path: string; hash: string; ok: boolean; error?: string }>> {
+    return this.engine.restoreVersions(items)
+  }
+
   openVersions(path: string): void {
     new VersionsModal(this, path).open()
+  }
+
+  openRestoreCenter(): void {
+    new RestoreCenterModal(this).open()
   }
 
   openLogs(): void {

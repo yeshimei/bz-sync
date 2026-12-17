@@ -250,6 +250,10 @@ export class SyncCenterModal extends Modal {
 
     const footer = el.createDiv('bz-sync-footer')
     makeButton(footer, t('center.syncAll'), () => void this.host.syncAll(), 'bz-sync-btn bz-sync-btn-primary')
+    makeButton(footer, t('center.restoreCenter'), () => {
+      this.close()
+      this.host.openRestoreCenter()
+    }, 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(footer, t('center.pair'), () => new PairModal(this.host).open(), 'bz-sync-btn')
     makeButton(footer, t('center.exportDiagnostics'), () => void this.host.exportDiagnostics(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(footer, t('center.logs'), () => {
