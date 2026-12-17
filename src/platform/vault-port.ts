@@ -1,6 +1,7 @@
 /** Obsidian 适配层：桌面与手机都走 vault.adapter，服务端与引擎共用。 */
 import type { App } from 'obsidian'
 
+import { backupFilePathFor } from './atomic-file'
 import type { FileEntry, FilePort } from './file-port'
 
 const SKIP_FOLDERS = new Set(['.trash', '.git', '.stfolder', '.stversions', '.bz-sync-trash', 'node_modules'])
@@ -114,7 +115,38 @@ export class VaultPort implements FilePort {
   }
 
   async rename(from: string, to: string): Promise<void> {
-    if (await this.exists(to)) await this.app.vault.adapter.remove(to)
-    await this.app.vault.adapter.rename(from, to)
+    const adapter = this.app.vault.adapter
+    try {
+      // 先直接 rename 交给适配器/系统（支持的平台可一步原子覆盖），绝不预先 remove 目标
+      await adapter.rename(from, to)
+      return
+    } catch (directError) {
+      if (!(await adapter.exists(to))) throw directError
+      const backup = backupFilePathFor(to)
+      let backupReady = false
+      try {
+        await adapter.rename(to, backup)
+        backupReady = true
+      } catch {
+        if ((await adapter.exists(backup)) && !(await adapter.exists(to))) backupReady = true
+        else throw directError
+      }
+      if (!backupReady) throw directError
+      try {
+        await adapter.rename(from, to)
+      } catch (moveError) {
+        try {
+          if (!(await adapter.exists(to)) && (await adapter.exists(backup))) await adapter.rename(backup, to)
+        } catch {
+          /* 还原也失败：保留 backup 和 from(temp) 至少一份，绝不删 */
+        }
+        throw moveError
+      }
+      try {
+        await adapter.remove(backup)
+      } catch {
+        /* 孤儿备份交给扫描恢复清理 */
+      }
+    }
   }
 }

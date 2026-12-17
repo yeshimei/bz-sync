@@ -44,7 +44,7 @@ function isJunkName(path: string): boolean {
   const name = path.slice(path.lastIndexOf('/') + 1)
   if (IGNORE_EXACT.has(name)) return true
   if (name.startsWith('~$')) return true
-  if (name.endsWith('.tmp') || name.endsWith('.bz-sync-tmp')) return true
+  if (name.endsWith('.tmp') || name.endsWith('.bz-sync-tmp') || name.endsWith('.bz-sync-bak')) return true
   if (name.includes('.sync-conflict-')) return true
   if (name.startsWith('.') && name !== '.') return true
   return false
