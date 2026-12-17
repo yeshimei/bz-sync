@@ -1,5 +1,5 @@
 /** N1：区分连接/认证类失败、锁忙与数据面/本机写盘失败；只有连接/认证类写设备 lastFailure。 */
-import { classifyFailure } from './diagnosis'
+import { classifyExactErrorCode } from './diagnosis'
 
 export type SyncFailureKind = 'connection' | 'busy' | 'data'
 
@@ -14,17 +14,26 @@ function rawCode(error: unknown): string {
   return ''
 }
 
-/** 字符串码/消息 → 类别；busy 锁忙、data 数据面/写盘、connection 仅连接/认证类（含 HTTP 状态）。 */
-export function failureKindOfCode(code: string | undefined): SyncFailureKind {
-  const raw = String(code ?? '').trim()
+/** 只有明确标记 dataPlane 的响应（HTTP 5xx 解析出的服务端错误文本）才强制按数据面处理。 */
+function isDataPlane(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { dataPlane?: unknown }).dataPlane === true)
+}
+
+function kindOfExact(raw: string): SyncFailureKind {
   if (BUSY_CODES.has(raw.toLowerCase())) return 'busy'
   if (!raw) return 'data'
-  return classifyFailure(raw) !== 'unknown' ? 'connection' : 'data'
+  return classifyExactErrorCode(raw) !== 'unknown' ? 'connection' : 'data'
+}
+
+/** 字符串码/消息 → 类别；busy 锁忙、data 数据面/写盘、connection 仅精确连接/认证码或 HTTP 状态码。 */
+export function failureKindOfCode(code: string | undefined): SyncFailureKind {
+  return kindOfExact(String(code ?? '').trim())
 }
 
 export function syncFailureKind(error: unknown): SyncFailureKind {
   const raw = rawCode(error)
   if (BUSY_CODES.has(raw.toLowerCase())) return 'busy'
-  if (raw) return classifyFailure(raw) !== 'unknown' ? 'connection' : 'data'
-  return classifyFailure(error) !== 'unknown' ? 'connection' : 'data'
+  if (isDataPlane(error)) return 'data'
+  if (raw) return kindOfExact(raw)
+  return 'data'
 }
