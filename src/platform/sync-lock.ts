@@ -3,16 +3,19 @@ export class SyncLock {
   private owner: string | null = null
   private expiresAt = 0
 
-  constructor(private readonly ttlMs = 2 * 60_000) {}
+  constructor(
+    private readonly ttlMs = 2 * 60_000,
+    private readonly nowFn: () => number = () => Date.now(),
+  ) {}
 
-  acquire(peerId: string, now = Date.now()): boolean {
+  acquire(peerId: string, now = this.nowFn()): boolean {
     if (this.owner && this.owner !== peerId && now < this.expiresAt) return false
     this.owner = peerId
     this.expiresAt = now + this.ttlMs
     return true
   }
 
-  touch(peerId: string, now = Date.now()): void {
+  touch(peerId: string, now = this.nowFn()): void {
     if (this.owner !== peerId) return
     if (now >= this.expiresAt) {
       this.owner = null
@@ -28,7 +31,7 @@ export class SyncLock {
     this.expiresAt = 0
   }
 
-  current(now = Date.now()): string | null {
+  current(now = this.nowFn()): string | null {
     if (this.owner && now >= this.expiresAt) {
       this.owner = null
       this.expiresAt = 0

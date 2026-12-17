@@ -205,19 +205,20 @@ describe('API write operations require lock ownership', () => {
   it('expired lock denies writes until reacquired; any owner request touches and renews the TTL', async () => {
     const port = new MemoryPort({ 'notes/a.md': 'original' })
     const { deps, calls } = makeDeps(port)
-    const lock = new SyncLock(200)
+    let now = 1_000_000
+    const lock = new SyncLock(200, () => now)
     deps.syncLock = lock
     const ctx = (peerId: string): ApiContext => ({ peerId, pending: new Map(), locks: new Map() })
     expect(await handleApiRequest(deps, ctx('p1'), { op: 'lock' })).toEqual({ ok: true })
-    await new Promise((resolve) => setTimeout(resolve, 120))
+    now += 120
     // read request touches/renews the owner lock (expires 200ms from now, original expiry was 200ms from lock)
     await expect(handleApiRequest(deps, ctx('p1'), { op: 'ping' })).resolves.toMatchObject({ ok: true })
-    await new Promise((resolve) => setTimeout(resolve, 120))
-    // total 240ms > original 200ms, but < renewed ~320ms
+    now += 120
+    // total 240ms > original 200ms, but < renewed 320ms
     await expect(handleApiRequest(deps, ctx('p1'), { op: 'file-del', path: 'notes/a.md' })).resolves.toEqual({ ok: true })
     expect(calls.delete).toBe(1)
     // let it expire: a new owner can lock and the old owner's write is busy
-    await new Promise((resolve) => setTimeout(resolve, 260))
+    now += 260
     await expect(handleApiRequest(deps, ctx('p2'), { op: 'lock' })).resolves.toEqual({ ok: true })
     await expect(handleApiRequest(deps, ctx('p1'), { op: 'file-del', path: 'notes/new.md' })).resolves.toEqual({
       ok: false,
