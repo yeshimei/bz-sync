@@ -83,20 +83,50 @@ export interface RateLimitResult {
  * 固定窗口限速（进程内）。每个 key 在 `windowMs` 内最多 `limit` 次；
  * 窗口从该 key 的第一次尝试开始。时钟由调用方注入，便于测试。
  */
+export const DEFAULT_RATE_LIMIT_MAX_BUCKETS = 10_000
+
+/**
+ * 固定窗口限速（进程内）。每个 key 在 `windowMs` 内最多 `limit` 次；
+ * 窗口从该 key 的第一次尝试开始。
+ * 桶内存有界：新建 key 前若已达 maxBuckets，先 prune 过期桶，仍满则淘汰窗口最早（最旧）的桶。
+ */
 export class FixedWindowRateLimiter {
   private readonly buckets = new Map<string, { windowStart: number; count: number }>()
 
   constructor(
     private readonly limit: number,
     private readonly windowMs: number,
+    private readonly maxBuckets: number = DEFAULT_RATE_LIMIT_MAX_BUCKETS,
   ) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('bad-rate-limit')
     if (!Number.isSafeInteger(windowMs) || windowMs < 1) throw new Error('bad-rate-window')
+    if (!Number.isSafeInteger(maxBuckets) || maxBuckets < 1) throw new Error('bad-rate-buckets')
+  }
+
+  get size(): number {
+    return this.buckets.size
+  }
+
+  private makeRoom(now: number): void {
+    if (this.buckets.size < this.maxBuckets) return
+    this.prune(now)
+    if (this.buckets.size < this.maxBuckets) return
+    let oldestKey: string | undefined
+    let oldestStart = Number.POSITIVE_INFINITY
+    for (const [key, bucket] of this.buckets) {
+      if (bucket.windowStart < oldestStart) {
+        oldestStart = bucket.windowStart
+        oldestKey = key
+      }
+    }
+    if (oldestKey !== undefined) this.buckets.delete(oldestKey)
   }
 
   consume(key: string, now: number): RateLimitResult {
     const bucket = this.buckets.get(key)
     if (!bucket || now < bucket.windowStart || now >= bucket.windowStart + this.windowMs) {
+      const hadBucket = bucket !== undefined
+      if (!hadBucket) this.makeRoom(now)
       this.buckets.set(key, { windowStart: now, count: 1 })
       return { allowed: true, remaining: this.limit - 1, retryAfterSec: 0 }
     }
@@ -115,10 +145,15 @@ export class FixedWindowRateLimiter {
     this.buckets.clear()
   }
 
-  /** 清掉已过窗口的 key（长期运行防内存增长）。 */
-  prune(now: number): void {
+  /** 清掉已过窗口的 key（长期运行防内存增长）；返回删除数量。 */
+  prune(now: number): number {
+    let removed = 0
     for (const [key, bucket] of this.buckets) {
-      if (now >= bucket.windowStart + this.windowMs) this.buckets.delete(key)
+      if (now >= bucket.windowStart + this.windowMs) {
+        this.buckets.delete(key)
+        removed += 1
+      }
     }
+    return removed
   }
 }

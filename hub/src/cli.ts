@@ -14,6 +14,7 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { startHubServer, type HubServer } from './server'
+import { INVITE_SWEEP_INTERVAL_MS } from './store'
 import { HUB_SERVER_VERSION } from './version'
 
 export const CLI_USAGE = `bz-sync-hub ${HUB_SERVER_VERSION}
@@ -168,6 +169,11 @@ export interface CliResult {
   server?: HubServer
 }
 
+/** 仅供测试/嵌入方覆盖周期 sweep 间隔；生产 CLI（main）不传，使用 INVITE_SWEEP_INTERVAL_MS（60s）。 */
+export interface RunCliOptions {
+  sweepIntervalMs?: number
+}
+
 /**
  * 解析并（在需要时）启动服务；不安装信号处理器、不调用 process.exit。
  * 成功启动时返回 `{code:0, server}`（由调用方关闭）；只打印监听地址与（仅首启自动生成时）管理员令牌一次。
@@ -176,6 +182,7 @@ export async function runCli(
   argv: string[],
   env: Record<string, string | undefined>,
   io: CliIo,
+  overrides: RunCliOptions = {},
 ): Promise<CliResult> {
   try {
     const parsed = parseCliArgs(argv, env)
@@ -202,6 +209,8 @@ export async function runCli(
       adminToken: serve.adminToken,
       defaultQuotaBytes: serve.defaultQuotaBytes,
       trustProxy: serve.trustProxy,
+      // M-1：CLI 真实启用周期 sweep（邀请 secret 擦除 + 上传会话清理/GC + 限速器 prune）；默认 60s。
+      sweepIntervalMs: overrides.sweepIntervalMs ?? INVITE_SWEEP_INTERVAL_MS,
       // 结构化单行日志：仅方法/路由模板/状态/耗时/remote/前 8 位前缀；不含 header/body/query/token/secret。
       logger: (entry) => io.stdout(`${JSON.stringify(entry)}\n`),
     })

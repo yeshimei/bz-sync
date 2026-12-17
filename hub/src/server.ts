@@ -290,6 +290,18 @@ class FixedWindowByteLimiter {
     bucket.used += bytes
     return { allowed: true, retryAfterSec: 0 }
   }
+
+  /** 周期清理已过窗口的上传字节桶（与 invite/enroll 限速器同 timer）。 */
+  prune(now: number): number {
+    let removed = 0
+    for (const [key, bucket] of this.buckets) {
+      if (now >= bucket.windowStart + this.windowMs) {
+        this.buckets.delete(key)
+        removed += 1
+      }
+    }
+    return removed
+  }
 }
 
 function assertVaultId(vaultId: unknown): asserts vaultId is string {
@@ -1110,6 +1122,11 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   const sweepIntervalMs = options.sweepIntervalMs ?? INVITE_SWEEP_INTERVAL_MS
   if (sweepIntervalMs > 0) {
     sweepTimer = setInterval(() => {
+      const at = now()
+      // M-3：限速桶有界——周期清掉已过窗口的桶（不误删活跃桶；容量上限见 FixedWindowRateLimiter）。
+      inviteLimiter.prune(at)
+      enrollLimiter.prune(at)
+      uploadLimiter.prune(at)
       void Promise.all([store.sweepExpiredSecrets(), store.sweepStorage()]).catch(() => undefined)
     }, sweepIntervalMs)
     sweepTimer.unref?.()

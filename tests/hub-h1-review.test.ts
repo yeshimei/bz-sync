@@ -4,7 +4,8 @@ import * as path from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { isValidDeviceId } from '../hub/src/auth'
+import { FixedWindowRateLimiter, isValidDeviceId } from '../hub/src/auth'
+import { runCli } from '../hub/src/cli'
 import { HubStore } from '../hub/src/store'
 import {
   startHubServer,
@@ -117,6 +118,68 @@ async function status(h: HubHandle, vaultId: string) {
 async function invite(h: HubHandle, token: string) {
   return call(h, 'POST', '/bz/v1/invites', { token, body: { ttlSec: 60 } })
 }
+
+describe('H1 review M-1/M-3: CLI periodic sweep and bounded rate limiters', () => {
+  it('runCli enables the real periodic invite-secret sweep (short interval override, no HTTP request after invite)', async () => {
+    const dir = await tempDir()
+    const out: string[] = []
+    const err: string[] = []
+    const result = await runCli(
+      ['serve', '--data', dir, '--port', '0', '--host', '127.0.0.1'],
+      { BZ_HUB_ADMIN_TOKEN: ADMIN },
+      { stdout: (t) => out.push(t), stderr: (t) => err.push(t) },
+      { sweepIntervalMs: 20 },
+    )
+    expect(result.code, err.join('')).toBe(0)
+    const hub = result.server!
+    running.push(hub)
+    const h: HubHandle = { hub, baseUrl: hub.baseUrl, dataDir: dir, logs: [] }
+    const { vaultId, token } = await createVault(h)
+    const inv = await call(h, 'POST', '/bz/v1/invites', { token, body: { ttlSec: 1 } })
+    expect(inv.status).toBe(201)
+    const inviteId = inv.json.inviteId as string
+    const vaultFile = path.join(dir, 'vaults', vaultId, 'vault.json')
+    const hasSecret = async (): Promise<boolean> => {
+      const vault = JSON.parse(await fsp.readFile(vaultFile, 'utf8')) as {
+        invites?: Record<string, { secret?: string }>
+      }
+      return typeof vault.invites?.[inviteId]?.secret === 'string'
+    }
+    expect(await hasSecret()).toBe(true)
+    // Poll the file directly — no HTTP call after invite creation, so only the CLI-enabled timer can remove secret.
+    const deadline = Date.now() + 3500
+    let stillPresent = true
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      stillPresent = await hasSecret()
+      if (!stillPresent) break
+    }
+    expect(stillPresent).toBe(false)
+    expect(out.join('')).toContain('listening on')
+    expect(err.join('')).toBe('')
+  }, 10_000)
+
+  it('prunes expired buckets, keeps active ones, and enforces a bucket cap', () => {
+    const limiter = new FixedWindowRateLimiter(2, 1_000, 2)
+    expect(limiter.consume('old', 0).allowed).toBe(true)
+    expect(limiter.consume('live', 900).allowed).toBe(true)
+    expect(limiter.size).toBe(2)
+    expect(limiter.prune(500)).toBe(0)
+    expect(limiter.size).toBe(2)
+    // At 1000 the old bucket is expired; the live bucket (windowStart 900) must stay.
+    expect(limiter.prune(1_000)).toBe(1)
+    expect(limiter.size).toBe(1)
+    expect(limiter.consume('live', 1_001).allowed).toBe(true)
+    expect(limiter.consume('live', 1_002).allowed).toBe(false)
+    // Cap: adding new keys at the cap evicts the oldest bucket and never grows past maxBuckets.
+    expect(limiter.consume('new-a', 1_001).allowed).toBe(true)
+    expect(limiter.consume('new-b', 1_002).allowed).toBe(true)
+    expect(limiter.size).toBe(2)
+    expect(limiter.prune(5_000)).toBe(2)
+    expect(limiter.size).toBe(0)
+    expect(() => new FixedWindowRateLimiter(1, 1_000, 0)).toThrow('bad-rate-buckets')
+  })
+})
 
 describe('H1 review M-2: prototype-polluting ids and own-property safety', () => {
   it('rejects reserved object names and dot segments in isValidDeviceId', () => {
