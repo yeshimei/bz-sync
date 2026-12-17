@@ -26,6 +26,7 @@ import type { Platform } from '../../src/core/types'
 import {
   hashToken,
   isPlatform,
+  isReservedKey,
   isValidAdminToken,
   isValidDeviceId,
   timingSafeHexEqual,
@@ -268,7 +269,7 @@ function parseVaultRecord(raw: unknown, expectedVaultId: string): VaultRecord {
   }
   if (!isRecord(raw.invites)) return bad('bad invites')
   for (const [inviteId, value] of Object.entries(raw.invites)) {
-    if (!isHubInviteId(inviteId)) return bad('bad invite key')
+    if (!isHubInviteId(inviteId) || isReservedKey(inviteId)) return bad('bad invite key')
     if (!isRecord(value)) return bad('bad invite record')
     if (value.inviteId !== inviteId) return bad('inviteId mismatch')
     if (value.secret !== undefined) {

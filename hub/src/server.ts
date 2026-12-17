@@ -25,6 +25,7 @@ import {
   generateToken,
   hashToken,
   isPlatform,
+  isReservedKey,
   isValidDeviceId,
   sha256Hex,
   timingSafeUtf8Equal,
@@ -453,7 +454,8 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     const at = now()
     await store.mutateVault(vaultId, (draft) => {
       purgeInviteSecrets(draft, at)
-      const existing = draft.devices[deviceId]
+      // own-property 防御（不只靠 isValidDeviceId 拒绝保留键）：继承属性不能当设备记录。
+      const existing = Object.hasOwn(draft.devices, deviceId) ? draft.devices[deviceId] : undefined
       if (existing) {
         // 管理员强制再入网/恢复：旧 token 立即作废，清吊销，cursor 归零（保守的 GC 语义）。
         existing.tokenHash = tokenHash
@@ -473,11 +475,17 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     const vaultId = params.vaultId ?? ''
     const deviceId = params.deviceId ?? ''
     assertVaultId(vaultId)
-    if (!isValidDeviceId(deviceId)) throw new HttpError(400, 'bad-request', 'invalid deviceId')
+    if (!isValidDeviceId(deviceId)) {
+      // 保留键名按「设备不存在」处理（404），不写入任何对象、不触发 200；其余非法格式仍 400。
+      if (isReservedKey(deviceId) || deviceId === '.' || deviceId === '..') {
+        throw new HttpError(404, 'not-found', 'device not found')
+      }
+      throw new HttpError(400, 'bad-request', 'invalid deviceId')
+    }
     const at = now()
     await store.mutateVault(vaultId, (draft) => {
       purgeInviteSecrets(draft, at)
-      const device = draft.devices[deviceId]
+      const device = Object.hasOwn(draft.devices, deviceId) ? draft.devices[deviceId] : undefined
       if (!device) throw new HttpError(404, 'not-found', 'device not found')
       // 幂等：已吊销保留原 revokedAt。
       if (device.revokedAt === undefined) device.revokedAt = at
@@ -575,7 +583,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     if (body.maxUses !== undefined && body.maxUses !== 1) {
       throw new HttpError(400, 'bad-request', 'maxUses must be 1')
     }
-    const inviteId = randomBytes(16).toString('base64url')
+    let inviteId = randomBytes(16).toString('base64url')
     const secret = generateToken()
     const at = now()
     const expiresAt = at + ttlSec * 1000
@@ -584,6 +592,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
       const device = Object.values(draft.devices).find((d) => d.tokenHash === attempt.tokenHash)
       if (!device) throw new HttpError(401, 'unauthorized')
       if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
+      while (Object.hasOwn(draft.invites, inviteId)) inviteId = randomBytes(16).toString('base64url')
       draft.invites[inviteId] = {
         inviteId,
         secret,
@@ -615,7 +624,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     if (typeof vaultId !== 'string' || !isHubVaultId(vaultId)) {
       throw new HttpError(400, 'bad-request', 'invalid vaultId')
     }
-    if (typeof inviteId !== 'string' || !isHubInviteId(inviteId)) {
+    if (typeof inviteId !== 'string' || !isHubInviteId(inviteId) || isReservedKey(inviteId)) {
       throw new HttpError(400, 'bad-request', 'invalid inviteId')
     }
     if (!isValidDeviceId(deviceId) || !isPlatform(platform)) {
@@ -632,7 +641,8 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     try {
       outcome = await store.mutateVault(vaultId, async (draft): Promise<EnrollOutcome> => {
         purgeInviteSecrets(draft, at)
-        const invite = draft.invites[inviteId]
+        // own-property：绝不把 Object.prototype 的继承属性当成邀请记录。
+        const invite = Object.hasOwn(draft.invites, inviteId) ? draft.invites[inviteId] : undefined
         // 不存在 invite / 错 vault → 统一 invite-invalid，避免 vault/invite 枚举 oracle。
         if (!invite) return { kind: 'error', status: 403, code: 'invite-invalid' }
         if (invite.usedAt !== undefined) return { kind: 'error', status: 403, code: 'invite-used' }
@@ -647,7 +657,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
           return { kind: 'error', status: 403, code: 'invite-invalid' }
         }
         // 只有出示正确证明后才透露 device 已存在（避免无证明枚举设备 id）。
-        if (draft.devices[deviceId]) return { kind: 'error', status: 409, code: 'device-exists' }
+        if (Object.hasOwn(draft.devices, deviceId)) return { kind: 'error', status: 409, code: 'device-exists' }
         const deviceToken = generateToken()
         invite.usedAt = at
         invite.usedBy = deviceId

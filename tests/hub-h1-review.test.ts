@@ -1,0 +1,240 @@
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { isValidDeviceId } from '../hub/src/auth'
+import { HubStore } from '../hub/src/store'
+import {
+  startHubServer,
+  type HubLoggerEntry,
+  type HubServer,
+  type HubServerOptions,
+} from '../hub/src/server'
+
+const ADMIN = 'H1-review-admin-token-0123456789-abcdef'
+const running: Array<{ close: () => Promise<void> }> = []
+const dirs: string[] = []
+
+afterEach(async () => {
+  for (const item of running.splice(0)) await item.close().catch(() => undefined)
+  for (const dir of dirs.splice(0)) {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+async function tempDir(): Promise<string> {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'bz-hub-h1-review-'))
+  dirs.push(dir)
+  return dir
+}
+
+interface HubHandle {
+  hub: HubServer
+  baseUrl: string
+  dataDir: string
+  logs: HubLoggerEntry[]
+}
+
+async function startHub(
+  extra: Partial<HubServerOptions> = {},
+  dataDir?: string,
+): Promise<HubHandle> {
+  const dir = dataDir ?? (await tempDir())
+  const logs: HubLoggerEntry[] = []
+  const hub = await startHubServer({
+    dataDir: dir,
+    port: 0,
+    host: '127.0.0.1',
+    adminToken: ADMIN,
+    logger: (entry) => logs.push(entry),
+    sweepIntervalMs: 0,
+    ...extra,
+  })
+  running.push(hub)
+  return { hub, baseUrl: hub.baseUrl, dataDir: dir, logs }
+}
+
+async function call(
+  h: HubHandle | string,
+  method: string,
+  pathname: string,
+  opts: { admin?: boolean; token?: string; body?: unknown } = {},
+): Promise<{ status: number; json: any }> {
+  const base = typeof h === 'string' ? h : h.baseUrl
+  const headers: Record<string, string> = {}
+  if (opts.admin) headers.authorization = `Bearer ${ADMIN}`
+  else if (opts.token !== undefined) headers.authorization = `Bearer ${opts.token}`
+  let body: string | undefined
+  if (opts.body !== undefined) {
+    body = JSON.stringify(opts.body)
+    headers['content-type'] = 'application/json'
+  }
+  const res = await fetch(`${base}${pathname}`, { method, headers, body })
+  const text = await res.text()
+  let json: unknown
+  try {
+    json = JSON.parse(text)
+  } catch {
+    json = undefined
+  }
+  return { status: res.status, json }
+}
+
+async function createVault(
+  h: HubHandle,
+  deviceId = 'owner',
+): Promise<{ vaultId: string; token: string }> {
+  const vaultId = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url')
+  const res = await call(h, 'POST', '/bz/v1/admin/vaults', {
+    admin: true,
+    body: { vaultId, device: { deviceId, platform: 'desktop' } },
+  })
+  expect(res.status).toBe(201)
+  return { vaultId, token: res.json.deviceToken as string }
+}
+
+async function register(
+  h: HubHandle,
+  vaultId: string,
+  deviceId: unknown,
+): Promise<{ status: number; json: any }> {
+  return call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+    admin: true,
+    body: { deviceId, platform: 'desktop' },
+  })
+}
+
+async function revoke(h: HubHandle, vaultId: string, deviceId: string) {
+  return call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/${deviceId}/revoke`, { admin: true })
+}
+
+async function status(h: HubHandle, vaultId: string) {
+  return call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+}
+
+async function invite(h: HubHandle, token: string) {
+  return call(h, 'POST', '/bz/v1/invites', { token, body: { ttlSec: 60 } })
+}
+
+describe('H1 review M-2: prototype-polluting ids and own-property safety', () => {
+  it('rejects reserved object names and dot segments in isValidDeviceId', () => {
+    for (const bad of [
+      '__proto__',
+      'constructor',
+      'prototype',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      'isPrototypeOf',
+      'propertyIsEnumerable',
+      'toLocaleString',
+      '__defineGetter__',
+      '__defineSetter__',
+      '__lookupGetter__',
+      '__lookupSetter__',
+      '.',
+      '..',
+    ]) {
+      expect(isValidDeviceId(bad)).toBe(false)
+    }
+    expect(isValidDeviceId('owner')).toBe(true)
+    expect(isValidDeviceId('dev-1.a_b:c')).toBe(true)
+  })
+
+  it('rejects reserved ids on admin register/revoke/enroll and keeps other devices working and prototype clean', async () => {
+    const h = await startHub()
+    const { vaultId, token: ownerToken } = await createVault(h)
+    const normal = await register(h, vaultId, 'normal-device')
+    expect(normal.status).toBe(200)
+    const normalToken = normal.json.deviceToken as string
+    expect((await status(h, vaultId)).json.devices).toHaveLength(2)
+
+    for (const bad of ['__proto__', 'constructor', 'prototype', 'toString', 'hasOwnProperty', '.', '..']) {
+      const res = await register(h, vaultId, bad)
+      expect(res.status).toBe(400)
+      expect(res.json.error.code).toBe('bad-request')
+    }
+    // Valid in shape but reserved → treated as an absent device on revoke (404, not 200).
+    for (const bad of ['__proto__', 'constructor', 'prototype', 'toString']) {
+      const res = await revoke(h, vaultId, bad)
+      expect(res.status).toBe(404)
+      expect(res.json.error.code).toBe('not-found')
+    }
+
+    const st = await status(h, vaultId)
+    expect(st.json.devices.map((d: { deviceId: string }) => d.deviceId).sort()).toEqual([
+      'normal-device',
+      'owner',
+    ])
+    expect(st.json.devices.every((d: { revoked: boolean }) => d.revoked === false)).toBe(true)
+    // Other devices still work after the malicious attempts.
+    expect((await invite(h, ownerToken)).status).toBe(201)
+    expect((await invite(h, normalToken)).status).toBe(201)
+
+    // Bad deviceId / reserved inviteId on public enroll → 400, nothing changed.
+    for (const bad of ['__proto__', 'constructor', 'toString']) {
+      const badEnroll = await call(h, 'POST', '/bz/v1/enroll', {
+        body: {
+          vaultId,
+          inviteId: 'A'.repeat(22),
+          deviceId: bad,
+          platform: 'desktop',
+          proof: 'A'.repeat(43),
+        },
+      })
+      expect(badEnroll.status).toBe(400)
+      expect(badEnroll.json.error.code).toBe('bad-request')
+    }
+    for (const badInviteId of ['__proto__', 'constructor', 'toString', '..']) {
+      const badEnroll = await call(h, 'POST', '/bz/v1/enroll', {
+        body: {
+          vaultId,
+          inviteId: badInviteId,
+          deviceId: 'new-device',
+          platform: 'desktop',
+          proof: 'A'.repeat(43),
+        },
+      })
+      expect(badEnroll.status).toBe(400)
+      expect(badEnroll.json.error.code).toBe('bad-request')
+    }
+    expect((await register(h, '__proto__', 'x')).status).toBe(400)
+    expect((await call(h, 'POST', '/bz/v1/admin/vaults', {
+      admin: true,
+      body: { vaultId: '__proto__', device: { deviceId: 'owner', platform: 'desktop' } },
+    })).status).toBe(400)
+    expect((await status(h, vaultId)).json.devices).toHaveLength(2)
+
+    const proto = Object.prototype as unknown as Record<string, unknown>
+    expect(proto.revokedAt).toBeUndefined()
+    expect(proto.tokenHash).toBeUndefined()
+    expect(proto.deviceId).toBeUndefined()
+    expect(proto.platform).toBeUndefined()
+    expect(proto.cursor).toBeUndefined()
+    expect(proto.lastSeenAt).toBeUndefined()
+    expect(({} as Record<string, unknown>).revokedAt).toBeUndefined()
+  })
+
+  it('fails closed when an existing vault.json contains a reserved device key', async () => {
+    const h = await startHub()
+    const { vaultId } = await createVault(h)
+    await h.hub.close()
+    const file = path.join(h.dataDir, 'vaults', vaultId, 'vault.json')
+    const text = await fsp.readFile(file, 'utf8')
+    const polluted = text.replace(
+      '"devices": {',
+      '"devices": {"__proto__":{"deviceId":"__proto__","tokenHash":"' +
+        'a'.repeat(64) +
+        '","platform":"desktop","createdAt":1,"lastSeenAt":0,"cursor":0},',
+    )
+    expect(polluted).not.toBe(text)
+    await fsp.writeFile(file, polluted, 'utf8')
+    await expect(HubStore.open({ dataDir: h.dataDir, adminToken: ADMIN })).rejects.toThrow()
+    const proto = Object.prototype as unknown as Record<string, unknown>
+    expect(proto.revokedAt).toBeUndefined()
+    expect(proto.tokenHash).toBeUndefined()
+    expect(proto.deviceId).toBeUndefined()
+  })
+})

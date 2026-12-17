@@ -45,8 +45,27 @@ export function isValidAdminToken(token: unknown): token is string {
   )
 }
 
+/** 危险的对象键名（`Object.prototype` 自带属性 + `__proto__`/`prototype`/`constructor`）：不能当设备 id / 邀请 id / 映射键。 */
+const RESERVED_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  ...Object.getOwnPropertyNames(Object.prototype),
+  '__proto__',
+  'prototype',
+  'constructor',
+])
+
+/** 供输入校验与 own-property 防御用：保留键名显式拒绝，不依赖调用方是否用 Map/null-prototype。 */
+export function isReservedKey(value: string): boolean {
+  return RESERVED_OBJECT_KEYS.has(value)
+}
+
 export function isValidDeviceId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value)
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z0-9_.:-]{1,128}$/.test(value) &&
+    value !== '.' &&
+    value !== '..' &&
+    !isReservedKey(value)
+  )
 }
 
 export function isPlatform(value: unknown): value is Platform {
