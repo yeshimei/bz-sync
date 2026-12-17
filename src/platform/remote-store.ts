@@ -21,6 +21,7 @@ export interface RemoteObject {
 
 export interface RemoteStore {
   readonly kind: RemoteStoreKind
+  /** 实现失败时抛 RemoteError（见下方错误码/分类）；404 语义按各方法说明映射为 null/成功 */
   /**
    * 递归列出前缀下的全部对象（不含目录占位），按 key 的码点字典序升序；空结果 []。
    * prefix 是半开前缀：返回 key.startsWith(prefix) 的对象。prefix 为空字符串 = 整个存储根。
@@ -246,6 +247,8 @@ export function httpStatusError(
   if (opts.write && (status === 403 || status === 405 || status === 409 || status === 507)) {
     return new RemoteError('not-writable', `http-${status}`, { status })
   }
+  // 501 Not Implemented 不会自愈（例如服务器不支持 HEAD）：不按 5xx 重试，调用方可据此换用别的动词。
+  if (status === 501) return new RemoteError('http-501', 'http-501', { status })
   if (status >= 500) return new RemoteError('server-error', `http-${status}`, { status })
   if (status === 403) return new RemoteError('forbidden', 'http-403', { status })
   if (status === 404) return new RemoteError('not-found', 'http-404', { status })

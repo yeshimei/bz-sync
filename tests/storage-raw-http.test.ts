@@ -97,6 +97,9 @@ describe('HTTP 状态与传输错误分类', () => {
       expect(err.code).toBe('server-error')
       expect(isRetryableRemoteError(err)).toBe(true)
     }
+    const notImplemented = httpStatusError(501, {})!
+    expect(notImplemented.code).toBe('http-501')
+    expect(isRetryableRemoteError(notImplemented)).toBe(false)
   })
 
   it('传输异常按 timeout / tls / network 分类；已分类的原样返回', () => {

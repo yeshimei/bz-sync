@@ -310,6 +310,18 @@ describe('WebdavStore 对象原语', () => {
     expect(dav.calls.map((call) => call.method)).toEqual(['HEAD', 'PROPFIND'])
     expect(headerOf(dav.calls[1]!.headers, 'depth')).toBe('0')
   })
+
+  it('HEAD 501 同样退回 PROPFIND Depth 0，且不把 501 当 5xx 重试', async () => {
+    const dav = new MemoryDav()
+    dav.seedFile('obj.txt', '12345')
+    dav.faults.push({ method: 'HEAD', urlEndsWith: '/obj.txt', status: 501, remaining: 1 })
+    const sleeps: number[] = []
+    const store = makeStore(dav, { retry: { retries: 2, jitter: () => 0.5, sleep: async (ms) => { sleeps.push(ms) } } })
+    const meta = await store.head('obj.txt')
+    expect(meta?.size).toBe(5)
+    expect(dav.calls.map((call) => call.method)).toEqual(['HEAD', 'PROPFIND'])
+    expect(sleeps).toEqual([])
+  })
 })
 
 describe('WebdavStore.list（递归、前缀、排序与剪枝）', () => {
