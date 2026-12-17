@@ -380,7 +380,7 @@ export class StorageSpaceModal extends Modal {
 
     // 设备列表 + 被拒的回退
     if (status && status.devices.length > 0) {
-      const box = makeCard(el, 'bz-sync-peer-setting')
+      const box = makeCard(el, 'bz-sync-space-card')
       box.createDiv({ text: t('storage.space.devices'), cls: 'bz-sync-section-title' })
       for (const device of status.devices) {
         const row = box.createDiv('bz-sync-peer-main')
@@ -439,42 +439,29 @@ export class StorageSpaceModal extends Modal {
         this.host.notify(t('storage.space.copied'))
       }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
     } else {
-      const card = makeCard(el, 'bz-sync-peer-setting')
+      const card = makeCard(el, 'bz-sync-space-card')
       card.createDiv({ text: t('storage.space.createDesc'), cls: 'bz-sync-muted bz-sync-note' })
       const createBtn = makeButton(card, this.busy ? t('storage.syncing') : t('storage.space.create'), () => void this.createSpace(), 'bz-sync-btn bz-sync-btn-primary')
       createBtn.disabled = this.busy
     }
 
-    // 加入/更换空间
-    const joinCard = makeCard(el, 'bz-sync-peer-setting')
+    // 加入/更换空间：独立纵向卡片（不要用横向的 bz-sync-peer-setting，预览态会被挤成多列）
+    const joinCard = makeCard(el, 'bz-sync-space-card')
     joinCard.createDiv({
       text: cfg.spaceCode ? t('storage.space.replace') : t('storage.space.join'),
       cls: 'bz-sync-section-title',
     })
     joinCard.createDiv({ text: t('storage.space.joinDesc'), cls: 'bz-sync-muted bz-sync-note' })
-    new Setting(joinCard)
-      .setName(t('storage.space.code'))
-      .addText((text) => {
-        text.setValue(this.joinInput)
-        text.inputEl.placeholder = t('storage.space.joinPlaceholder')
-        text.onChange((value) => {
-          this.joinInput = value
-        })
-      })
-    const joinActions = joinCard.createDiv('bz-sync-actions')
-    const previewBtn = makeButton(
-      joinActions,
-      this.busy ? t('storage.space.previewing') : t('storage.space.preview'),
-      () => void this.runPreview(),
-      'bz-sync-btn bz-sync-btn-ghost',
-    )
-    previewBtn.disabled = this.busy
     if (this.preview?.ok) {
+      // 预览后不再用长明文输入框撑布局：显示掩码码（与创建空间一致的掩码）与确认/更改按钮
+      joinCard.createDiv({ text: t('storage.space.code'), cls: 'bz-sync-section-title' })
+      joinCard.createDiv({ text: maskSpaceCode(this.joinInput), cls: 'bz-sync-code bz-sync-space-code' })
       joinCard.createDiv({
         text: t('storage.space.previewSummary', { devices: this.preview.devices ?? 0, files: this.preview.files ?? 0 }),
         cls: 'bz-sync-muted',
       })
       joinCard.createDiv({ text: t('storage.space.previewHint'), cls: 'bz-sync-muted bz-sync-note' })
+      const joinActions = joinCard.createDiv('bz-sync-actions')
       const confirmBtn = makeButton(
         joinActions,
         this.busy ? t('storage.space.joining') : t('storage.space.confirmJoin'),
@@ -482,6 +469,36 @@ export class StorageSpaceModal extends Modal {
         'bz-sync-btn bz-sync-btn-primary',
       )
       confirmBtn.disabled = this.busy
+      const changeBtn = makeButton(
+        joinActions,
+        t('storage.space.changeCode'),
+        () => {
+          this.preview = null
+          this.error = ''
+          this.render()
+        },
+        'bz-sync-btn bz-sync-btn-ghost',
+      )
+      changeBtn.disabled = this.busy
+    } else {
+      new Setting(joinCard)
+        .setName(t('storage.space.code'))
+        .addText((text) => {
+          text.setValue(this.joinInput)
+          text.inputEl.placeholder = t('storage.space.joinPlaceholder')
+          text.inputEl.addClass('bz-sync-space-join-input')
+          text.onChange((value) => {
+            this.joinInput = value
+          })
+        })
+      const joinActions = joinCard.createDiv('bz-sync-actions')
+      const previewBtn = makeButton(
+        joinActions,
+        this.busy ? t('storage.space.previewing') : t('storage.space.preview'),
+        () => void this.runPreview(),
+        'bz-sync-btn bz-sync-btn-ghost',
+      )
+      previewBtn.disabled = this.busy
     }
     if (this.error) el.createDiv({ text: this.error, cls: 'bz-sync-error' })
 

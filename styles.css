@@ -34,6 +34,7 @@
 
 .bz-sync-modal .modal-content {
   padding-top: 4px;
+  overflow-y: auto;
 }
 
 .bz-sync-title {
@@ -358,6 +359,41 @@
   overflow-wrap: anywhere;
   word-break: break-all;
   user-select: all;
+}
+
+/* 直连存储·空间弹层：纵向卡片（不复用横向的 .bz-sync-peer-setting，避免加入预览态被挤成多列） */
+.bz-sync-space-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin: 8px 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.bz-sync-space-card .setting-item {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bz-sync-space-card .setting-item-info {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.bz-sync-space-card .setting-item-control {
+  flex: 1 1 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.bz-sync-space-card .setting-item-control .bz-sync-space-join-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .bz-sync-pair-server {
