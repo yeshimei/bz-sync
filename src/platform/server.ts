@@ -164,6 +164,8 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
             send(res, 403, JSON.stringify({ ok: false, error: hello.error }))
             return
           }
+          // 旧 pair-hello 成功回退本次 begin 预占，不占长期预算也不抹掉既有 pair 失败计数；并发预占仍在 begin 生效
+          pairRateLimit.rollback(remote)
           send(res, 200, JSON.stringify(hello.value))
           return
         }
@@ -240,7 +242,12 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
             send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
             return
           }
-          lanPairing.cancel(typeof parsed.requestId === 'string' ? parsed.requestId : '')
+          // R4：HTTP cancel 与 store 结果一致；completing 返回 403 busy，missing/expired 返回对应错误，已取消/成功幂等 ok
+          const cancelled = lanPairing.cancel(typeof parsed.requestId === 'string' ? parsed.requestId : '')
+          if (!cancelled.ok) {
+            send(res, 403, JSON.stringify({ ok: false, error: cancelled.error }))
+            return
+          }
           send(res, 200, JSON.stringify({ ok: true }))
           return
         }
@@ -269,9 +276,11 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
               deviceName: deps.deviceName(),
               platform: deps.platform,
             }
+            // R1：明文包装 serverProof（authKey 绑定，不含码/authKey）+ ECDH sessionKey 封装的 PairResponse
+            const sealed = await sealValue(payload, completed.sessionKey)
             // 成功只清空当前 IP 的失败/尝试计数；请求创建预算在 pair-lan-request 中另行保留
             pairRateLimit.success(remote)
-            send(res, 200, await sealValue(payload, completed.sessionKey))
+            send(res, 200, JSON.stringify({ ok: true, serverProof: completed.serverProof, sealed }))
           } catch (error) {
             const message = error instanceof Error ? error.message : 'pair-failed'
             send(res, 403, JSON.stringify({ ok: false, error: message }))
@@ -323,6 +332,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
       sweepApiState(pending, locks, Date.now())
       pairSessions.prune()
       pairRateLimit.prune()
+      lanPollRateLimit.prune()
       replayCache.prune()
     }, 60_000)
     return {

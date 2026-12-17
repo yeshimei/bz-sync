@@ -31,6 +31,18 @@ export class PairRateLimiter {
     return true
   }
 
+  /** 释放一次 begin 预占但不抹掉已有失败计数：用于成功且不应占长期预算的操作（如旧 pair-hello）。 */
+  rollback(key: string, now = Date.now()): void {
+    const record = this.attempts.get(key)
+    if (!record) return
+    if (now >= record.resetAt) {
+      this.attempts.delete(key)
+      return
+    }
+    record.count -= 1
+    if (record.count <= 0) this.attempts.delete(key)
+  }
+
   fail(key: string, now = Date.now()): void {
     const record = this.attempts.get(key)
     if (!record || now >= record.resetAt) {

@@ -126,12 +126,14 @@ export interface ErrorResponse {
   error: string
 }
 
-/** S7 发现一键配对：请求端持确认码 + ECDH 公钥创建 pending；对端桌面用户允许后才可兑换。 */
+/**
+ * S7 发现一键配对：确认码由目标本机生成并只显示在目标桌面弹层，请求端用户读取输入；
+ * 请求体不含确认码，仅带 ECDH 公钥创建 pending，对端桌面用户允许后才可兑换。
+ */
 export interface PairLanRequest {
   op: 'pair-lan-request'
   protocol: 1
   requestId: string
-  code: string
   deviceId: string
   deviceName: string
   platform: 'desktop' | 'mobile'
@@ -154,7 +156,7 @@ export interface PairLanStatusRequest {
 
 export interface PairLanStatusResponse {
   ok: true
-  status: 'pending' | 'allowed' | 'rejected' | 'expired' | 'cancelled' | 'completed' | 'missing'
+  status: 'pending' | 'allowed' | 'completing' | 'rejected' | 'expired' | 'cancelled' | 'completed'
   expiresAt?: number
 }
 
@@ -164,6 +166,20 @@ export interface PairLanCompleteRequest {
   requestId: string
   proof: string
 }
+
+/**
+ * 新协议 complete 成功响应（domain-separated 应答方确认证明）：
+ * - serverProof：HMAC(authKey, 'bz-sync/pair-lan-server-proof/v1/' + transcript)，证明应答方持有并校验了确认码；
+ *   明文包装，不含确认码/authKey，客户端用用户输入码派生 authKey 恒定时间验证后才解密 sealed。
+ * - sealed：sealValue(PairResponse, pairSessionKey(ECDH shared, transcript))；旧 pairSessionKey 语义不变。
+ */
+export interface PairLanCompleteResponse {
+  ok: true
+  serverProof: string
+  sealed: string
+}
+
+export type PairLanCompleteReply = PairLanCompleteResponse | ErrorResponse
 
 export interface PairLanCancelRequest {
   op: 'pair-lan-cancel'

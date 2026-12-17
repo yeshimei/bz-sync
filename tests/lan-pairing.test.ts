@@ -1,11 +1,14 @@
 import http from 'node:http'
 import { describe, expect, it } from 'vitest'
 
-import { keyFromToken } from '../src/core/crypto'
+import { keyFromToken, sealValue } from '../src/core/crypto'
 import {
   createPairKeyPair,
+  derivePairSecret,
   makePairProof,
+  makePairServerProof,
   pairAuthKeyForCode,
+  pairSessionKey,
   pairTranscript,
 } from '../src/core/pair-crypto'
 import { pairWithPeerLan } from '../src/platform/lan-pair-client'
@@ -356,6 +359,13 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
       expect(requestBody.responseText).not.toContain(targetCode)
       expect(JSON.stringify(recorded.map((item) => item.body))).not.toContain(targetCode)
       expect(JSON.stringify(recorded.map((item) => item.responseText))).not.toContain(targetCode)
+      const completeResponse = recorded.find((item) => (item.body as { op?: string })?.op === 'pair-lan-complete')!
+      const completeEnvelope = JSON.parse(completeResponse.responseText) as { ok: boolean; serverProof: string; sealed: string }
+      expect(completeEnvelope.ok).toBe(true)
+      expect(completeEnvelope.serverProof.length).toBeGreaterThan(20)
+      expect(completeEnvelope.sealed.length).toBeGreaterThan(20)
+      expect('token' in completeEnvelope).toBe(false)
+      expect(completeEnvelope.serverProof).not.toBe((completeResponse.body as { proof?: string }).proof)
       expect(logs.join('\n')).not.toContain(targetCode)
       const completeBody = recorded.find((item) => (item.body as { op?: string })?.op === 'pair-lan-complete')!
       expect((completeBody.body as { proof?: string }).proof).toBeTruthy()
@@ -668,6 +678,34 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
     }
   })
 
+  it('R6: non-200 pair-lan-request best-effort cancels before surfacing the original error', async () => {
+    const ops: string[] = []
+    const fakeHttp: HttpFn = async (req) => {
+      const body = JSON.parse(req.body) as { op?: string }
+      ops.push(String(body.op))
+      if (body.op === 'hello') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, protocol: 1, deviceId: 'target', deviceName: 'Target', platform: 'desktop', hasServer: true }),
+        }
+      }
+      if (body.op === 'pair-lan-request') return { status: 500, text: JSON.stringify({ ok: false, error: 'proxy-failed' }) }
+      if (body.op === 'pair-lan-cancel') return { status: 200, text: '{"ok":true}' }
+      return { status: 404, text: '{"ok":false,"error":"unexpected"}' }
+    }
+    await expect(
+      pairWithPeerLan({
+        address: '127.0.0.1:8747',
+        http: fakeHttp,
+        deviceId: 'client',
+        deviceName: 'Client',
+        platform: 'desktop',
+        expectedDeviceId: 'target',
+      }),
+    ).rejects.toMatchObject({ code: 'proxy-failed' })
+    expect(ops).toContain('pair-lan-cancel')
+  })
+
   it('M2: after request creation any failure (including malformed request response) best-effort cancels pending', async () => {
     const ops: string[] = []
     const fakeHttp: HttpFn = async (req) => {
@@ -696,6 +734,138 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
       }),
     ).rejects.toMatchObject({ code: 'pair-failed' })
     expect(ops).toContain('pair-lan-cancel')
+  })
+
+  it('R4: HTTP pair-lan-cancel mirrors store results (ok/idempotent, missing 403, completing busy 403)', async () => {
+    const store = new LanPairingStore({ ownerDeviceId: 'server-device' })
+    const { deps } = makeServerDeps(store)
+    const server = await startSyncServer(deps as never, 0)
+    const post = (body: Record<string, unknown>) => httpFn({
+      url: `http://127.0.0.1:${server.port}/api`,
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify(body),
+    })
+    try {
+      const missing = await post({ op: 'pair-lan-cancel', protocol: 1, requestId: 'never-created' })
+      expect(missing.status).toBe(403)
+      expect(JSON.parse(missing.text)).toMatchObject({ ok: false, error: 'pair-request-missing' })
+
+      await store.request(input({ requestId: 'cancel-ok' }))
+      expect(store.allow('cancel-ok')).toEqual({ ok: true })
+      const first = await post({ op: 'pair-lan-cancel', protocol: 1, requestId: 'cancel-ok' })
+      expect(first.status).toBe(200)
+      expect(JSON.parse(first.text)).toEqual({ ok: true })
+      const second = await post({ op: 'pair-lan-cancel', protocol: 1, requestId: 'cancel-ok' })
+      expect(second.status).toBe(200)
+      expect(JSON.parse(second.text)).toEqual({ ok: true })
+      expect(store.status('cancel-ok')).toMatchObject({ ok: true, status: 'cancelled' })
+    } finally {
+      server.close()
+    }
+
+    class BusyCancelStore extends LanPairingStore {
+      override cancel(): { ok: boolean; error?: string } {
+        return { ok: false, error: 'pair-request-busy' }
+      }
+    }
+    const busyStore = new BusyCancelStore({ ownerDeviceId: 'server-device' })
+    const busyFixture = makeServerDeps(busyStore)
+    const busyServer = await startSyncServer(busyFixture.deps as never, 0)
+    try {
+      const busy = await httpFn({
+        url: `http://127.0.0.1:${busyServer.port}/api`,
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'pair-lan-cancel', protocol: 1, requestId: 'completing-request' }),
+      })
+      expect(busy.status).toBe(403)
+      expect(JSON.parse(busy.text)).toMatchObject({ ok: false, error: 'pair-request-busy' })
+    } finally {
+      busyServer.close()
+    }
+  })
+
+  it('R5: repeated successful pair-hello does not consume budget; failed pair does; concurrent pair-hello still bounded by begin', async () => {
+    const limiter = new PairRateLimiter(1, 60_000)
+    const store = new LanPairingStore({ ownerDeviceId: 'server-device' })
+    const { deps } = makeServerDeps(store, { pairRateLimit: limiter })
+    const server = await startSyncServer(deps as never, 0)
+    const post = (body: Record<string, unknown>) => httpFn({
+      url: `http://127.0.0.1:${server.port}/api`,
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify(body),
+    })
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const hello = await post({ op: 'pair-hello', protocol: 2 })
+        expect(hello.status, `pair-hello #${i}`).toBe(200)
+      }
+      // 一次失败 pair 消耗唯一预算，随后 pair-hello 被 429
+      const failedPair = await post({ op: 'pair', protocol: 2, pairId: 'no-such', proof: 'bad' })
+      expect(failedPair.status).toBe(403)
+      const blocked = await post({ op: 'pair-hello', protocol: 2 })
+      expect(blocked.status).toBe(429)
+    } finally {
+      server.close()
+    }
+
+    // 成功 pair-hello 只回退自己的预占，不抹掉既有失败计数
+    const preserveLimiter = new PairRateLimiter(2, 60_000)
+    const store3 = new LanPairingStore({ ownerDeviceId: 'server-device' })
+    const fixture3 = makeServerDeps(store3, { pairRateLimit: preserveLimiter })
+    const server3 = await startSyncServer(fixture3.deps as never, 0)
+    try {
+      const failed1 = await httpFn({
+        url: `http://127.0.0.1:${server3.port}/api`, method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'pair', protocol: 2, pairId: 'missing-1', proof: 'bad' }),
+      })
+      expect(failed1.status).toBe(403)
+      const helloOk = await httpFn({
+        url: `http://127.0.0.1:${server3.port}/api`, method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'pair-hello', protocol: 2 }),
+      })
+      expect(helloOk.status).toBe(200)
+      const failed2 = await httpFn({
+        url: `http://127.0.0.1:${server3.port}/api`, method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'pair', protocol: 2, pairId: 'missing-2', proof: 'bad' }),
+      })
+      expect(failed2.status).toBe(403)
+      // 既有 1 次失败 + 本次 1 次失败 = 2 达限；成功 pair-hello 不得把计数清零
+      const blockedAfter = await httpFn({
+        url: `http://127.0.0.1:${server3.port}/api`, method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'pair-hello', protocol: 2 }),
+      })
+      expect(blockedAfter.status).toBe(429)
+    } finally {
+      server3.close()
+    }
+
+    // 并发保护：limit=1 时两个并发 pair-hello 不能都通过 begin（首个完成前第二个被拦）
+    const concurrentLimiter = new PairRateLimiter(1, 60_000)
+    const store2 = new LanPairingStore({ ownerDeviceId: 'server-device' })
+    const fixture2 = makeServerDeps(store2, { pairRateLimit: concurrentLimiter })
+    const server2 = await startSyncServer(fixture2.deps as never, 0)
+    try {
+      const results = await Promise.all([
+        httpFn({
+          url: `http://127.0.0.1:${server2.port}/api`,
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          body: JSON.stringify({ op: 'pair-hello', protocol: 2 }),
+        }),
+        httpFn({
+          url: `http://127.0.0.1:${server2.port}/api`,
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          body: JSON.stringify({ op: 'pair-hello', protocol: 2 }),
+        }),
+      ])
+      expect(results.map((res) => res.status).sort()).toEqual([200, 429])
+    } finally {
+      server2.close()
+    }
   })
 
   it('old six-digit pair flow still works unchanged alongside new LAN flow', async () => {
@@ -754,5 +924,173 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
     } finally {
       server.close()
     }
+  })
+})
+
+describe('S7 review-2 R1/R6: responder proof binds the target confirmation code', () => {
+  type ForgeKind = 'raw-sealed' | 'missing-proof' | 'random-proof' | 'other-request' | 'other-salt' | 'client-proof-replay'
+
+  async function runFakeResponder(kind: ForgeKind): Promise<{ completeCalls: number; ops: string[]; errorCode: string }> {
+    const keys = await createPairKeyPair()
+    const userCode = '123456'
+    let requestId = ''
+    let clientPublicKey = ''
+    let completeCalls = 0
+    const ops: string[] = []
+    const salt = 'c2FsdC1zZXJ2ZXI='
+    const fakeHttp: HttpFn = async (req) => {
+      const body = JSON.parse(req.body) as { op?: string; requestId?: string; publicKey?: string; proof?: string }
+      ops.push(String(body.op))
+      if (body.op === 'hello') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, protocol: 1, deviceId: 'target', deviceName: 'Target', platform: 'desktop', hasServer: true }),
+        }
+      }
+      if (body.op === 'pair-lan-request') {
+        requestId = String(body.requestId ?? '')
+        clientPublicKey = String(body.publicKey ?? '')
+        return {
+          status: 200,
+          text: JSON.stringify({
+            ok: true,
+            requestId,
+            serverPublicKey: keys.publicKey,
+            salt,
+            expiresAt: Date.now() + 60_000,
+          }),
+        }
+      }
+      if (body.op === 'pair-lan-status') {
+        return { status: 200, text: JSON.stringify({ ok: true, status: 'allowed' }) }
+      }
+      if (body.op === 'pair-lan-cancel') return { status: 200, text: JSON.stringify({ ok: true }) }
+      if (body.op !== 'pair-lan-complete') return { status: 404, text: JSON.stringify({ ok: false, error: 'unexpected' }) }
+      completeCalls += 1
+      const transcript = pairTranscript({
+        pairId: requestId,
+        salt,
+        serverPublicKey: keys.publicKey,
+        clientPublicKey,
+        authMode: 'code',
+      })
+      const shared = await derivePairSecret(keys.privateKey, clientPublicKey)
+      const sessionKey = await pairSessionKey(shared, transcript)
+      const payload = {
+        ok: true,
+        token: 'forged-token-accepted-any-code',
+        peerId: 'target',
+        deviceId: 'target',
+        deviceName: 'Target',
+        platform: 'desktop',
+      }
+      const sealed = await sealValue(payload, sessionKey)
+      const authKey = await pairAuthKeyForCode(userCode)
+      if (kind === 'raw-sealed') return { status: 200, text: sealed }
+      if (kind === 'missing-proof') return { status: 200, text: JSON.stringify({ ok: true, sealed }) }
+      if (kind === 'random-proof') return { status: 200, text: JSON.stringify({ ok: true, serverProof: 'AAAA', sealed }) }
+      if (kind === 'client-proof-replay') {
+        return { status: 200, text: JSON.stringify({ ok: true, serverProof: String(body.proof ?? ''), sealed }) }
+      }
+      const otherTranscript =
+        kind === 'other-request'
+          ? pairTranscript({ pairId: `${requestId}-other`, salt, serverPublicKey: keys.publicKey, clientPublicKey, authMode: 'code' })
+          : pairTranscript({ pairId: requestId, salt: `${salt}-other`, serverPublicKey: keys.publicKey, clientPublicKey, authMode: 'code' })
+      const wrongProof = await makePairServerProof(authKey, otherTranscript)
+      return { status: 200, text: JSON.stringify({ ok: true, serverProof: wrongProof, sealed }) }
+    }
+    try {
+      await pairWithPeerLan({
+        address: '127.0.0.1:8747',
+        http: fakeHttp,
+        deviceId: 'client',
+        deviceName: 'Client',
+        platform: 'mobile',
+        expectedDeviceId: 'target',
+        pollIntervalMs: 1,
+        timeoutMs: 1_000,
+        requestCode: () => userCode,
+      })
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code) : ''
+      return { completeCalls, ops, errorCode: code }
+    }
+    return { completeCalls, ops, errorCode: '' }
+  }
+
+  it('rejects a forged responder that accepts any proof and returns an ECDH-only encrypted PairResponse (legacy attack)', async () => {
+    const result = await runFakeResponder('raw-sealed')
+    expect(result.errorCode).toBe('pair-server-unverified')
+    expect(result.completeCalls).toBe(1)
+    expect(result.ops).toContain('pair-lan-cancel')
+  })
+
+  it('rejects missing, arbitrary, cross-request, cross-transcript and replayed client proofs as serverProof', async () => {
+    for (const kind of ['missing-proof', 'random-proof', 'other-request', 'other-salt', 'client-proof-replay'] as ForgeKind[]) {
+      const result = await runFakeResponder(kind)
+      expect(result.errorCode, kind).toBe('pair-server-unverified')
+      expect(result.completeCalls, kind).toBe(1)
+      expect(result.ops, kind).toContain('pair-lan-cancel')
+    }
+  })
+
+  it('R6: auto-allowed fake responder with user never entering a code sends zero complete and times out/cancels', async () => {
+    let completeCalls = 0
+    const ops: string[] = []
+    const keys = await createPairKeyPair()
+    const fakeHttp: HttpFn = async (req) => {
+      const body = JSON.parse(req.body) as { op?: string; requestId?: string }
+      ops.push(String(body.op))
+      if (body.op === 'hello') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, protocol: 1, deviceId: 'target', deviceName: 'Target', platform: 'desktop', hasServer: true }),
+        }
+      }
+      if (body.op === 'pair-lan-request') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, requestId: body.requestId, serverPublicKey: keys.publicKey, salt: 'c2FsdA==', expiresAt: Date.now() + 60_000 }),
+        }
+      }
+      if (body.op === 'pair-lan-status') return { status: 200, text: JSON.stringify({ ok: true, status: 'allowed' }) }
+      if (body.op === 'pair-lan-cancel') return { status: 200, text: JSON.stringify({ ok: true }) }
+      if (body.op === 'pair-lan-complete') {
+        completeCalls += 1
+        return { status: 403, text: JSON.stringify({ ok: false, error: 'unexpected-complete' }) }
+      }
+      return { status: 404, text: JSON.stringify({ ok: false, error: 'unexpected' }) }
+    }
+    await expect(
+      pairWithPeerLan({
+        address: '127.0.0.1:8747',
+        http: fakeHttp,
+        deviceId: 'client',
+        deviceName: 'Client',
+        platform: 'mobile',
+        expectedDeviceId: 'target',
+        pollIntervalMs: 2,
+        timeoutMs: 60,
+        requestCode: () => new Promise<string>(() => {}),
+      }),
+    ).rejects.toMatchObject({ code: 'pair-timeout' })
+    expect(completeCalls).toBe(0)
+    expect(ops).toContain('pair-lan-cancel')
+
+    // allowed 但调用方没有提供任何码输入回调：pair-code-required，同样不发 complete
+    await expect(
+      pairWithPeerLan({
+        address: '127.0.0.1:8747',
+        http: fakeHttp,
+        deviceId: 'client',
+        deviceName: 'Client',
+        platform: 'mobile',
+        expectedDeviceId: 'target',
+        pollIntervalMs: 2,
+        timeoutMs: 200,
+      }),
+    ).rejects.toMatchObject({ code: 'pair-code-required' })
+    expect(completeCalls).toBe(0)
+    expect(ops.filter((op) => op === 'pair-lan-complete')).toHaveLength(0)
   })
 })
