@@ -204,6 +204,97 @@ describe('命名、路径与目录', () => {
   })
 })
 
+describe('blobIds（清单 SHA-256 → 远端 HMAC blobId 映射）', () => {
+  const BLOB_A = 'd'.repeat(64)
+  const BLOB_B = 'e'.repeat(64)
+
+  it('seal/open 往返保留映射；不传则 payload 没有该字段', async () => {
+    const manifest = baseManifest()
+    const sealed = await sealManifest({
+      spaceKey: SPACE_KEY,
+      spaceId: SPACE_ID,
+      storageDeviceId: DEVICE_ID,
+      manifest,
+      prev: '',
+      publishedAt: 1700000009999,
+      suffix: 'abcdef01',
+      blobIds: { [HASH_A]: BLOB_A, [HASH_B]: BLOB_B },
+    })
+    const opened = await openManifest({
+      spaceKey: SPACE_KEY,
+      spaceId: SPACE_ID,
+      storageDeviceId: DEVICE_ID,
+      name: sealed.name,
+      bytes: sealed.bytes,
+    })
+    expect(opened.payload.blobIds).toEqual({ [HASH_A]: BLOB_A, [HASH_B]: BLOB_B })
+    expect(opened.warnings).toEqual([])
+    // 映射在密文里：原始字节不含 sha256 / blobId 明文 hex
+    const raw = Buffer.from(sealed.bytes)
+    expect(raw.includes(Buffer.from(HASH_A))).toBe(false)
+    expect(raw.includes(Buffer.from(BLOB_A))).toBe(false)
+
+    const plain = await sealManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, manifest, prev: '' })
+    const openedPlain = await openManifest({
+      spaceKey: SPACE_KEY,
+      spaceId: SPACE_ID,
+      storageDeviceId: DEVICE_ID,
+      name: plain.name,
+      bytes: plain.bytes,
+    })
+    expect('blobIds' in openedPlain.payload).toBe(false)
+  })
+
+  it('Node 独立信封里的 blobIds 能被读取', async () => {
+    const payload = nodePayload(baseManifest(), { blobIds: { [HASH_A]: BLOB_A } })
+    const sealed = nodeSeal({ payload, rev: 7, prev: '', suffix: 'deadbeef' })
+    const opened = await openManifest({
+      spaceKey: SPACE_KEY,
+      spaceId: SPACE_ID,
+      storageDeviceId: DEVICE_ID,
+      name: sealed.name,
+      bytes: sealed.bytes,
+    })
+    expect(opened.payload.blobIds).toEqual({ [HASH_A]: BLOB_A })
+  })
+
+  it('seal 拒绝非法 blobIds（键/值非 64 hex、非对象）', async () => {
+    const input = { spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, manifest: baseManifest(), prev: '' }
+    for (const blobIds of [
+      { [HASH_A]: 'XYZ' },
+      { 'not-a-hash': BLOB_A },
+      { [HASH_A]: BLOB_A.toUpperCase() },
+      [] as unknown as Record<string, string>,
+      'nope' as unknown as Record<string, string>,
+    ]) {
+      await expect(sealManifest({ ...input, blobIds })).rejects.toMatchObject({ code: 'manifest-invalid' })
+    }
+  })
+
+  it('open 逐条丢弃坏映射并告警 manifest-entry-rejected（target=blobIds）；非对象 → manifest-invalid', async () => {
+    const payload = nodePayload(baseManifest(), {
+      blobIds: { [HASH_A]: BLOB_A, bad: BLOB_B, [HASH_B]: 'not-hex', [HASH_C]: 'F'.repeat(64) },
+    })
+    const sealed = nodeSeal({ payload, rev: 7, prev: '', suffix: '11111111' })
+    const opened = await openManifest({
+      spaceKey: SPACE_KEY,
+      spaceId: SPACE_ID,
+      storageDeviceId: DEVICE_ID,
+      name: sealed.name,
+      bytes: sealed.bytes,
+    })
+    expect(opened.payload.blobIds).toEqual({ [HASH_A]: BLOB_A })
+    const rejected = opened.warnings.filter((w) => w.target === 'blobIds')
+    expect(rejected.map((w) => w.key).sort()).toEqual(['bad', HASH_B, HASH_C].sort())
+    expect(rejected.every((w) => w.code === 'manifest-entry-rejected' && w.detail === 'bad-blob-id')).toBe(true)
+
+    const badShape = nodeSeal({ payload: nodePayload(baseManifest(), { blobIds: [] }), rev: 7, prev: '', suffix: '22222222' })
+    await expect(
+      openManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: badShape.name, bytes: badShape.bytes }),
+    ).rejects.toMatchObject({ code: 'manifest-invalid' })
+  })
+})
+
 describe('sealManifest → openManifest', () => {
   it('往返：载荷是 Manifest 全字段 + spaceId/storageDeviceId/prev/publishedAt，密文里无路径/设备名', async () => {
     const manifest = baseManifest()

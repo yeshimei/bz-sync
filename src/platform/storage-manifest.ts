@@ -60,6 +60,12 @@ export interface StorageManifestPayload extends Manifest {
   storageDeviceId: string
   prev: string
   publishedAt: number
+  /**
+   * 明文 SHA-256（Manifest.files[].hash / data 记录哈希）→ 远端对象名（HMAC blobId）。
+   * T1 的 blob 地址是带密钥的 HMAC，与引擎哈希不同；发布方把映射放在加密载荷里（AAD/密文保护），
+   * 读取方据此把清单哈希翻译成远端对象名。缺省表示没有 blob 引用（空库/只有墓碑）。
+   */
+  blobIds?: Record<string, string>
 }
 
 export type ManifestWarningCode = 'manifest-corrupt' | 'manifest-entry-rejected' | 'manifest-fork' | 'manifest-name-invalid'
@@ -71,7 +77,7 @@ export interface ManifestWarning {
   /** 底层原因（如 manifest-decrypt / bad-path） */
   detail?: string
   /** 条目级告警：被拒条目所在字段与 key */
-  target?: 'files' | 'data' | 'dataDeleted'
+  target?: 'files' | 'data' | 'dataDeleted' | 'blobIds'
   key?: string
 }
 
@@ -93,6 +99,8 @@ export interface SealManifestInput {
   publishedAt?: number
   /** 8 位 hex 后缀；缺省随机（测试用于确定同 rev 多文件） */
   suffix?: string
+  /** 可选：清单哈希 → HMAC blobId 映射；键值都必须是 64 位小写 hex，否则 seal 抛 manifest-invalid */
+  blobIds?: Record<string, string>
 }
 
 export interface OpenManifestInput {
@@ -323,6 +331,19 @@ function sanitizeEntries(
   return { files, data, dataDeleted, warnings }
 }
 
+function sanitizeBlobIds(raw: Record<string, unknown>): { blobIds: Record<string, string>; warnings: ManifestWarning[] } {
+  const blobIds: Record<string, string> = {}
+  const warnings: ManifestWarning[] = []
+  for (const [hash, blobId] of Object.entries(raw)) {
+    if (!FILE_HASH_RE.test(hash) || typeof blobId !== 'string' || !FILE_HASH_RE.test(blobId)) {
+      warnings.push({ code: 'manifest-entry-rejected', target: 'blobIds', key: hash, detail: 'bad-blob-id' })
+      continue
+    }
+    setOwn(blobIds, hash, blobId)
+  }
+  return { blobIds, warnings }
+}
+
 // ───────────────────────────── 发布 / 读取 ─────────────────────────────
 
 export async function sealManifest(input: SealManifestInput): Promise<{ name: string; bytes: Uint8Array; rev: number }> {
@@ -352,6 +373,16 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
     const first = clean.warnings[0]!
     throw invalid(`invalid entry ${first.target}:${first.key}:${first.detail}`)
   }
+  let blobIds: Record<string, string> | undefined
+  if (input.blobIds !== undefined) {
+    if (!isPlainObject(input.blobIds)) throw invalid('blobIds must be a plain object')
+    const checked = sanitizeBlobIds(input.blobIds)
+    if (checked.warnings.length > 0) {
+      const first = checked.warnings[0]!
+      throw invalid(`invalid entry ${first.target}:${first.key}:${first.detail}`)
+    }
+    if (Object.keys(checked.blobIds).length > 0) blobIds = checked.blobIds
+  }
   const suffix = input.suffix ?? randomHex(4)
   const name = formatManifestName(manifest.rev, suffix)
   const payload: StorageManifestPayload = {
@@ -368,6 +399,7 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
     storageDeviceId,
     prev,
     publishedAt,
+    ...(blobIds ? { blobIds } : {}),
   }
   const key = await hkdfSha256(spaceKey, decodeSpaceId(spaceId), utf8Encode('bz-sync/v1/manifest'))
   const subtle = subtleCrypto()
@@ -474,6 +506,14 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
     throw invalid('payload files/data/dataDeleted must be plain objects')
   }
   const clean = sanitizeEntries(p.files, p.data, p.dataDeleted)
+  let blobIds: Record<string, string> | undefined
+  const blobWarnings: ManifestWarning[] = []
+  if (p.blobIds !== undefined) {
+    if (!isPlainObject(p.blobIds)) throw invalid('payload.blobIds must be a plain object')
+    const checked = sanitizeBlobIds(p.blobIds)
+    blobWarnings.push(...checked.warnings)
+    if (Object.keys(checked.blobIds).length > 0) blobIds = checked.blobIds
+  }
   const payload: StorageManifestPayload = {
     protocol: 1,
     deviceId: storageDeviceId,
@@ -488,8 +528,9 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
     storageDeviceId,
     prev: envPrev,
     publishedAt: p.publishedAt,
+    ...(blobIds ? { blobIds } : {}),
   }
-  return { name, rev: envRev, prev: envPrev, payload, warnings: clean.warnings }
+  return { name, rev: envRev, prev: envPrev, payload, warnings: [...clean.warnings, ...blobWarnings] }
 }
 
 /**
