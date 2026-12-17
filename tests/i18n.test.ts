@@ -121,6 +121,15 @@ describe('i18n packs', () => {
     expect(en['versions.batchItemOk']).toContain('{path}')
     expect(zh['toast.undoneBatch']).toContain('{n}')
     expect(en['toast.undoneBatch']).toContain('{n}')
+    expect(zh['versions.peer.batch']).toContain('{name}')
+    expect(zh['versions.peer.batch']).toContain('批次')
+    expect(en['versions.peer.batch']).toContain('Batch')
+    expect(zh['versions.peer.batchLocal']).toBe('本机批次')
+    expect(en['versions.peer.batchLocal']).toBe('Local batch')
+    expect(zh['toast.undoFailed']).toContain('撤销失败')
+    expect(zh['toast.undoFailed']).toContain('部分应用')
+    expect(en['toast.undoFailed']).toContain('Undo failed')
+    expect(en['toast.undoFailed']).not.toBe(en['toast.undoMissing'])
   })
 
   it('S7 review H2/M2 修订：目标屏幕确认码输入/安全披露/需要确认码中英同键', () => {

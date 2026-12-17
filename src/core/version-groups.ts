@@ -76,6 +76,13 @@ export function versionPeerKey(source: VersionEntry['source'] | undefined): Vers
   }
 }
 
+/** R3：一个组内来源唯一时返回该 source（沿用现有方向文案）；push/pull/merge/delete 混合时返回 null（组头用中性文案，逐行仍按各自 source）。 */
+export function groupPeerSource(entries: VersionGroupItem[]): VersionEntry['source'] | null {
+  if (entries.length === 0) return null
+  const first = entries[0]!.version.source
+  return entries.every((entry) => entry.version.source === first) ? first : null
+}
+
 export function groupVersionEntries(
   versions: VersionEntry[],
   resolvePeerName?: (peerId: string) => string | undefined,

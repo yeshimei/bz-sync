@@ -358,7 +358,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         this.notify(this.t('toast.undoneBatch', { n: result.count }))
       }
     } catch {
-      this.notify(this.t('toast.undoMissing'))
+      // R4：空列表/无记录是 {ok:false}→undoEmpty；异常是写盘/删除/损坏 before 等执行失败，不能再误报「找不到记录」
+      this.notify(this.t('toast.undoFailed'), 7000)
     }
   }
 

@@ -2,7 +2,7 @@
 import { Modal } from 'obsidian'
 
 import type { VersionEntry } from '../core/types'
-import { groupVersionEntries, planGroupRestore, versionPeerKey } from '../core/version-groups'
+import { groupPeerSource, groupVersionEntries, planGroupRestore, versionPeerKey } from '../core/version-groups'
 import type { VersionPreview } from '../core/version-preview'
 import { formatBytes, formatDateTime, formatRelative, makeButton, makeCard, type T } from './common'
 import { ConfirmModal } from './center'
@@ -262,11 +262,13 @@ export class RestoreCenterModal extends Modal {
     for (const group of groups) {
       const card = makeCard(el, 'bz-sync-version-group')
       const head = card.createDiv('bz-sync-version-group-head')
+      const groupSource = groupPeerSource(group.entries)
+      const deviceName = group.peerName ?? group.peerId ?? t('versions.peer.remote')
       const device = group.isLocal
-        ? t('versions.peer.local')
-        : t(versionPeerKey(group.entries[0]?.version.source), {
-            name: group.peerName ?? group.peerId ?? t('versions.peer.remote'),
-          })
+        ? (groupSource ? t('versions.peer.local') : t('versions.peer.batchLocal'))
+        : groupSource
+          ? t(versionPeerKey(groupSource), { name: deviceName })
+          : t('versions.peer.batch', { name: deviceName })
       head.createDiv({ text: device, cls: 'bz-sync-version-group-device' })
       const countText = group.legacy
         ? t('versions.group.legacy', { n: group.entries.length })

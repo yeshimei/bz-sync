@@ -304,6 +304,8 @@ export const zh = {
   'versions.peer.to': '发给 {name}',
   'versions.peer.sync': '与 {name} 同步',
   'versions.peer.triggered': '由 {name} 触发',
+  'versions.peer.batch': '与 {name} 的批次',
+  'versions.peer.batchLocal': '本机批次',
   'versions.peer.remote': '对方设备',
   'versions.role.before': '变更前',
   'versions.role.after': '变更后',
@@ -345,6 +347,7 @@ export const zh = {
   'toast.undoMissing': '找不到这条撤销记录',
   'toast.undone': '已撤销：{path}',
   'toast.undoEmpty': '没有可撤销的同步改动',
+  'toast.undoFailed': '撤销失败：可能未完成或已部分应用，请检查文件与同步状态',
   'toast.undoneBatch': '已撤销 {n} 项改动',
   'toast.conflict': '{n} 处冲突待处理',
 
@@ -667,6 +670,8 @@ export const en: Record<I18nKey, string> = {
   'versions.peer.to': 'Sent to {name}',
   'versions.peer.sync': 'Synced with {name}',
   'versions.peer.triggered': 'Triggered by {name}',
+  'versions.peer.batch': 'Batch with {name}',
+  'versions.peer.batchLocal': 'Local batch',
   'versions.peer.remote': 'Other device',
   'versions.role.before': 'Before',
   'versions.role.after': 'After',
@@ -708,6 +713,7 @@ export const en: Record<I18nKey, string> = {
   'toast.undoMissing': 'Undo entry not found',
   'toast.undone': 'Undone: {path}',
   'toast.undoEmpty': 'Nothing to undo',
+  'toast.undoFailed': 'Undo failed: it may be incomplete or partially applied; check your files and sync state',
   'toast.undoneBatch': 'Undone {n} changes',
   'toast.conflict': '{n} conflicts to resolve',
 
