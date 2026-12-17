@@ -1577,3 +1577,295 @@ describe('H5 remote record collection discovery', () => {
     expect(rowOf(A.port)).toMatchObject({ amount: -200, note: 'edited by B', updatedAt: 2 })
   })
 })
+
+describe('H5 records through hub: concurrency, conflicts, undo, scale and boundaries', () => {
+  const ledger = 'bz-bill/txns/2026-12.jsonl'
+  const collection = 'bz-bill:txns/2026-12.jsonl'
+  const enc = (text: string): Uint8Array => new TextEncoder().encode(text)
+  const line = (record: Record<string, unknown>): string => `${JSON.stringify(record)}\n`
+  const rowsOf = (port: MemoryPort): Array<Record<string, any>> =>
+    port.text(ledger).trim().split('\n').map((text) => JSON.parse(text) as Record<string, any>)
+  const idsOf = (port: MemoryPort): string[] => rowsOf(port).map((row) => row.id as string)
+  const rowOf = (port: MemoryPort, id: string): Record<string, any> => rowsOf(port).find((row) => row.id === id)!
+  const openRecords = (device: Device): ReturnType<Device['engine']['listConflicts']> =>
+    device.engine.listConflicts().filter((item) => item.kind === 'record' && item.status === 'open')
+  const bootMeta = async (transport: HubPeerTransport, name: string): Promise<void> => {
+    expect((await transport.bootstrapVaultMeta({ name, createdAt: 1_800_000_000_000 })).created).toBe(true)
+  }
+
+  it('two devices adding different bill records while apart keep both records and existing rows', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    await bootMeta(aT, 'H5 concurrent add vault')
+    const t1 = { id: 't1', amount: -100, note: 'lunch', updatedAt: 1 }
+    const A = makeDevice('device-a', { [ledger]: line(t1) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    expect(idsOf(B.port)).toEqual(['t1'])
+
+    // Without syncing in between: A adds a new record and B adds a different one.
+    A.port.set(ledger, enc(line(t1) + line({ id: 't2', amount: -200, note: 'A coffee', updatedAt: 2 })))
+    B.port.set(ledger, enc(B.port.text(ledger) + line({ id: 't3', amount: -300, note: 'B taxi', updatedAt: 3 })))
+    const aPush = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aPush.ok, aPush.error).toBe(true)
+    const bSync = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bSync.ok, bSync.error).toBe(true)
+    expect(bSync.conflicts).toBe(0)
+    const aPull = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aPull.ok, aPull.error).toBe(true)
+    expect(aPull.conflicts).toBe(0)
+
+    expect(idsOf(A.port).sort()).toEqual(['t1', 't2', 't3'])
+    expect(idsOf(B.port).sort()).toEqual(['t1', 't2', 't3'])
+    expect(rowOf(A.port, 't1')).toMatchObject({ amount: -100, note: 'lunch' })
+    expect(rowOf(A.port, 't2')).toMatchObject({ amount: -200, note: 'A coffee' })
+    expect(rowOf(A.port, 't3')).toMatchObject({ amount: -300, note: 'B taxi' })
+    expect(rowOf(B.port, 't2')).toMatchObject({ amount: -200, note: 'A coffee' })
+    expect(rowOf(B.port, 't3')).toMatchObject({ amount: -300, note: 'B taxi' })
+    expect(openRecords(A)).toHaveLength(0)
+    expect(openRecords(B)).toHaveLength(0)
+  })
+
+  it('conflicts on two fields resolve independently per field and converge on both devices', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    await bootMeta(aT, 'H5 per-field resolve vault')
+    const base = { id: 't1', amount: -100, note: 'base', updatedAt: 1 }
+    const A = makeDevice('device-a', { [ledger]: line(base) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+
+    // Same updatedAt on both sides → both amount and note are real field conflicts.
+    A.port.set(ledger, enc(line({ ...base, amount: -200, note: 'A note', updatedAt: 2 })))
+    B.port.set(ledger, enc(line({ ...base, amount: -300, note: 'B note', updatedAt: 2 })))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    const first = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(first.ok, first.error).toBe(true)
+    expect(first.conflicts).toBeGreaterThan(0)
+    const conflict = openRecords(B).find((item) => item.recordId === 't1')!
+    expect(conflict).toBeTruthy()
+    expect(conflict.reason).toBe('field-conflict')
+    expect([...(conflict.fields ?? [])].sort()).toEqual(['amount', 'note'])
+
+    // 逐字段：金额取远端 A 的，备注取本地 B 的。
+    await B.engine.resolveRecordConflict(conflict.id, { amount: 'remote', note: 'local' })
+    const res = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(res.ok, res.error).toBe(true)
+    expect(res.conflicts).toBe(0)
+    expect(rowOf(B.port, 't1')).toMatchObject({ amount: -200, note: 'B note', updatedAt: 2 })
+    expect(B.engine.listConflicts().find((item) => item.id === conflict.id)?.status).toBe('resolved')
+    const aFinal = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aFinal.ok, aFinal.error).toBe(true)
+    expect(rowOf(A.port, 't1')).toMatchObject({ amount: -200, note: 'B note', updatedAt: 2 })
+    expect(openRecords(A)).toHaveLength(0)
+    expect(openRecords(B)).toHaveLength(0)
+  })
+
+  it('a deleted bill record can be re-added (undo) and the restored record propagates back', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    await bootMeta(aT, 'H5 record undo vault')
+    const t1 = { id: 't1', amount: -100, note: 'lunch', updatedAt: 1 }
+    const t2 = { id: 't2', amount: -200, note: 'coffee', updatedAt: 2 }
+    const A = makeDevice('device-a', { [ledger]: line(t1) + line(t2) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    expect(idsOf(B.port).sort()).toEqual(['t1', 't2'])
+
+    // B deletes t1 locally; the deletion propagates to A.
+    B.port.set(ledger, enc(line(t2)))
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect(idsOf(A.port)).toEqual(['t2'])
+    expect(A.state.data[collection]?.['t1']).toBeUndefined()
+
+    // A re-adds the same record id (undo) with new content; B must see it again.
+    const restored = { id: 't1', amount: -150, note: 'restored', updatedAt: 5 }
+    A.port.set(ledger, enc(A.port.text(ledger) + line(restored)))
+    const aUndo = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aUndo.ok, aUndo.error).toBe(true)
+    expect(aUndo.conflicts).toBe(0)
+    const bBack = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bBack.ok, bBack.error).toBe(true)
+    expect(bBack.conflicts).toBe(0)
+    expect(idsOf(B.port).sort()).toEqual(['t1', 't2'])
+    expect(rowOf(B.port, 't1')).toMatchObject({ amount: -150, note: 'restored', updatedAt: 5 })
+    expect(B.state.data[collection]?.['t1']).toMatch(/^[0-9a-f]{64}$/)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect(idsOf(A.port).sort()).toEqual(['t1', 't2'])
+    expect(openRecords(A)).toHaveLength(0)
+    expect(openRecords(B)).toHaveLength(0)
+  })
+
+  it('a 150-record bill collection round-trips through a paged head without loss', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl, { headLimit: 25 })
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl, { headLimit: 25 })
+    await bootMeta(aT, 'H5 large vault')
+    const rows = Array.from({ length: 150 }, (_, i) =>
+      line({ id: `r${String(i).padStart(3, '0')}`, amount: -(i + 1), note: `row ${i}`, updatedAt: i + 1 }),
+    ).join('')
+    const A = makeDevice('device-a', { [ledger]: rows })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    const aPush = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aPush.ok, aPush.error).toBe(true)
+    const bPull = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bPull.ok, bPull.error).toBe(true)
+    expect(bPull.conflicts).toBe(0)
+    expect(Object.keys(B.state.data[collection] ?? {})).toHaveLength(150)
+    expect(idsOf(B.port)).toHaveLength(150)
+    expect(rowOf(B.port, 'r000')).toMatchObject({ amount: -1, note: 'row 0' })
+    expect(rowOf(B.port, 'r149')).toMatchObject({ amount: -150, note: 'row 149' })
+
+    const aNoop = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aNoop.ok, aNoop.error).toBe(true)
+    expect(aNoop.conflicts).toBe(0)
+    const hd = await headJson(env, env.tokenA)
+    expect(hd.entries.filter((item: { deleted: boolean }) => !item.deleted).length).toBeGreaterThanOrEqual(151)
+  }, 60_000)
+
+  it('discovers fixed, dropped and reader collections under custom data roots, and safely ignores unknown keys', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    await bootMeta(aT, 'H5 discovery boundary vault')
+    const known: Array<[string, string, Record<string, unknown>]> = [
+      ['bz-bill:rules.jsonl', 'rule-1', { id: 'rule-1', name: 'dining', updatedAt: 1 }],
+      ['bz-bill:dropped/2026-11.jsonl', 'drop-1', { id: 'drop-1', note: 'bad row', updatedAt: 2 }],
+      ['bz-reader:books', 'b1', { id: 'b1', meta: { title: 'Custom Shelf' }, notes: { highlights: [], excerpts: [], bookmarks: [] }, reading: {}, updatedAt: 3 }],
+    ]
+    const ignored: Array<[string, string, Record<string, unknown>]> = [
+      ['bz-bill:raw/2026-12.jsonl', 'raw-1', { id: 'raw-1' }],
+      ['bz-bill:txns/2026-1.jsonl', 'bad-month', { id: 'bad-month' }],
+      ['bz-bill:../escape', 'escape', { id: 'escape' }],
+      ['bz-reader:other', 'other-1', { id: 'other-1' }],
+      ['bz-unknown:books', 'unknown-1', { id: 'unknown-1' }],
+    ]
+    await aT.state()
+    for (const [key, id, record] of [...known, ...ignored]) await aT.putData(key, [{ id, record }])
+    const bucket: Record<string, Record<string, string>> = {}
+    for (const [key, id, record] of [...known, ...ignored]) {
+      bucket[key] ??= {}
+      bucket[key]![id] = hashRecord(record)
+    }
+    await aT.commit({ peerId: 'device-a', files: {}, data: bucket, dataDeleted: {} })
+
+    const B = makeDevice('device-b', {
+      '.obsidian/plugins/bz-bill/data.json': JSON.stringify({ dataRoot: 'ledger-custom' }),
+      '.obsidian/plugins/bz-reader/data.json': JSON.stringify({ dataDir: 'reader-custom' }),
+    })
+    await B.engine.init()
+    const peerB = peer(env, env.tokenB)
+    const pulled = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(pulled.ok, pulled.error).toBe(true)
+    expect(pulled.conflicts).toBe(0)
+    expect(B.port.text('ledger-custom/rules.jsonl')).toContain('"name":"dining"')
+    expect(B.port.text('ledger-custom/dropped/2026-11.jsonl')).toContain('"note":"bad row"')
+    expect(B.port.text('reader-custom/bz-reader.json')).toContain('Custom Shelf')
+    expect(B.state.data['bz-bill:rules.jsonl']?.['rule-1']).toMatch(/^[0-9a-f]{64}$/)
+    expect(B.state.data['bz-bill:dropped/2026-11.jsonl']?.['drop-1']).toMatch(/^[0-9a-f]{64}$/)
+    expect(B.state.data['bz-reader:books']?.['b1']).toMatch(/^[0-9a-f]{64}$/)
+    for (const [key] of ignored) {
+      expect(B.state.data[key]).toBeUndefined()
+      expect(B.state.dataFiles[key]).toBeUndefined()
+    }
+    expect([...B.port.files.keys()].filter((path) => !path.startsWith('.obsidian/')).sort()).toEqual([
+      'ledger-custom/dropped/2026-11.jsonl',
+      'ledger-custom/rules.jsonl',
+      'reader-custom/bz-reader.json',
+    ])
+    // B's commit must leave every unknown remote entry untouched on the hub.
+    const after = await headJson(env, env.tokenA)
+    for (const [key, id] of ignored) {
+      const entryKey = await hubEntryKey(env.vk, hubRecordLogicalKey(key, id))
+      const entry = after.entries.find((item: { key: string }) => item.key === entryKey)
+      expect(entry, `${key}#${id} kept on hub`).toBeTruthy()
+      expect(entry).toMatchObject({ deleted: false })
+    }
+  })
+
+  it('reader merges concurrent edits across books, unions note arrays and keeps the newer reading progress', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    await bootMeta(aT, 'H5 reader merge vault')
+    const readerPath = 'bz-reader/storage/bz-reader.json'
+    const book = (id: string, title: string): Record<string, any> => ({
+      id,
+      meta: { title },
+      notes: { highlights: [], excerpts: [], bookmarks: [] },
+      reading: { stats: { lastReadTime: 100 }, sessions: [] },
+      updatedAt: 10,
+    })
+    const shelf = (books: Array<Record<string, any>>): string =>
+      JSON.stringify({ version: 1, schemaVersion: 4, prefs: { fontSize: 18 }, books })
+    const readBooks = (port: MemoryPort): Array<Record<string, any>> =>
+      (JSON.parse(port.text(readerPath)) as { books: Array<Record<string, any>> }).books
+    const A = makeDevice('device-a', { [readerPath]: shelf([book('b1', 'First Book'), book('b2', 'Second Book')]) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    expect(readBooks(B.port).map((item) => item.id as string).sort()).toEqual(['b1', 'b2'])
+
+    // A: bookmark + newer reading progress on b1. B: highlight + excerpt on b1 and a brand-new book b3.
+    const aBooks = readBooks(A.port)
+    const aBook = aBooks.find((item) => item.id === 'b1')!
+    aBook.notes.bookmarks = [{ id: 'bm1', createdAt: 5, label: 'A bookmark' }]
+    aBook.reading = { stats: { lastReadTime: 300 }, sessions: [] }
+    aBook.updatedAt = 20
+    A.port.set(readerPath, enc(shelf(aBooks)))
+    const bBooks = readBooks(B.port)
+    const bBook = bBooks.find((item) => item.id === 'b1')!
+    bBook.notes.highlights = [{ id: 'h9', text: 'B highlight', createdAt: 6 }]
+    bBook.notes.excerpts = [{ id: 'ex1', text: 'B excerpt', createdAt: 7 }]
+    bBook.reading = { stats: { lastReadTime: 200 }, sessions: [] }
+    bBook.updatedAt = 20
+    bBooks.push(book('b3', 'Third Book'))
+    B.port.set(readerPath, enc(shelf(bBooks)))
+
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    const bSync = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bSync.ok, bSync.error).toBe(true)
+    expect(bSync.conflicts).toBe(0)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+
+    for (const device of [A, B]) {
+      const books = readBooks(device.port)
+      expect(books.map((item) => item.id as string).sort()).toEqual(['b1', 'b2', 'b3'])
+      const b1 = books.find((item) => item.id === 'b1')!
+      expect((b1.notes.highlights as Array<{ id: string }>).map((item) => item.id)).toEqual(['h9'])
+      expect((b1.notes.excerpts as Array<{ id: string }>).map((item) => item.id)).toEqual(['ex1'])
+      expect((b1.notes.bookmarks as Array<{ id: string }>).map((item) => item.id)).toEqual(['bm1'])
+      expect(b1.reading.stats.lastReadTime).toBe(300)
+      expect(b1.updatedAt).toBe(20)
+    }
+    expect(openRecords(A)).toHaveLength(0)
+    expect(openRecords(B)).toHaveLength(0)
+  })
+})
