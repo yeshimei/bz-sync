@@ -1,6 +1,7 @@
 /** S7 发现一键配对 UI：请求端输入目标屏幕确认码/等待状态 + 对端桌面确认弹层（码由对端本机生成）。 */
 import { Modal } from 'obsidian'
 
+import { formatPairLanCode, normalizePairLanCode } from '../core/pair-crypto'
 import type { DiscoveredPeer } from '../platform/discovery'
 import type { LanPairPendingView } from '../platform/lan-pairing'
 import { makeButton, type T } from './common'
@@ -48,7 +49,7 @@ export function lanPairErrorText(t: T, error: unknown): string {
   }
 }
 
-/** 请求端：提示输入目标设备屏幕上的 6 位确认码（不在本机生成/显示码），显示等待/已允许/取消状态。 */
+/** 请求端：提示输入目标设备屏幕上的 12 位字母数字确认码（不在本机生成/显示码），显示等待/已允许/取消状态。 */
 export class LanPairModal extends Modal {
   private host: SyncHost
   private peer: DiscoveredPeer
@@ -102,12 +103,12 @@ export class LanPairModal extends Modal {
   }
 
   private submitCode(): void {
-    if (!/^\d{6}$/.test(this.codeInput)) {
+    const code = normalizePairLanCode(this.codeInput)
+    if (!code) {
       this.codeError = this.host.t('lanPair.codeInvalid')
       this.render()
       return
     }
-    const code = this.codeInput
     this.codeInput = ''
     const resolve = this.resolveCode
     this.resolveCode = null
@@ -161,14 +162,18 @@ export class LanPairModal extends Modal {
       box.createDiv({ text: t('lanPair.codePrompt'), cls: 'bz-sync-muted' })
       const input = box.createEl('input', { cls: 'bz-sync-code-input' })
       input.type = 'text'
-      input.inputMode = 'numeric'
-      input.maxLength = 6
+      // 允许 XXXX-XXXX-XXXX 分组输入（14 字符）；归一化去连字符/空白并转大写，最多 12 位有效字符
+      input.maxLength = 14
       input.autocomplete = 'off'
       input.placeholder = t('lanPair.codePlaceholder')
       input.value = this.codeInput
       input.addEventListener('input', () => {
-        this.codeInput = input.value.replace(/\D/g, '').slice(0, 6)
-        input.value = this.codeInput
+        const cleaned = input.value
+          .toUpperCase()
+          .replace(/[^0-9A-HJKMNP-TV-Z\s-]/g, '')
+          .slice(0, 14)
+        this.codeInput = cleaned
+        input.value = cleaned
         this.codeError = ''
       })
       makeButton(box, t('lanPair.codeSubmit'), () => this.submitCode(), 'bz-sync-btn bz-sync-btn-primary')
@@ -204,7 +209,7 @@ export class LanPairModal extends Modal {
   }
 }
 
-/** 对端桌面：显示请求设备名与本机生成的一次性确认码；过期/消失自动关闭并清码。 */
+/** 对端桌面：显示请求设备名与本机生成的一次性 12 位确认码（XXXX-XXXX-XXXX 分组）；过期/消失自动关闭并清码。 */
 export class LanPairConfirmModal extends Modal {
   private host: SyncHost
   private request: LanPairPendingView
@@ -271,7 +276,7 @@ export class LanPairConfirmModal extends Modal {
     el.createDiv({ text: t('lanPair.requestDesc'), cls: 'bz-sync-muted' })
     const codeBox = el.createDiv('bz-sync-pair-code')
     codeBox.createDiv({ text: t('lanPair.codeLabel'), cls: 'bz-sync-muted' })
-    codeBox.createDiv({ text: this.request.code, cls: 'bz-sync-pair-code-value' })
+    codeBox.createDiv({ text: formatPairLanCode(this.request.code), cls: 'bz-sync-pair-code-value' })
     el.createDiv({ text: t('lanPair.expiresHint'), cls: 'bz-sync-muted' })
     el.createDiv({ text: t('lanPair.securityHint'), cls: 'bz-sync-muted bz-sync-note' })
     if (this.error) el.createDiv({ text: this.error, cls: 'bz-sync-error' })

@@ -71,6 +71,30 @@ export async function pairAuthKeyForCode(code: string): Promise<Uint8Array> {
   return sha256Bytes(utf8Encode(`bz-sync/pair-code/v2/${code}`))
 }
 
+/** 新 pair-lan 协议（12 位 Crockford Base32，约 60 bit 熵）：旧 pairAuthKeyForCode 的 6 位标签/语义保持不变。 */
+export const PAIR_LAN_CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+export const PAIR_LAN_CODE_LENGTH = 12
+const PAIR_LAN_CODE_RE = /^[0-9A-HJKMNP-TV-Z]{12}$/
+
+/** 归一化用户输入：去空格/连字符、大写；必须为 12 位 Crockford Base32（无 I/L/O/U），否则返回 null。 */
+export function normalizePairLanCode(input: string): string | null {
+  const normalized = input.replace(/[-\s]/g, '').toUpperCase()
+  return PAIR_LAN_CODE_RE.test(normalized) ? normalized : null
+}
+
+/** 目标弹层/输入提示显示用分组（XXXX-XXXX-XXXX）；协议传输始终用无连字符的规范 12 位码。 */
+export function formatPairLanCode(code: string): string {
+  const normalized = normalizePairLanCode(code) ?? code.toUpperCase().replace(/[^0-9A-HJKMNP-TV-Z]/g, '').slice(0, 12)
+  return normalized.replace(/(.{4})(?=.)/g, '$1-')
+}
+
+/** 新协议独立 KDF 标签（域分离）：sha256('bz-sync/pair-lan-code/v1/' + 规范 12 位码)。 */
+export async function pairLanAuthKeyForCode(code: string): Promise<Uint8Array> {
+  const normalized = normalizePairLanCode(code)
+  if (!normalized) throw new Error('bad-pair-lan-code')
+  return sha256Bytes(utf8Encode(`bz-sync/pair-lan-code/v1/${normalized}`))
+}
+
 export async function pairAuthKeyForSecret(secret: string): Promise<Uint8Array> {
   const key = fromBase64(secret)
   if (key.length !== 32) throw new Error('bad-pair-secret')

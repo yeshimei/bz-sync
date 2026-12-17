@@ -1,19 +1,22 @@
 /**
- * 发现一键配对的请求端流程（H2 修订）：
+ * 发现一键配对的请求端流程：
  * hello 校验发现记录身份 → 生成 requestId/ECDH 密钥发起请求（请求体不含确认码）
- * → 目标设备本机生成 6 位确认码只显示在其屏幕 → 目标用户允许 + 请求端用户读取对端屏幕码并输入
- * → 用该码作 auth key 计算既有 ECDH/HMAC proof（只发送 proof，不上网确认码）→ 解密 token 并绑定校验身份。
- * 请求端不持有/不显示目标确认码原文；确认码只在本机输入内存中用于本地 HMAC 计算，不写日志/错误/存储。
+ * → 目标设备本机生成 12 位 Crockford Base32 确认码（约 60 bit 熵）只显示在其屏幕
+ * → 目标用户允许 + 请求端用户读取对端屏幕码并输入（去连字符/空白、转大写归一化）
+ * → 用新协议独立 KDF 派生 auth key，计算 ECDH/HMAC proof（只发送 proof，不上网确认码）
+ * → 恒定时间验证响应 serverProof 后才解密 token 并绑定校验身份。
+ * 请求端不持有/不显示目标确认码原文；确认码只在本机输入内存中用于本地 KDF/HMAC 计算，不写日志/错误/存储。
  */
 import { randomHex, openValue } from '../core/crypto'
-import type { PairResponse } from '../core/protocol'
+import type { PairLanCompleteReply, PairLanCompleteResponse, PairResponse } from '../core/protocol'
 import type { Platform } from '../core/types'
 import {
   createPairKeyPair,
   derivePairSecret,
   makePairProof,
   makePairServerProof,
-  pairAuthKeyForCode,
+  normalizePairLanCode,
+  pairLanAuthKeyForCode,
   verifyPairServerProof,
   pairSessionKey,
   pairTranscript,
@@ -22,7 +25,7 @@ import { SyncHttpError, helloPeer, type HttpFn } from './client'
 import { LAN_PAIR_WAIT_TIMEOUT_MS } from './lan-pairing'
 
 export interface LanPairHooks {
-  /** 请求端 UI：提示用户读取目标设备屏幕上的 6 位确认码并输入；只在本地内存返回，不随请求发送 */
+  /** 请求端 UI：提示用户读取目标设备屏幕上的 12 位确认码并输入；只在本地内存返回，不随请求发送 */
   requestCode?: (context: { expiresAt: number }) => Promise<string> | string
   onStatus?: (status: 'waiting' | 'allowed') => void
   signal?: AbortSignal
@@ -317,8 +320,9 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
 
     if (!codeState.done && !opts.requestCode) throw new SyncHttpError('pair-code-required')
     const rawCode = await waitForUserCode(codeState, deadline, now, opts.signal)
-    const code = rawCode.trim()
-    if (!/^\d{6}$/.test(code)) throw new SyncHttpError('pair-code-wrong')
+    // 归一化去连字符/空白并转大写；旧 6 位数字、含 I/L/O/U 或长度不符一律视为错码
+    const code = normalizePairLanCode(rawCode)
+    if (!code) throw new SyncHttpError('pair-code-wrong')
 
     const transcript = pairTranscript({
       pairId: requestId,
@@ -327,7 +331,7 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
       clientPublicKey: keys.publicKey,
       authMode: 'code',
     })
-    const authKey = await pairAuthKeyForCode(code)
+    const authKey = await pairLanAuthKeyForCode(code)
     const proof = await makePairProof(authKey, transcript)
     const completeRes = await postLan(opts.http, opts.address, {
       op: 'pair-lan-complete',
@@ -337,25 +341,23 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
     }, 10_000)
     if (completeRes.status !== 200) throw codeError(completeRes, 'pair-failed')
     // R1：先解析明文包装并恒定时间验证应答方 serverProof，验证通过前绝不解密/接受 token
-    let rawEnvelope: unknown
+    let reply: PairLanCompleteReply
     try {
-      rawEnvelope = JSON.parse(completeRes.text) as unknown
+      reply = JSON.parse(completeRes.text) as PairLanCompleteReply
     } catch {
       throw new SyncHttpError('pair-server-unverified')
     }
-    if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) {
-      throw new SyncHttpError('pair-server-unverified')
-    }
-    const envelope = rawEnvelope as Record<string, unknown>
     if (
-      envelope.ok !== true ||
-      typeof envelope.serverProof !== 'string' ||
-      !envelope.serverProof ||
-      typeof envelope.sealed !== 'string' ||
-      !envelope.sealed
+      !reply ||
+      reply.ok !== true ||
+      typeof reply.serverProof !== 'string' ||
+      !reply.serverProof ||
+      typeof reply.sealed !== 'string' ||
+      !reply.sealed
     ) {
       throw new SyncHttpError('pair-server-unverified')
     }
+    const envelope: PairLanCompleteResponse = reply
     const expectedServerProof = await makePairServerProof(authKey, transcript)
     if (!verifyPairServerProof(expectedServerProof, envelope.serverProof)) {
       throw new SyncHttpError('pair-server-unverified')
