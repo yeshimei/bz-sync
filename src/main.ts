@@ -20,13 +20,14 @@ import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
-import { recordPeerDiscovery } from './core/peer-address'
+import { markPeerAddressGood, peerAddressCandidates, recordPeerDiscovery } from './core/peer-address'
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
-import { testPeerConnection } from './platform/diagnose'
+import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
+import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
 import { diagnosisText } from './ui/common'
-import { allLanAddresses, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
+import { allLanAddresses, hostOfAddress, isPrivateLanIPv4, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
 import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
 import { ReplayCache } from './platform/replay-cache'
@@ -98,7 +99,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       settings: () => this.settings,
       state: this.state,
       saveState: () => this.saveState(),
-      saveSettings: () => this.saveSettings(),
+      // 引擎自己写的诊断时间戳/自愈地址按内部保存：不触发“设置变化解除停止”
+      saveSettings: () => this.saveSettings({ internal: true }),
       http: (req) => this.httpPost(req),
       isMobile: this.isMobile,
       platform: this.isMobile ? 'mobile' : 'desktop',
@@ -165,12 +167,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.settings = normalizeSettings(candidate, fallbackName)
   }
 
-  async saveSettings(): Promise<void> {
+  async saveSettings(opts: { internal?: boolean } = {}): Promise<void> {
     await this.saveData({ version: 1, settings: this.settings })
     const key = connectionSignature(this.settings)
     if (key !== this.lastConnectionKey) {
       this.lastConnectionKey = key
-      this.engine?.settingsChanged()
+      // 引擎自愈地址/内部保存只同步签名，不当作用户设置变化去清其他 peer 的退避/停止
+      if (!opts.internal) this.engine?.settingsChanged()
     }
     this.updateStatus()
   }
@@ -363,12 +366,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.t('toast.syncFailed', { e: diagnosisText(this.t, normalizeErrorCode(code)) })
   }
 
-  /** 每设备「测试连接」：hello + 带令牌 ping，按设备持久化结果，不碰同步基线。 */
+  /** 每设备「测试连接」：按 当前→上次可用→发现候补 顺序短超时预检；成功才把命中地址写为当前+lastGood。 */
   async testPeer(id: string): Promise<Diagnosis> {
     const peer = this.settings.peers.find((item) => item.id === id)
     if (!peer) return { ok: false, code: 'unknown', at: Date.now() }
-    const result = await testPeerConnection({
-      address: peer.address,
+    const outcome = await testPeerCandidates({
+      candidates: peerAddressCandidates(peer).map((item) => item.address),
       http: (req) => this.httpPost(req),
       token: peer.token,
       deviceId: this.state.deviceId,
@@ -376,10 +379,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       platform: this.isMobile ? 'mobile' : 'desktop',
       encryption: this.settings.encryption,
       expectedDeviceId: peer.id,
+      timeoutMs: CANDIDATE_PROBE_TIMEOUT_MS,
       now: () => Date.now(),
     })
+    const result = outcome.result
+    if (result.ok && outcome.address) markPeerAddressGood(peer, outcome.address)
     recordPeerDiagnosis(peer, result)
-    await this.saveSettings()
+    await this.saveSettings({ internal: true })
     this.engine.noteManualTest(id, result)
     const message = result.ok
       ? this.t('center.testOk', {
@@ -388,6 +394,32 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         })
       : this.t('center.testFailed', { e: diagnosisText(this.t, result.code) })
     this.notify(message, result.ok ? 4000 : 7000)
+    this.updateStatus()
+    return result
+  }
+
+  /** 设备行「修改地址」：校验 host:port → 保存为用户设置变化 → 只测新地址；成功才写 lastGood。 */
+  async changePeerAddress(id: string, rawAddress: string): Promise<Diagnosis> {
+    const peer = this.settings.peers.find((item) => item.id === id)
+    if (!peer) return { ok: false, code: 'unknown', at: Date.now() }
+    const result = await runChangePeerAddress(peer, rawAddress, {
+      testAddress: (address) =>
+        testPeerConnection({
+          address,
+          http: (req) => this.httpPost(req),
+          token: peer.token,
+          deviceId: this.state.deviceId,
+          deviceName: this.settings.deviceName,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          encryption: this.settings.encryption,
+          expectedDeviceId: peer.id,
+          timeoutMs: CANDIDATE_PROBE_TIMEOUT_MS,
+          now: () => Date.now(),
+        }),
+      saveUserSettings: () => this.saveSettings(),
+      saveInternalSettings: () => this.saveSettings({ internal: true }),
+      noteManualTest: (outcome) => this.engine.noteManualTest(id, outcome),
+    })
     this.updateStatus()
     return result
   }
@@ -753,8 +785,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.discovered.set(peer.deviceId, peer)
     const known = this.settings.peers.find((item) => item.id === peer.deviceId)
     if (!known) return
-    // UDP 未鉴权：只把合法地址记为候补（lastDiscoveredAddress），绝不直接写当前 address
-    const changed = recordPeerDiscovery(known, peer.address)
+    // UDP 未鉴权：只把私有 IPv4 的合法候选记为候补（lastDiscoveredAddress），绝不直接写当前 address
+    const changed =
+      isPrivateLanIPv4(hostOfAddress(peer.address)) && recordPeerDiscovery(known, peer.address)
     known.lastSeenAt = peer.lastSeenAt
     if (changed) void this.saveSettings().then(() => this.updateStatus())
   }

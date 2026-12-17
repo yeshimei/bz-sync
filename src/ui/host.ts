@@ -32,6 +32,8 @@ export interface SyncHost {
   syncPeer(id: string): Promise<void>
   /** 测试已配对设备的连接并持久化成功/失败记录 */
   testPeer(id: string): Promise<Diagnosis>
+  /** 校验新地址、保存并立即测试；成功才刷新 lastGoodAddress */
+  changePeerAddress(id: string, rawAddress: string): Promise<Diagnosis>
   syncAll(): Promise<void>
   rescan(): Promise<void>
   /** 导出脱敏 markdown + json 诊断到插件目录 */
