@@ -9,7 +9,7 @@ import { PeerClient, SyncHttpError, type HttpFn } from '../src/platform/client'
 import { testPeerConnection } from '../src/platform/diagnose'
 import { keyIdOf, startSyncServer } from '../src/platform/server'
 import { startWsServer } from '../src/platform/ws-server'
-import { WsPeerClient } from '../src/platform/ws-client'
+import { pairWithPeerWs, WsPeerClient } from '../src/platform/ws-client'
 
 const TOKEN = 'mismatch-test-token'
 const PEER = { id: 'peer-1', token: TOKEN }
@@ -158,6 +158,44 @@ describe('encryption setting mismatch', () => {
         http: httpFn,
       })
       await expect(client.ping()).resolves.toBeUndefined()
+    } finally {
+      server.close()
+    }
+  })
+
+  it('配对 v2 收尾仍用 ECDH 会话密钥返回 token；加密设置不一致在随后鉴权时提示 encryption-mismatch', async () => {
+    const server = await startWsServer(serverDeps(true, () => {}), 0)
+    try {
+      const paired = await pairWithPeerWs({
+        address: `127.0.0.1:${server.port}`,
+        code: '123456',
+        deviceId: 'client',
+        deviceName: '我的手机',
+        platform: 'mobile',
+        encryption: false,
+        timeoutMs: 2_000,
+      })
+      expect(paired.token).toBe(TOKEN)
+      const client = new WsPeerClient({
+        address: `127.0.0.1:${server.port}`,
+        token: paired.token,
+        deviceId: 'client',
+        deviceName: '我的手机',
+        platform: 'mobile',
+        encryption: false,
+        reconnect: false,
+        timeoutMs: 2_000,
+      })
+      try {
+        const error = await client.state().then(
+          () => null,
+          (reason: unknown) => reason,
+        )
+        expect(error).toMatchObject({ code: 'encryption-mismatch' })
+        expect(classifyFailure(error)).toBe('encryption-failed')
+      } finally {
+        client.close()
+      }
     } finally {
       server.close()
     }

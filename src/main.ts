@@ -14,13 +14,14 @@ import {
 import { emptyState } from './core/state'
 import { newDeviceId, normalizeSettings, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
-import { toBase64, utf8Encode } from './core/bytes'
+import { toBase64 } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
-import { buildDiagnostics, diagnosticsBaseName } from './core/diagnostics'
+import { buildDiagnostics } from './core/diagnostics'
+import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import { testPeerConnection } from './platform/diagnose'
 import { diagnosisText } from './ui/common'
@@ -823,11 +824,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
           .map((entry) => ({ at: entry.at, peerName: entry.peerName, detail: entry.detail })),
         serverError: this.serverError,
       })
-      const base = diagnosticsBaseName(now)
-      const folder = `${dir}/diagnostics`
-      await this.port.write(`${folder}/${base}.md`, utf8Encode(output.markdown))
-      await this.port.write(`${folder}/${base}.json`, utf8Encode(output.json))
-      this.notify(this.t('toast.diagnosticsExported', { path: `${folder}/` }), 8000)
+      const written = await writeDiagnosticsFiles(this.port, dir, output, now)
+      this.notify(this.t('toast.diagnosticsExported', { path: `${written.folder}/` }), 8000)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.notify(this.t('toast.diagnosticsFailed', { e: message }), 7000)

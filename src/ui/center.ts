@@ -12,6 +12,7 @@ import {
   formatRelative,
   makeButton,
   makeCard,
+  peerFailureLines,
   peerStateText,
   platformLabel,
 } from './common'
@@ -103,11 +104,14 @@ export class SyncCenterModal extends Modal {
           : t('center.never'),
         cls: 'bz-sync-muted',
       })
-      if (peer.lastFailure) {
+      const shown = this.results.get(peer.id)
+      const failureLines = peerFailureLines(peer, shown)
+      // 本次测试结果在场时只显示本次结果，旧的持久化失败记录不在同一行并排重复
+      if (failureLines.persisted) {
         left.createDiv({
           text: t('center.lastFailure', {
-            e: diagnosisText(t, peer.lastFailure.code),
-            t: formatRelative(peer.lastFailure.at, t),
+            e: diagnosisText(t, failureLines.persisted.code),
+            t: formatRelative(failureLines.persisted.at, t),
           }),
           cls: 'bz-sync-error',
         })
@@ -115,7 +119,6 @@ export class SyncCenterModal extends Modal {
       if (enginePeer?.retry?.stopped) {
         left.createDiv({ text: t('center.retryStopped'), cls: 'bz-sync-error' })
       }
-      const shown = this.results.get(peer.id)
       if (shown) {
         left.createDiv({
           text: shown.ok

@@ -55,6 +55,21 @@ export function platformLabel(t: T, platform: string | undefined): string {
   return t(platform === 'mobile' ? 'platform.mobile' : 'platform.desktop')
 }
 
+export interface PeerFailureLines {
+  /** 持久化的上次失败：仅在没有本次测试结果时显示，避免同一错误与本次结果并排重复 */
+  persisted?: { code: DiagnosisCode; at: number }
+  /** 本次测试结果（成功或失败都代表「本次」，成功时由调用方渲染成功文案） */
+  current?: { ok: boolean; code: DiagnosisCode }
+}
+
+export function peerFailureLines(
+  peer: { lastFailure?: { code: DiagnosisCode; at: number } },
+  current?: { ok: boolean; code: DiagnosisCode },
+): PeerFailureLines {
+  if (current) return { current: { ok: current.ok, code: current.code } }
+  return peer.lastFailure ? { persisted: peer.lastFailure } : {}
+}
+
 export function makeButton(
   parent: HTMLElement,
   text: string,
