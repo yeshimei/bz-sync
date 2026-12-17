@@ -8,6 +8,7 @@ import {
   makePairProof,
   makePairServerProof,
   pairAuthKeyForCode,
+  pairLanAuthKeyForCode,
   pairSessionKey,
   pairTranscript,
 } from '../src/core/pair-crypto'
@@ -86,7 +87,7 @@ async function proofFor(
   clientPublicKey: string,
 ): Promise<string> {
   const transcript = pairTranscript({ pairId: id, salt, serverPublicKey, clientPublicKey, authMode: 'code' })
-  return await makePairProof(await pairAuthKeyForCode(code), transcript)
+  return await makePairProof(await pairLanAuthKeyForCode(code), transcript)
 }
 
 describe('S7 LAN pairing state machine (H1/H2/M1 revised)', () => {
@@ -112,7 +113,7 @@ describe('S7 LAN pairing state machine (H1/H2/M1 revised)', () => {
       deviceName: 'Laptop',
       platform: 'desktop',
     })
-    expect(pending[0]!.code).toMatch(/^\d{6}$/)
+    expect(pending[0]!.code).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
 
     expect(await store.request(input())).toMatchObject({ ok: false, error: 'duplicate-pair-request' })
     expect(await store.request(input({ requestId: 'req-self', deviceId: 'target' }))).toMatchObject({ ok: false, error: 'pair-self' })
@@ -125,6 +126,27 @@ describe('S7 LAN pairing state machine (H1/H2/M1 revised)', () => {
     expect(store.listPending(now)).toEqual([])
     expect(store.allow('req-1', now)).toMatchObject({ ok: false, error: 'pair-code-expired' })
     expect(await store.complete('req-1', 'proof', now)).toMatchObject({ ok: false, error: 'pair-code-expired' })
+  })
+
+  it('R1: target generates 12-char Crockford Base32 codes (about 60-bit), 32-symbol alphabet, unique across requests', async () => {
+    const store = new LanPairingStore({ ownerDeviceId: 'target' })
+    const codes = new Set<string>()
+    const symbols = new Set<string>()
+    for (let i = 0; i < 80; i += 1) {
+      const created = await store.request(input({ requestId: `code-gen-${i}` }))
+      expect(created.ok).toBe(true)
+      const pending = store.listPending()[0]!
+      const code = pending.code
+      expect(code).toHaveLength(12)
+      expect(code).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
+      expect(code).not.toMatch(/[ILOU]/)
+      codes.add(code)
+      for (const symbol of code) symbols.add(symbol)
+      expect(store.cancel(pending.id)).toEqual({ ok: true })
+    }
+    expect(codes.size).toBe(80)
+    // 80*12=960 个均匀 32 符号采样覆盖全部 32 符号（缺失概率 < 1e-12）
+    expect(symbols.size).toBe(32)
   })
 
   it('H1: concurrent requests are synchronously reserved: only one pending and duplicate requestId never double-creates', async () => {
@@ -186,7 +208,7 @@ describe('S7 LAN pairing state machine (H1/H2/M1 revised)', () => {
     expect(created.ok).toBe(true)
     if (!created.ok) return
     const targetCode = store.listPending(now)[0]!.code
-    expect(targetCode).toMatch(/^\d{6}$/)
+    expect(targetCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
     expect(store.allow('r-crypto', now)).toEqual({ ok: true })
     const transcript = pairTranscript({
       pairId: 'r-crypto',
@@ -195,7 +217,7 @@ describe('S7 LAN pairing state machine (H1/H2/M1 revised)', () => {
       clientPublicKey: keys.publicKey,
       authMode: 'code',
     })
-    const wrong = await makePairProof(await pairAuthKeyForCode('wrongc'), transcript)
+    const wrong = await makePairProof(await pairLanAuthKeyForCode('ZZZZZZZZZZZZ'), transcript)
     expect(await store.complete('r-crypto', wrong, now)).toMatchObject({ ok: false, error: 'pair-code-wrong' })
     const proof = await proofFor('r-crypto', targetCode, created.salt, created.serverPublicKey, keys.publicKey)
     const done = await store.complete('r-crypto', proof, now)
@@ -339,12 +361,13 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
           expect(pending[0]!.deviceName).toBe('Client Phone')
           expect(pending[0]!.expiresAt).toBe(expiresAt)
           targetCode = pending[0]!.code
-          expect(targetCode).toMatch(/^\d{6}$/)
+          expect(targetCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
           expect(store.allow(pending[0]!.id)).toEqual({ ok: true })
-          return targetCode
+          // 故意返回小写+连字符分组输入，验证客户端归一化（协议仍只发送 proof）
+          return targetCode.toLowerCase().replace(/(.{4})(?=.)/g, '$1-')
         },
       })
-      expect(targetCode).toMatch(/^\d{6}$/)
+      expect(targetCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
       expect(result).toEqual({
         token: 'issued-token-123',
         peerId: 'server-device',
@@ -467,7 +490,7 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
           },
         }),
       ).rejects.toMatchObject({ code: 'pair-device-mismatch' })
-      expect(targetCode).toMatch(/^\d{6}$/)
+      expect(targetCode).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/)
     } finally {
       server.close()
     }
@@ -563,7 +586,7 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
             const pending = store.listPending()
             requestId = pending[0]!.id
             expect(store.allow(requestId)).toEqual({ ok: true })
-            return pending[0]!.code === '000000' ? '111111' : '000000'
+            return pending[0]!.code === 'ZZZZZZZZZZZZ' ? 'YYYYYYYYYYYY' : 'ZZZZZZZZZZZZ'
           },
         }),
       ).rejects.toMatchObject({ code: 'pair-code-wrong' })
@@ -928,11 +951,11 @@ describe('S7 LAN pairing end-to-end over real HTTP + existing pair crypto', () =
 })
 
 describe('S7 review-2 R1/R6: responder proof binds the target confirmation code', () => {
-  type ForgeKind = 'raw-sealed' | 'missing-proof' | 'random-proof' | 'other-request' | 'other-salt' | 'client-proof-replay'
+  type ForgeKind = 'raw-sealed' | 'missing-proof' | 'random-proof' | 'other-request' | 'other-salt' | 'client-proof-replay' | 'old-kdf-proof'
 
   async function runFakeResponder(kind: ForgeKind): Promise<{ completeCalls: number; ops: string[]; errorCode: string }> {
     const keys = await createPairKeyPair()
-    const userCode = '123456'
+    const userCode = 'abcd-efgh-jkmn'
     let requestId = ''
     let clientPublicKey = ''
     let completeCalls = 0
@@ -985,12 +1008,18 @@ describe('S7 review-2 R1/R6: responder proof binds the target confirmation code'
         platform: 'desktop',
       }
       const sealed = await sealValue(payload, sessionKey)
-      const authKey = await pairAuthKeyForCode(userCode)
+      const authKey = await pairLanAuthKeyForCode(userCode)
       if (kind === 'raw-sealed') return { status: 200, text: sealed }
       if (kind === 'missing-proof') return { status: 200, text: JSON.stringify({ ok: true, sealed }) }
       if (kind === 'random-proof') return { status: 200, text: JSON.stringify({ ok: true, serverProof: 'AAAA', sealed }) }
       if (kind === 'client-proof-replay') {
         return { status: 200, text: JSON.stringify({ ok: true, serverProof: String(body.proof ?? ''), sealed }) }
+      }
+      if (kind === 'old-kdf-proof') {
+        // 若仍用旧 6 位 KDF 标签派生 authKey，这个 proof 会被接受；新协议必须拒绝
+        const legacyKey = await pairAuthKeyForCode('ABCDEFGHJKMN')
+        const legacyProof = await makePairServerProof(legacyKey, transcript)
+        return { status: 200, text: JSON.stringify({ ok: true, serverProof: legacyProof, sealed }) }
       }
       const otherTranscript =
         kind === 'other-request'
@@ -1026,12 +1055,51 @@ describe('S7 review-2 R1/R6: responder proof binds the target confirmation code'
   })
 
   it('rejects missing, arbitrary, cross-request, cross-transcript and replayed client proofs as serverProof', async () => {
-    for (const kind of ['missing-proof', 'random-proof', 'other-request', 'other-salt', 'client-proof-replay'] as ForgeKind[]) {
+    for (const kind of ['missing-proof', 'random-proof', 'other-request', 'other-salt', 'client-proof-replay', 'old-kdf-proof'] as ForgeKind[]) {
       const result = await runFakeResponder(kind)
       expect(result.errorCode, kind).toBe('pair-server-unverified')
       expect(result.completeCalls, kind).toBe(1)
       expect(result.ops, kind).toContain('pair-lan-cancel')
     }
+  })
+
+  it('R1: old 6-digit numeric input is rejected as pair-code-wrong before sending complete', async () => {
+    const ops: string[] = []
+    const keys = await createPairKeyPair()
+    const fakeHttp: HttpFn = async (req) => {
+      const body = JSON.parse(req.body) as { op?: string; requestId?: string }
+      ops.push(String(body.op))
+      if (body.op === 'hello') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, protocol: 1, deviceId: 'target', deviceName: 'Target', platform: 'desktop', hasServer: true }),
+        }
+      }
+      if (body.op === 'pair-lan-request') {
+        return {
+          status: 200,
+          text: JSON.stringify({ ok: true, requestId: body.requestId, serverPublicKey: keys.publicKey, salt: 'c2FsdA==', expiresAt: Date.now() + 60_000 }),
+        }
+      }
+      if (body.op === 'pair-lan-status') return { status: 200, text: JSON.stringify({ ok: true, status: 'allowed' }) }
+      if (body.op === 'pair-lan-cancel') return { status: 200, text: JSON.stringify({ ok: true }) }
+      return { status: 403, text: JSON.stringify({ ok: false, error: 'unexpected-complete' }) }
+    }
+    await expect(
+      pairWithPeerLan({
+        address: '127.0.0.1:8747',
+        http: fakeHttp,
+        deviceId: 'client',
+        deviceName: 'Client',
+        platform: 'mobile',
+        expectedDeviceId: 'target',
+        pollIntervalMs: 1,
+        timeoutMs: 200,
+        requestCode: () => '123456',
+      }),
+    ).rejects.toMatchObject({ code: 'pair-code-wrong' })
+    expect(ops).not.toContain('pair-lan-complete')
+    expect(ops).toContain('pair-lan-cancel')
   })
 
   it('R6: auto-allowed fake responder with user never entering a code sends zero complete and times out/cancels', async () => {

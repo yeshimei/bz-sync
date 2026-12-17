@@ -156,7 +156,8 @@ export interface PairLanStatusRequest {
 
 export interface PairLanStatusResponse {
   ok: true
-  status: 'pending' | 'allowed' | 'completing' | 'rejected' | 'expired' | 'cancelled' | 'completed'
+  /** missing 仅出现在 store 的 ok:false 错误路径，保留在联合中与 LanPairStatus/LanPairStatusResult 对齐 */
+  status: 'pending' | 'allowed' | 'completing' | 'rejected' | 'expired' | 'cancelled' | 'completed' | 'missing'
   expiresAt?: number
 }
 

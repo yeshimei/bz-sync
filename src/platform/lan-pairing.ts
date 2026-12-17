@@ -1,16 +1,18 @@
 /**
  * S7 发现一键配对状态机（服务端内存态，不落盘）：
  * 确认码由目标设备（本服务端）本机生成并只保存在内存，经对端桌面确认弹层展示；
- * 请求端用户读取目标屏幕上的 6 位码后输入，暴露的只有 HMAC proof，确认码不明文上网。
+ * 新协议确认码为 12 位 Crockford Base32（约 60 bit 熵），请求端用户读取目标屏幕上的码后输入，
+ * 暴露的只有 HMAC proof，确认码不明文上网。
  * 未允许前不签 token、不落 peer；同一请求并发/重放只能成功兑换一次；确认码不写日志/不返回状态接口。
  */
 import { randomBytes, randomHex } from '../core/crypto'
+import { PAIR_LAN_CODE_ALPHABET, PAIR_LAN_CODE_LENGTH } from '../core/pair-crypto'
 import {
   createPairKeyPair,
   derivePairSecret,
   makePairProof,
   makePairServerProof,
-  pairAuthKeyForCode,
+  pairLanAuthKeyForCode,
   pairSessionKey,
   pairTranscript,
   verifyPairProof,
@@ -104,10 +106,17 @@ function isPlatform(value: unknown): value is LanPairPlatform {
   return value === 'desktop' || value === 'mobile'
 }
 
-function targetSixDigitCode(): string {
-  const bytes = randomBytes(4)
-  const n = (((bytes[0] ?? 0) << 24) | ((bytes[1] ?? 0) << 16) | ((bytes[2] ?? 0) << 8) | (bytes[3] ?? 0)) >>> 0
-  return String(n % 1_000_000).padStart(6, '0')
+/**
+ * 12 字符 Crockford Base32（32 符号 → 每字符 5 bit，总 60 bit 熵）。
+ * 256 可被 32 整除，randomBytes 每字节 & 31 为精确无偏映射（无拒绝采样偏差）；仅低 5 bit 被使用。
+ */
+function targetPairLanCode(): string {
+  const bytes = randomBytes(PAIR_LAN_CODE_LENGTH)
+  let code = ''
+  for (let index = 0; index < PAIR_LAN_CODE_LENGTH; index += 1) {
+    code += PAIR_LAN_CODE_ALPHABET[(bytes[index] ?? 0) & 31]
+  }
+  return code
 }
 
 function isTerminal(status: LanPairStatus): boolean {
@@ -250,7 +259,7 @@ export class LanPairingStore {
       const record: LanPairRecord = {
         id: requestId,
         // H2：确认码由目标本机生成，不来自请求体，也绝不进入响应/错误/日志
-        code: targetSixDigitCode(),
+        code: targetPairLanCode(),
         deviceId,
         deviceName,
         platform: input.platform,
@@ -356,7 +365,7 @@ export class LanPairingStore {
       clientPublicKey: record.clientPublicKey,
     }
     try {
-      const authKey = await pairAuthKeyForCode(snapshot.code)
+      const authKey = await pairLanAuthKeyForCode(snapshot.code)
       const transcript = pairTranscript({
         pairId: record.id,
         salt: snapshot.salt,

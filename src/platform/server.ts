@@ -8,7 +8,14 @@
 import { utf8Decode, utf8Encode } from '../core/bytes'
 import { keyFromToken, openValue, sealValue } from '../core/crypto'
 import { sha256 } from '../core/hash'
-import type { ApiRequest, HelloResponse } from '../core/protocol'
+import type {
+  ApiRequest,
+  ErrorResponse,
+  HelloResponse,
+  PairLanCompleteReply,
+  PairLanCompleteResponse,
+  PairResponse,
+} from '../core/protocol'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
 import { beginPair, finishPair } from './pair-server'
 import { LanPairingStore } from './lan-pairing'
@@ -263,12 +270,13 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
             typeof parsed.proof === 'string' ? parsed.proof : '',
           )
           if (!completed.ok) {
-            send(res, 403, JSON.stringify({ ok: false, error: completed.error }))
+            const failure: ErrorResponse = { ok: false, error: completed.error }
+            send(res, 403, JSON.stringify(failure))
             return
           }
           try {
             const paired = await deps.pair(completed.info)
-            const payload = {
+            const payload: PairResponse = {
               ok: true,
               token: paired.token,
               peerId: paired.peerId,
@@ -278,12 +286,15 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
             }
             // R1：明文包装 serverProof（authKey 绑定，不含码/authKey）+ ECDH sessionKey 封装的 PairResponse
             const sealed = await sealValue(payload, completed.sessionKey)
+            const success: PairLanCompleteResponse = { ok: true, serverProof: completed.serverProof, sealed }
+            const reply: PairLanCompleteReply = success
             // 成功只清空当前 IP 的失败/尝试计数；请求创建预算在 pair-lan-request 中另行保留
             pairRateLimit.success(remote)
-            send(res, 200, JSON.stringify({ ok: true, serverProof: completed.serverProof, sealed }))
+            send(res, 200, JSON.stringify(reply))
           } catch (error) {
             const message = error instanceof Error ? error.message : 'pair-failed'
-            send(res, 403, JSON.stringify({ ok: false, error: message }))
+            const failure: ErrorResponse = { ok: false, error: message }
+            send(res, 403, JSON.stringify(failure))
           }
           return
         }
