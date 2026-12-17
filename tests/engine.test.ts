@@ -703,6 +703,178 @@ describe('sync retry scheduling', () => {
       w.engine.dispose()
     }
   })
+
+  it('global auto sync off: resume/drain neither queue nor call failed peers, clear timers; turning it back on works', async () => {
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(retryOf(b)).toMatchObject({ failures: 1, stopped: false })
+    expect(clock.pendingDelays()).toEqual([5_000])
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    const original = b.engine.syncPeer.bind(b.engine)
+    const calls: Array<[string, boolean]> = []
+    b.engine.syncPeer = async (id, manual) => {
+      calls.push([id, manual])
+      return original(id, manual)
+    }
+
+    b.settings.autoSync = false
+    b.engine.resumeRetries()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(calls).toEqual([])
+    expect(clock.pendingDelays()).toEqual([])
+    await b.engine.drainRetryQueue()
+    expect(calls).toEqual([])
+    expect(retryOf(b)?.failures).toBe(1)
+
+    b.settings.autoSync = true
+    await a.startServer()
+    peer.address = `127.0.0.1:${a.server!.port}`
+    b.engine.resumeRetries()
+    await waitFor(() => calls.length === 1)
+    await waitFor(() => retryOf(b)?.failures === 0)
+    expect(calls).toEqual([['device-a', false]])
+  })
+
+  it('successful sync after a failure emits status with the reset retry state', async () => {
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(retryOf(b)).toMatchObject({ failures: 1, stopped: false })
+    await a.startServer()
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    peer.address = `127.0.0.1:${a.server!.port}`
+    const snapshots: string[] = []
+    b.engine.deps.onStatus = () => {
+      const retry = retryOf(b)
+      snapshots.push(JSON.stringify(retry ?? null))
+    }
+    const ok = await b.engine.syncPeer('device-a', true)
+    expect(ok.ok).toBe(true)
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(snapshots.at(-1)).toBe(JSON.stringify({ failures: 0, stopped: false }))
+  })
+
+  it('resumeRetries does not start a second attempt while a retry is already in flight', async () => {
+    const clock2 = new ManualClock()
+    let requestCount = 0
+    let secondStartedResolve: () => void = () => {}
+    const secondStarted = new Promise<void>((resolve) => {
+      secondStartedResolve = resolve
+    })
+    let releaseSecond: (res: { status: number; text: string }) => void = () => {}
+    const secondPending = new Promise<{ status: number; text: string }>((resolve) => {
+      releaseSecond = resolve
+    })
+    const http: HttpFn = async () => {
+      requestCount += 1
+      if (requestCount === 1) throw new Error('network')
+      if (requestCount === 2) {
+        secondStartedResolve()
+        return secondPending
+      }
+      return { status: 500, text: '{"ok":false,"error":"boom"}' }
+    }
+    const w = new Node('device-b', {}, { clock: clock2, http })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: '127.0.0.1:8747', token: 'shared-token', platform: 'desktop', hasServer: true })
+      const first = await w.engine.syncPeer('device-a', false)
+      expect(first.ok).toBe(false)
+      expect(requestCount).toBe(1)
+      expect(clock2.pendingDelays()).toEqual([5_000])
+
+      await clock2.advance(5_000)
+      await secondStarted
+      expect(requestCount).toBe(2)
+      w.engine.resumeRetries()
+      releaseSecond({ status: 500, text: '{"ok":false,"error":"boom"}' })
+      await waitFor(() => (w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry?.failures ?? 0) >= 2)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(requestCount).toBe(2)
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({
+        failures: 2,
+        stopped: false,
+      })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('hidden automatic sync is remembered and flushed once on returning to foreground', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    expect(peer.lastSuccessAt).toBeUndefined()
+    foreground = false
+    expect(await b.engine.syncAll(false)).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(peer.lastSuccessAt).toBeUndefined()
+    foreground = true
+    b.engine.resumeRetries()
+    await waitFor(() => typeof peer.lastSuccessAt === 'number', 1500)
+  })
+
+  it('HTTP 429 too-many-attempts is classified as unrecoverable and stops automatic retry', async () => {
+    const clock2 = new ManualClock()
+    const http: HttpFn = async () => ({ status: 429, text: '{"ok":false,"error":"too-many-attempts"}' })
+    const w = new Node('device-b', {}, { clock: clock2, http })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: '127.0.0.1:8747', token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('too-many-attempts')
+      expect(peer.lastFailure).toMatchObject({ code: 'too-many-attempts' })
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: true })
+      expect(clock2.pendingDelays()).toEqual([])
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('settingsChanged during an in-flight sync keeps S1 diagnostics but does not let the stale result stop retries', async () => {
+    let release: () => void = () => {}
+    let startedResolve: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let gated = false
+    const http: HttpFn = async (req) => {
+      if (!gated) {
+        gated = true
+        startedResolve()
+        await gate
+      }
+      return httpFn(req)
+    }
+    const w = new Node('device-b', {}, { http })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: `127.0.0.1:${a.server!.port}`,
+        token: 'wrong-token',
+        platform: 'desktop',
+        hasServer: true,
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const syncing = w.engine.syncPeer('device-a', false)
+      await started
+      w.engine.settingsChanged()
+      release()
+      const report = await syncing
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('unauthorized')
+      expect(peer.lastFailure).toMatchObject({ code: 'unauthorized' })
+      const retry = w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry
+      expect(retry?.stopped ?? false).toBe(false)
+      expect(retry?.failures ?? 0).toBe(0)
+    } finally {
+      w.engine.dispose()
+    }
+  })
 })
 
 describe('peer address self-healing', () => {
