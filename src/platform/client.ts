@@ -17,6 +17,7 @@ import { sha256 } from '../core/hash'
 import { normalizeErrorCode } from '../core/diagnosis'
 import { CHUNK_BYTES, type Manifest, type Platform } from '../core/types'
 import type { PairHelloResponse, PairRequest, PairResponse } from '../core/protocol'
+import { DownloadResumeStore, type DownloadSession } from './download-resume'
 
 export interface HttpRequest {
   url: string
@@ -41,6 +42,9 @@ export interface BaseClientOptions {
   encryption: boolean
   timeoutMs?: number
   maxChunk?: number
+  /** 仅测试/引擎共享用：下载断点缓存与时钟 */
+  now?: () => number
+  downloadSessions?: DownloadResumeStore
 }
 
 export interface ClientOptions extends BaseClientOptions {
@@ -50,10 +54,17 @@ export interface ClientOptions extends BaseClientOptions {
 export class SyncHttpError extends Error {
   code: string
   status: number
-  constructor(code: string, status = 0) {
+  data?: Record<string, unknown>
+  received?: number
+
+  constructor(code: string, status = 0, data?: Record<string, unknown>) {
     super(code)
     this.code = code
     this.status = status
+    this.data = data
+    if (data && typeof data.received === 'number' && Number.isFinite(data.received)) {
+      this.received = data.received
+    }
   }
 }
 
@@ -258,9 +269,11 @@ export interface PeerTransport {
 
 export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOptions> implements PeerTransport {
   protected readonly opts: O
+  protected readonly downloadSessions: DownloadResumeStore
 
   constructor(opts: O) {
     this.opts = opts
+    this.downloadSessions = opts.downloadSessions ?? new DownloadResumeStore()
   }
 
   protected abstract call<T>(payload: Record<string, unknown>): Promise<T>
@@ -302,31 +315,97 @@ export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOpt
     return { data: fromBase64(res.data), total: res.total, hash: res.hash }
   }
 
-  /** 整文件下载（分块校验，最后再核一次全量哈希） */
-  async download(path: string, expectedHash?: string): Promise<Uint8Array> {
-    const first = await this.getFile(path, 0, CHUNK_BYTES)
-    const parts: Uint8Array[] = [first.data]
-    let received = first.data.length
-    while (received < first.total) {
-      const next = await this.getFile(path, received, CHUNK_BYTES)
-      if (next.data.length === 0) break
-      parts.push(next.data)
-      received += next.data.length
-    }
-    const all = new Uint8Array(received)
+  private joinParts(parts: Uint8Array[], total: number): Uint8Array {
+    const all = new Uint8Array(total)
     let off = 0
-    for (const p of parts) {
-      all.set(p, off)
-      off += p.length
+    for (const part of parts) {
+      if (off + part.length > total) throw new SyncHttpError('hash-mismatch')
+      all.set(part, off)
+      off += part.length
     }
-    const hash = sha256(all)
-    if (expectedHash && hash !== expectedHash) throw new SyncHttpError('hash-mismatch')
+    if (off !== total) throw new SyncHttpError('hash-mismatch')
+    return all
+  }
+
+  /** 整文件下载：分块连续缓存，失败后下一次从已收 offset 续；最终核对整文件 SHA-256。 */
+  async download(path: string, expectedHash?: string): Promise<Uint8Array> {
+    const store = this.downloadSessions
+    const now = (): number => this.opts.now?.() ?? Date.now()
+    const chunk = Math.max(1, this.opts.maxChunk ?? CHUNK_BYTES)
+    store.sweep(now())
+    let session = store.get(path, now())
+    if (session && expectedHash && session.hash && session.hash !== expectedHash) {
+      // 期望的远端版本已变：旧半截作废
+      store.delete(path)
+      session = undefined
+    }
+    if (session && session.received >= session.total) {
+      const cached = this.joinParts(session.parts, session.received)
+      const actual = sha256(cached)
+      const valid = (!session.hash || actual === session.hash) && (!expectedHash || actual === expectedHash)
+      store.delete(path)
+      if (valid) return cached
+      session = undefined
+    }
+    let start = session ? session.received : 0
+    let first = await this.getFile(path, start, chunk)
+    if (session && (first.total !== session.total || first.hash !== session.hash)) {
+      // 续传时远端文件换版本：不拼新旧字节，丢缓存从 0 重来一次
+      store.delete(path)
+      session = undefined
+      start = 0
+      first = await this.getFile(path, 0, chunk)
+    }
+    if (!session) {
+      session = { parts: [], received: 0, total: first.total, hash: first.hash || '', at: now() }
+      store.set(path, session)
+    }
+    const active: DownloadSession = session
+    if (first.data.length === 0 && first.total > 0) {
+      store.delete(path)
+      throw new SyncHttpError('hash-mismatch')
+    }
+    active.parts.push(first.data)
+    active.received += first.data.length
+    active.at = now()
+    if (active.received > active.total) {
+      store.delete(path)
+      throw new SyncHttpError('hash-mismatch')
+    }
+    while (active.received < active.total) {
+      const next = await this.getFile(path, active.received, chunk)
+      if (next.total !== active.total || next.hash !== active.hash || next.data.length === 0) {
+        store.delete(path)
+        throw new SyncHttpError('hash-mismatch')
+      }
+      active.parts.push(next.data)
+      active.received += next.data.length
+      active.at = now()
+      if (active.received > active.total) {
+        store.delete(path)
+        throw new SyncHttpError('hash-mismatch')
+      }
+    }
+    let all: Uint8Array
+    try {
+      all = this.joinParts(active.parts, active.total)
+    } catch (error) {
+      store.delete(path)
+      throw error
+    }
+    const actual = sha256(all)
+    const valid = (!active.hash || actual === active.hash) && (!expectedHash || actual === expectedHash)
+    if (!valid) {
+      store.delete(path)
+      throw new SyncHttpError('hash-mismatch')
+    }
+    store.delete(path)
     return all
   }
 
   async putFile(path: string, bytes: Uint8Array): Promise<void> {
     const hash = sha256(bytes)
-    const chunk = this.opts.maxChunk ?? CHUNK_BYTES
+    const chunk = Math.max(1, this.opts.maxChunk ?? CHUNK_BYTES)
     if (bytes.length === 0) {
       await this.call({ op: 'file-put', path, offset: 0, total: 0, hash, data: '' })
       return
@@ -334,27 +413,53 @@ export abstract class BasePeerClient<O extends BaseClientOptions = BaseClientOpt
     // 断点续传：服务端还留着同 hash 的半截上传就从那里接着发，避免整本重传。
     let start = 0
     try {
-      const status = await this.call<{ received: number }>({
+      const status = await this.call<{ received?: number }>({
         op: 'upload-status',
         path,
         total: bytes.length,
         hash,
       })
-      const received = Number(status.received) || 0
-      if (received > 0 && received < bytes.length && received % chunk === 0) start = received
+      const received = Number(status.received)
+      if (Number.isFinite(received) && received > 0 && received < bytes.length) start = Math.floor(received)
     } catch {
       /* 老服务端没有这个 op，退回整本上传 */
     }
-    for (let offset = start; offset < bytes.length; offset += chunk) {
+    let offset = start
+    let mismatches = 0
+    while (offset < bytes.length) {
       const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunk))
-      await this.call({
-        op: 'file-put',
-        path,
-        offset,
-        total: bytes.length,
-        hash,
-        data: toBase64(slice),
-      })
+      try {
+        await this.call({ op: 'file-put', path, offset, total: bytes.length, hash, data: toBase64(slice) })
+        offset += slice.length
+      } catch (error) {
+        if (error instanceof SyncHttpError && error.code === 'offset-mismatch') {
+          // 服务端已收字节可能比本地预期多（丢包重发）或少（服务端重启/换版本）：按它给的 received 续或重来
+          let received = error.received
+          if (received === undefined) {
+            try {
+              const status = await this.call<{ received?: number }>({ op: 'upload-status', path, total: bytes.length, hash })
+              const value = Number(status.received)
+              if (Number.isFinite(value)) received = value
+            } catch {
+              /* 拿不到 received 就按原错上抛 */
+            }
+          }
+          if (
+            typeof received === 'number' &&
+            Number.isFinite(received) &&
+            received >= 0 &&
+            received < bytes.length &&
+            Math.floor(received) !== offset
+          ) {
+            mismatches += 1
+            if (mismatches <= 8) {
+              offset = Math.floor(received)
+              continue
+            }
+          }
+        }
+        throw error
+      }
     }
   }
 
@@ -428,7 +533,7 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
     }
     if (res.status !== 200) throw new SyncHttpError(`http-${res.status}`, res.status)
     const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
-    if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error')
+    if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error', res.status, parsed)
     return parsed as T
   }
 }
