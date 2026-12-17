@@ -30,6 +30,7 @@ import {
   sha256Hex,
   timingSafeUtf8Equal,
 } from './auth'
+import { HubCommitError, applyHubCommit } from './commit'
 import {
   DEFAULT_INVITE_TTL_SEC,
   HUB_CHUNK_BYTES,
@@ -79,6 +80,8 @@ export interface HubServerOptions {
   enrollRateLimit?: { limit: number; windowMs: number }
   /** H2：每设备上传字节限速（默认 100 MiB / 60s，固定窗口） */
   uploadRateLimit?: { bytes: number; windowMs: number }
+  /** H3：POST /bz/v1/commit 的请求体上限（默认 8 MiB；其他 JSON 路由仍为 maxBodyBytes=256 KiB） */
+  maxCommitBodyBytes?: number
   sweepIntervalMs?: number
 }
 
@@ -95,6 +98,8 @@ export interface HubServer {
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024
+/** H3：commit（最多 10000 ops、每 metaC ≤16KiB）单独的 body 上限；不放开 H1 的 256KiB 通用限制。 */
+export const DEFAULT_MAX_COMMIT_BODY_BYTES = 8 * 1024 * 1024
 export const DEFAULT_INVITE_RATE_LIMIT = { limit: 5, windowMs: 60_000 }
 export const DEFAULT_ENROLL_RATE_LIMIT = { limit: 10, windowMs: 60_000 }
 export const DEFAULT_UPLOAD_RATE_LIMIT = { bytes: 100 * 1024 * 1024, windowMs: 60_000 }
@@ -107,6 +112,8 @@ class HttpError extends Error {
     readonly retryAfterSec?: number,
     /** 额外结构化字段，合并进 error 对象（如 offset-mismatch 的 `offset`） */
     readonly details?: Record<string, unknown>,
+    /** 额外顶层字段（如 stale 的 `conflicts`，H0 HubErrorBody 顶层） */
+    readonly topDetails?: Record<string, unknown>,
   ) {
     super(message ?? code)
     this.name = 'HttpError'
@@ -171,7 +178,9 @@ function errorBody(err: HttpError): unknown {
   if (err.message && err.message !== err.code) error.message = err.message
   if (err.retryAfterSec !== undefined) error.retryAfterSec = err.retryAfterSec
   if (err.details) Object.assign(error, err.details)
-  return { ok: false, error }
+  const body: Record<string, unknown> = { ok: false, error }
+  if (err.topDetails) Object.assign(body, err.topDetails)
+  return body
 }
 
 function sendJson(
@@ -367,6 +376,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   const port = options.port ?? 0
   const now = options.now ?? (() => Date.now())
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  const maxCommitBodyBytes = options.maxCommitBodyBytes ?? DEFAULT_MAX_COMMIT_BODY_BYTES
   const logger = options.logger ?? (() => undefined)
   const trustProxy = options.trustProxy === true
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
@@ -963,8 +973,110 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  // ----- H3: head / commit ------------------------------------------------
+  const parseHeadQueryInt = (
+    raw: string | null,
+    fallback: number,
+    min: number,
+    max: number,
+  ): number => {
+    if (raw === null) return fallback
+    if (!/^\d+$/.test(raw)) throw new HttpError(400, 'bad-request', 'invalid query parameter')
+    const value = Number(raw)
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      throw new HttpError(400, 'bad-request', 'invalid query parameter')
+    }
+    return value
+  }
+
+  const headHandler: Handler = async ({ req }) => {
+    const auth = authenticateBlobDevice(req)
+    const url = new URL(req.url ?? '/', 'http://hub.invalid')
+    const since = parseHeadQueryInt(url.searchParams.get('since'), 0, 0, Number.MAX_SAFE_INTEGER)
+    const limit = parseHeadQueryInt(url.searchParams.get('limit'), 500, 1, 500)
+    const snapshot = store.getVault(auth.vaultId)
+    if (!snapshot) throw new HttpError(401, 'unauthorized')
+    const all = Object.values(snapshot.entries ?? {}).sort(
+      (a, b) => a.rev - b.rev || a.key.localeCompare(b.key),
+    )
+    const filtered = all.filter((entry) => entry.rev > since)
+    const page = filtered.slice(0, limit)
+    // 一个 commit 的所有 op 共享同一个 rev；分页绝不切开同一 rev 组（否则 since=rev 会漏掉组内后续条目）。
+    // 因此 limit 是软下界：页尾若与下一条同 rev，会补全该 rev 组（单组最多 10000 条）。
+    if (page.length === limit && filtered.length > limit) {
+      const lastRev = page[page.length - 1]!.rev
+      let index = limit
+      while (index < filtered.length && filtered[index]!.rev === lastRev) {
+        page.push(filtered[index]!)
+        index += 1
+      }
+    }
+    const hasMore = filtered.length > page.length
+    const nextSince = page.length > 0 ? page[page.length - 1]!.rev : since
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        seq: snapshot.seq,
+        entries: page.map((entry) => ({
+          key: entry.key,
+          rev: entry.rev,
+          v: entry.v,
+          deleted: entry.deleted,
+          blobId: entry.blobId,
+          ctSize: entry.ctSize,
+          metaC: entry.metaC,
+        })),
+        hasMore,
+        nextSince,
+        tombstoneFloor: snapshot.tombstoneFloor,
+      },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
+  const commitHandler: Handler = async ({ req }) => {
+    const auth = authenticateBlobDevice(req)
+    const body = await readJsonBody(req, maxCommitBodyBytes)
+    const at = now()
+    let result: { seq: number; applied: number }
+    try {
+      result = await store.mutateVault(auth.vaultId, async (draft) => {
+        purgeInviteSecrets(draft, at)
+        return applyHubCommit(
+          draft,
+          { commitId: body.commitId, ops: body.ops },
+          {
+            now: at,
+            tokenHash: auth.tokenHash,
+            statBlob: (blobId) => store.statBlob(auth.vaultId, blobId),
+          },
+        )
+      })
+    } catch (err) {
+      if (err instanceof HubCommitError) {
+        if (err.conflicts !== undefined) {
+          throw new HttpError(err.status, err.code, err.message, undefined, undefined, {
+            conflicts: err.conflicts,
+          })
+        }
+        throw new HttpError(err.status, err.code, err.message)
+      }
+      throw err
+    }
+    return {
+      status: 200,
+      body: { ok: true, seq: result.seq, applied: result.applied },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
   const routes: RouteDef[] = [
     route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
+    route('GET', 'GET /bz/v1/head', ['bz', 'v1', 'head'], headHandler),
+    route('POST', 'POST /bz/v1/commit', ['bz', 'v1', 'commit'], commitHandler),
     route('HEAD', 'HEAD /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobHeadHandler),
     route('GET', 'GET /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobGetHandler),
     route(

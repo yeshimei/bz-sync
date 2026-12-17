@@ -17,7 +17,10 @@ import * as path from 'node:path'
 
 import {
   HUB_MAX_ENVELOPE_BYTES,
+  HUB_MAX_META_BYTES,
+  HUB_VAULT_META_KEY,
   isHubBlobId,
+  isHubEntryKey,
   isHubInviteId,
   isHubInviteSecret,
   isHubVaultId,
@@ -28,6 +31,7 @@ import {
   isPlatform,
   isReservedKey,
   isValidAdminToken,
+  isValidCommitId,
   isValidDeviceId,
   timingSafeHexEqual,
 } from './auth'
@@ -109,6 +113,28 @@ export interface UploadSession {
  * H3 的 commit 维护它；H2 的 GC 只要 ref 列表非空就绝不删除对应 blob。 */
 export type BlobRefs = Record<string, string[]>
 
+/** H3：vault head 当前条目（`_vaultmeta` 或 22 字符伪名 → 记录）。rev = 该次 commit 的 vault seq；v = 条目版本。 */
+export interface HeadEntry {
+  key: string
+  rev: number
+  v: number
+  deleted: boolean
+  blobId: string | null
+  ctSize: number
+  metaC: string
+  updatedAt: number
+}
+
+/** H3：commit 幂等表记录（commitId → 首次结果 + 规范 ops 哈希）；与 entries/seq 同在 vault.json 一次原子写。 */
+export interface CommitRecord {
+  commitId: string
+  deviceId: string
+  seq: number
+  applied: number
+  opsHash: string
+  at: number
+}
+
 export interface VaultRecord {
   vaultId: string
   createdAt: number
@@ -123,6 +149,10 @@ export interface VaultRecord {
   blobs?: Record<string, BlobMeta>
   /** H2 省略时视为 {}（持久化引用保护，H3 commit 维护） */
   blobRefs?: BlobRefs
+  /** H3 head（全部当前条目，含 tombstone；与 seq 同文件原子提交）；旧 H1/H2 vault 无此字段 = 空 head/seq 0 */
+  entries?: Record<string, HeadEntry>
+  /** H3 幂等表；旧数据可缺省。24h 过期 + 10000 条上限。 */
+  commits?: Record<string, CommitRecord>
 }
 
 export type HubStoreErrorCode =
@@ -303,6 +333,51 @@ function parseVaultRecord(raw: unknown, expectedVaultId: string): VaultRecord {
       }
     }
   }
+  if (raw.entries !== undefined) {
+    if (!isRecord(raw.entries)) return bad('bad entries')
+    for (const [key, value] of Object.entries(raw.entries)) {
+      if (!isHubEntryKey(key) || isReservedKey(key)) return bad('bad entry key')
+      if (!isRecord(value)) return bad('bad entry record')
+      if (value.key !== key) return bad('entry key mismatch')
+      if (!isNonNegInt(value.rev) || value.rev < 1) return bad('bad entry rev')
+      if (!isNonNegInt(value.v) || value.v < 1) return bad('bad entry v')
+      if (typeof value.deleted !== 'boolean') return bad('bad entry deleted')
+      if (value.deleted) {
+        if (value.blobId !== null || value.ctSize !== 0) return bad('bad tombstone fields')
+      } else {
+        if (typeof value.blobId !== 'string' || !isHubBlobId(value.blobId)) return bad('bad entry blobId')
+        if (!isNonNegInt(value.ctSize) || value.ctSize < 1) return bad('bad entry ctSize')
+      }
+      if (
+        typeof value.metaC !== 'string' ||
+        value.metaC.length === 0 ||
+        value.metaC.length > HUB_MAX_META_BYTES ||
+        !/^[A-Za-z0-9_-]+$/.test(value.metaC)
+      ) {
+        return bad('bad entry metaC')
+      }
+      if (value.updatedAt !== undefined && !isNonNegInt(value.updatedAt)) return bad('bad entry updatedAt')
+      if (key === HUB_VAULT_META_KEY) {
+        if (value.deleted || value.rev !== 1 || value.v !== 1) return bad('bad _vaultmeta entry')
+      }
+      if (value.rev > raw.seq) return bad('entry rev exceeds seq')
+    }
+  }
+  if (raw.commits !== undefined) {
+    if (!isRecord(raw.commits)) return bad('bad commits')
+    for (const [id, value] of Object.entries(raw.commits)) {
+      if (!isValidCommitId(id)) return bad('bad commit key')
+      if (!isRecord(value)) return bad('bad commit record')
+      if (value.commitId !== id) return bad('commitId mismatch')
+      if (typeof value.deviceId !== 'string' || !isValidDeviceId(value.deviceId)) return bad('bad commit deviceId')
+      if (!isNonNegInt(value.seq) || value.seq > raw.seq) return bad('bad commit seq')
+      if (!isNonNegInt(value.applied)) return bad('bad commit applied')
+      if (typeof value.opsHash !== 'string' || !/^[0-9a-f]{64}$/.test(value.opsHash)) return bad('bad commit opsHash')
+      if (!isFiniteNumber(value.at) || value.at < 0) return bad('bad commit at')
+    }
+  }
+  // 注：H1 的通用 store 测试会直接 mutateVault 把 seq 改非 0 而不写 entries；这里不强制 seq>0 ⇒ _vaultmeta。
+  // H3 的 commit 路径自己保证首条非空 commit 必建 _vaultmeta（commit.ts），transport 对非空无 vaultmeta 的 head fail-closed。
   return raw as unknown as VaultRecord
 }
 

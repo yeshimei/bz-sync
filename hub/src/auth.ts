@@ -57,6 +57,15 @@ export function isReservedKey(value: string): boolean {
   return RESERVED_OBJECT_KEYS.has(value)
 }
 
+/** H3 commitId：16..128 个 `[A-Za-z0-9_-]`（允许 UUID / 随机 hex / base64url），拒绝保留键名。 */
+export function isValidCommitId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z0-9_-]{16,128}$/.test(value) &&
+    !isReservedKey(value)
+  )
+}
+
 export function isValidDeviceId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
