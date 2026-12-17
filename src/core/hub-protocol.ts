@@ -277,6 +277,7 @@ export type HubErrorCode =
   | 'blob-missing'
   | 'blob-mismatch'
   | 'offset-mismatch'
+  | 'size-mismatch'
   | 'quota-exceeded'
   | 'too-large'
   | 'too-many-ops'

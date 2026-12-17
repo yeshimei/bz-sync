@@ -7,11 +7,14 @@
  * 日志只输出结构化字段（路由模板/状态/耗时/remote/vaultId 前 8/deviceId 前 8），不记 body/query/header。
  */
 import { randomBytes } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
 import { hubEnrollProof } from '../../src/core/hub-crypto'
 import {
+  HUB_MAX_ENVELOPE_BYTES,
   HUB_PROTOCOL,
+  isHubBlobId,
   isHubInviteId,
   isHubVaultId,
   type HubErrorCode,
@@ -28,12 +31,17 @@ import {
 } from './auth'
 import {
   DEFAULT_INVITE_TTL_SEC,
+  HUB_CHUNK_BYTES,
   HubStore,
   HubStoreError,
+  INVITE_SWEEP_INTERVAL_MS,
   MAX_INVITE_TTL_SEC,
+  blobFilePath,
+  isHubUploadId,
   purgeInviteSecrets,
   type DeviceRecord,
   type HubStoreOptions,
+  type StorageSweepSummary,
   type VaultRecord,
 } from './store'
 import { HUB_MIN_CLIENT, HUB_SERVER_VERSION } from './version'
@@ -68,6 +76,8 @@ export interface HubServerOptions {
   logger?: HubLogger
   inviteRateLimit?: { limit: number; windowMs: number }
   enrollRateLimit?: { limit: number; windowMs: number }
+  /** H2：每设备上传字节限速（默认 100 MiB / 60s，固定窗口） */
+  uploadRateLimit?: { bytes: number; windowMs: number }
   sweepIntervalMs?: number
 }
 
@@ -78,12 +88,15 @@ export interface HubServer {
   readonly store: HubStore
   readonly server: Server
   sweepExpiredSecrets(): Promise<number>
+  /** H2：清理过期上传会话 + GC 可删 blob；返回计数（不含路径/内容） */
+  sweepStorage(): Promise<StorageSweepSummary>
   close(): Promise<void>
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024
 export const DEFAULT_INVITE_RATE_LIMIT = { limit: 5, windowMs: 60_000 }
 export const DEFAULT_ENROLL_RATE_LIMIT = { limit: 10, windowMs: 60_000 }
+export const DEFAULT_UPLOAD_RATE_LIMIT = { bytes: 100 * 1024 * 1024, windowMs: 60_000 }
 
 class HttpError extends Error {
   constructor(
@@ -91,6 +104,8 @@ class HttpError extends Error {
     readonly code: HubErrorCode,
     message?: string,
     readonly retryAfterSec?: number,
+    /** 额外结构化字段，合并进 error 对象（如 offset-mismatch 的 `offset`） */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message ?? code)
     this.name = 'HttpError'
@@ -99,9 +114,12 @@ class HttpError extends Error {
 
 interface HandlerResult {
   status: number
-  body: unknown
+  body?: unknown
   vaultId?: string
   deviceId?: string
+  /** H2：原始二进制/自定义响应（GET/HEAD blob、HEAD upload 等）；给出时不经 sendJson。 */
+  binary?: Uint8Array
+  headers?: Record<string, string | undefined>
 }
 
 type Handler = (ctx: {
@@ -145,10 +163,13 @@ function bearerToken(req: IncomingMessage): string | undefined {
 }
 
 function errorBody(err: HttpError): unknown {
-  const error: { code: HubErrorCode; message?: string; retryAfterSec?: number } = { code: err.code }
+  const error: Record<string, unknown> & { code: HubErrorCode; message?: string; retryAfterSec?: number } = {
+    code: err.code,
+  }
   // 只有固定静态文案才会出现在这里（绝不回显请求体/令牌/路径值）。
   if (err.message && err.message !== err.code) error.message = err.message
   if (err.retryAfterSec !== undefined) error.retryAfterSec = err.retryAfterSec
+  if (err.details) Object.assign(error, err.details)
   return { ok: false, error }
 }
 
@@ -165,6 +186,22 @@ function sendJson(
   res.setHeader('x-content-type-options', 'nosniff')
   if (extraHeaders) for (const [name, value] of Object.entries(extraHeaders)) res.setHeader(name, value)
   res.end(JSON.stringify(body))
+}
+
+function sendBinary(
+  res: ServerResponse,
+  status: number,
+  bytes: Uint8Array,
+  headers: Record<string, string | undefined> = {},
+): void {
+  if (res.headersSent) return
+  res.statusCode = status
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('x-content-type-options', 'nosniff')
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined) res.setHeader(name, value)
+  }
+  res.end(bytes)
 }
 
 /** 读取 JSON 对象体：content-type 必须 application/json；体积上限；空/畸形/非对象 → 400；超限 → 413。 */
@@ -204,10 +241,95 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** PATCH upload 用的原始字节体：不做 JSON 解析；超过 maxBytes 读完丢弃后抛 413。 */
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
+  const chunks: Buffer[] = []
+  let total = 0
+  let tooLarge = false
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    total += buf.length
+    if (total > maxBytes) {
+      tooLarge = true
+      chunks.length = 0
+    } else if (!tooLarge) {
+      chunks.push(buf)
+    }
+  }
+  if (tooLarge) throw new HttpError(413, 'too-large', 'request body is too large')
+  return new Uint8Array(Buffer.concat(chunks))
+}
+
+/** 固定窗口字节限速（上传字节）：used + bytes > limit 时拒绝，不消耗。 */
+class FixedWindowByteLimiter {
+  private readonly buckets = new Map<string, { windowStart: number; used: number }>()
+
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+  ) {}
+
+  consume(key: string, now: number, bytes: number): { allowed: boolean; retryAfterSec: number } {
+    const bucket = this.buckets.get(key)
+    if (!bucket || now < bucket.windowStart || now >= bucket.windowStart + this.windowMs) {
+      if (bytes > this.limit) {
+        this.buckets.set(key, { windowStart: now, used: 0 })
+        return { allowed: false, retryAfterSec: Math.max(1, Math.ceil(this.windowMs / 1000)) }
+      }
+      this.buckets.set(key, { windowStart: now, used: bytes })
+      return { allowed: true, retryAfterSec: 0 }
+    }
+    if (bucket.used + bytes > this.limit) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((bucket.windowStart + this.windowMs - now) / 1000),
+      )
+      return { allowed: false, retryAfterSec }
+    }
+    bucket.used += bytes
+    return { allowed: true, retryAfterSec: 0 }
+  }
+}
+
 function assertVaultId(vaultId: unknown): asserts vaultId is string {
   if (typeof vaultId !== 'string' || !isHubVaultId(vaultId)) {
     throw new HttpError(400, 'bad-request', 'invalid vaultId')
   }
+}
+
+function assertBlobIdParam(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !isHubBlobId(value)) {
+    throw new HttpError(400, 'bad-request', 'invalid blobId')
+  }
+}
+
+function assertUploadIdParam(value: unknown): asserts value is string {
+  if (!isHubUploadId(value)) throw new HttpError(400, 'bad-request', 'invalid uploadId')
+}
+
+/** 解析并校验单段 Range（`bytes=a-b` / `bytes=a-` / `bytes=-n`）；越界/不可解析/多段返回 null。
+ * 返回的 end 已保证 < size；`bytes=a-b` 中 b>=size 之类按任务口径算越界（416）。 */
+function parseSingleRange(
+  header: string,
+  size: number,
+): { start: number; end: number } | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (!match) return null
+  const [, startRaw, endRaw] = match
+  if (startRaw === '' && endRaw === '') return null
+  if (size === 0) return null
+  if (startRaw === '') {
+    const suffix = Number(endRaw)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null
+    const start = Math.max(0, size - suffix)
+    return { start, end: size - 1 }
+  }
+  const start = Number(startRaw)
+  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return null
+  if (endRaw === '') return { start, end: size - 1 }
+  const end = Number(endRaw)
+  if (!Number.isSafeInteger(end) || end < start || end >= size) return null
+  return { start, end }
 }
 
 function assertDeviceInput(body: Record<string, unknown>): { deviceId: string; platform: Platform } {
@@ -252,6 +374,10 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   const enrollLimiter = new FixedWindowRateLimiter(
     options.enrollRateLimit?.limit ?? DEFAULT_ENROLL_RATE_LIMIT.limit,
     options.enrollRateLimit?.windowMs ?? DEFAULT_ENROLL_RATE_LIMIT.windowMs,
+  )
+  const uploadLimiter = new FixedWindowByteLimiter(
+    options.uploadRateLimit?.bytes ?? DEFAULT_UPLOAD_RATE_LIMIT.bytes,
+    options.uploadRateLimit?.windowMs ?? DEFAULT_UPLOAD_RATE_LIMIT.windowMs,
   )
 
   const remoteOf = (req: IncomingMessage): string | undefined => {
@@ -382,7 +508,8 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
         ok: true,
         seq: snapshot.seq,
         devices,
-        bytes: 0,
+        // H2：已完成 blob 的实际字节数（不含进行中上传的声明预留；预留只在配额准入时计入）。
+        bytes: Object.values(snapshot.blobs ?? {}).reduce((sum, blob) => sum + blob.ctSize, 0),
         quota: snapshot.quotaBytes,
       },
       vaultId,
@@ -548,8 +675,292 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  /** 设备 Bearer 鉴权（blob 路由）：token 只作用于其所属 vault；吊销/错 token 与 H1 一致。 */
+  const authenticateBlobDevice = (
+    req: IncomingMessage,
+  ): { vaultId: string; deviceId: string; tokenHash: string } => {
+    const token = bearerToken(req)
+    if (!token) throw new HttpError(401, 'unauthorized')
+    const tokenHash = hashToken(token)
+    const vaultId = store.findVaultIdByTokenHash(tokenHash)
+    if (!vaultId) throw new HttpError(401, 'unauthorized')
+    const vault = store.getVault(vaultId)
+    let device: DeviceRecord | undefined
+    if (vault) {
+      for (const d of Object.values(vault.devices)) {
+        if (d.tokenHash === tokenHash) {
+          device = d
+          break
+        }
+      }
+    }
+    if (!device) throw new HttpError(401, 'unauthorized')
+    if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
+    return { vaultId, deviceId: device.deviceId, tokenHash }
+  }
+
+  const blobHeadHandler: Handler = async ({ req, params }) => {
+    const auth = authenticateBlobDevice(req)
+    const blobId = params.blobId ?? ''
+    assertBlobIdParam(blobId)
+    const stat = await store.statBlob(auth.vaultId, blobId)
+    if (!stat) {
+      return {
+        status: 404,
+        binary: new Uint8Array(0),
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    return {
+      status: 200,
+      binary: new Uint8Array(0),
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(stat.size),
+        'accept-ranges': 'bytes',
+      },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
+  const blobGetHandler: Handler = async ({ req, params }) => {
+    const auth = authenticateBlobDevice(req)
+    const blobId = params.blobId ?? ''
+    assertBlobIdParam(blobId)
+    const stat = await store.statBlob(auth.vaultId, blobId)
+    if (!stat) {
+      // GET 用 JSON 404 blob-missing（HEAD 无可读 body，只回 404）。
+      const body = JSON.stringify({
+        ok: false,
+        error: { code: 'blob-missing', message: 'blob not found' },
+      })
+      return {
+        status: 404,
+        binary: new TextEncoder().encode(body),
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(new TextEncoder().encode(body).length),
+        },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    const file = blobFilePath(store.dataDir, auth.vaultId, blobId)
+    const bytes = await readFile(file)
+    if (bytes.length !== stat.size) throw new HttpError(500, 'internal-error')
+    const base = { 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes' }
+    const rangeHeader = req.headers.range
+    if (rangeHeader === undefined) {
+      return {
+        status: 200,
+        binary: bytes,
+        headers: { ...base, 'content-length': String(bytes.length) },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    const rangeText = Array.isArray(rangeHeader) ? rangeHeader.join(',') : rangeHeader
+    const parsed = parseSingleRange(rangeText, stat.size)
+    if (!parsed) {
+      const body = new TextEncoder().encode(
+        JSON.stringify({ ok: false, error: { code: 'bad-request', message: 'range not satisfiable' } }),
+      )
+      return {
+        status: 416,
+        binary: body,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(body.length),
+          'content-range': `bytes */${stat.size}`,
+          'accept-ranges': 'bytes',
+        },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    const slice = bytes.subarray(parsed.start, parsed.end + 1)
+    return {
+      status: 206,
+      binary: slice,
+      headers: {
+        ...base,
+        'content-length': String(slice.length),
+        'content-range': `bytes ${parsed.start}-${parsed.end}/${stat.size}`,
+      },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
+  const uploadBeginHandler: Handler = async ({ req, params }) => {
+    const auth = authenticateBlobDevice(req)
+    const blobId = params.blobId ?? ''
+    assertBlobIdParam(blobId)
+    const body = await readJsonBody(req, maxBodyBytes)
+    const size = body.size
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+      throw new HttpError(400, 'bad-request', 'size must be a non-negative integer')
+    }
+    if (size > HUB_MAX_ENVELOPE_BYTES) {
+      throw new HttpError(413, 'too-large', 'blob is too large')
+    }
+    const result = await store.beginUpload(auth.vaultId, auth.deviceId, blobId, size, now())
+    if (result.kind === 'exists') {
+      return {
+        status: 200,
+        body: { ok: true, exists: true, blobId },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    if (result.kind === 'size-mismatch') {
+      throw new HttpError(409, 'size-mismatch', 'an active upload exists with a different size')
+    }
+    if (result.kind === 'quota-exceeded') {
+      throw new HttpError(413, 'quota-exceeded', 'vault quota exceeded')
+    }
+    return {
+      status: 201,
+      body: {
+        ok: true,
+        uploadId: result.session.uploadId,
+        offset: result.offset,
+        chunkSize: result.session.chunkSize,
+      },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
+  const uploadHeadHandler: Handler = async ({ req, params }) => {
+    const auth = authenticateBlobDevice(req)
+    const blobId = params.blobId ?? ''
+    assertBlobIdParam(blobId)
+    const uploadId = params.uploadId ?? ''
+    assertUploadIdParam(uploadId)
+    const info = await store.inspectUpload(auth.vaultId, auth.deviceId, uploadId, blobId, now())
+    if (!info) {
+      return {
+        status: 404,
+        binary: new Uint8Array(0),
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        vaultId: auth.vaultId,
+        deviceId: auth.deviceId,
+      }
+    }
+    // HEAD 没有 body：offset/size 通过响应头返回（客户端消费 Upload-Offset / Upload-Size）。
+    return {
+      status: 200,
+      binary: new Uint8Array(0),
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'upload-offset': String(info.offset),
+        'upload-size': String(info.size),
+      },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
+  const uploadPatchHandler: Handler = async ({ req, params }) => {
+    const auth = authenticateBlobDevice(req)
+    const blobId = params.blobId ?? ''
+    assertBlobIdParam(blobId)
+    const uploadId = params.uploadId ?? ''
+    assertUploadIdParam(uploadId)
+    const offsetHeader = req.headers['upload-offset']
+    if (typeof offsetHeader !== 'string' || !/^\d+$/.test(offsetHeader.trim())) {
+      throw new HttpError(400, 'bad-request', 'invalid Upload-Offset header')
+    }
+    const offset = Number(offsetHeader.trim())
+    if (!Number.isSafeInteger(offset)) {
+      throw new HttpError(400, 'bad-request', 'invalid Upload-Offset header')
+    }
+    let complete = false
+    const completeHeader = req.headers['upload-complete']
+    if (completeHeader !== undefined) {
+      const value = Array.isArray(completeHeader) ? completeHeader[0] : completeHeader
+      if (value === '1') complete = true
+      else if (value === '0') complete = false
+      else throw new HttpError(400, 'bad-request', 'invalid Upload-Complete header')
+    }
+    const contentType = req.headers['content-type']
+    if (
+      typeof contentType !== 'string' ||
+      !/^application\/octet-stream(?:\s*;|$)/i.test(contentType.trim())
+    ) {
+      throw new HttpError(400, 'bad-request', 'content-type must be application/octet-stream')
+    }
+    const data = await readRawBody(req, HUB_CHUNK_BYTES)
+    const rate = uploadLimiter.consume(`${auth.vaultId}:${auth.deviceId}`, now(), data.length)
+    if (!rate.allowed) {
+      throw new HttpError(429, 'rate-limited', 'upload rate limit exceeded', rate.retryAfterSec)
+    }
+    const result = await store.appendUploadChunk({
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+      uploadId,
+      blobId,
+      offset,
+      data,
+      complete,
+      now: now(),
+    })
+    switch (result.kind) {
+      case 'ok':
+        return {
+          status: 200,
+          body: { ok: true, offset: result.offset },
+          vaultId: auth.vaultId,
+          deviceId: auth.deviceId,
+        }
+      case 'complete':
+        return {
+          status: 200,
+          body: { ok: true, complete: true, blobId },
+          vaultId: auth.vaultId,
+          deviceId: auth.deviceId,
+        }
+      case 'offset-mismatch':
+        throw new HttpError(409, 'offset-mismatch', 'upload offset mismatch', undefined, {
+          offset: result.offset,
+        })
+      case 'not-found':
+        throw new HttpError(404, 'not-found', 'upload session not found')
+      case 'too-large':
+        throw new HttpError(413, 'too-large', 'chunk is too large')
+      case 'bad-request':
+        throw new HttpError(400, 'bad-request', 'chunk exceeds the declared upload size')
+      case 'blob-mismatch':
+        throw new HttpError(400, 'blob-mismatch', 'uploaded bytes do not match blobId')
+    }
+  }
+
   const routes: RouteDef[] = [
     route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
+    route('HEAD', 'HEAD /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobHeadHandler),
+    route('GET', 'GET /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobGetHandler),
+    route(
+      'POST',
+      'POST /bz/v1/blobs/:blobId/uploads',
+      ['bz', 'v1', 'blobs', ':blobId', 'uploads'],
+      uploadBeginHandler,
+    ),
+    route(
+      'HEAD',
+      'HEAD /bz/v1/blobs/:blobId/uploads/:uploadId',
+      ['bz', 'v1', 'blobs', ':blobId', 'uploads', ':uploadId'],
+      uploadHeadHandler,
+    ),
+    route(
+      'PATCH',
+      'PATCH /bz/v1/blobs/:blobId/uploads/:uploadId',
+      ['bz', 'v1', 'blobs', ':blobId', 'uploads', ':uploadId'],
+      uploadPatchHandler,
+    ),
     route('POST', 'POST /bz/v1/admin/vaults', ['bz', 'v1', 'admin', 'vaults'], createVaultHandler),
     route(
       'POST',
@@ -620,7 +1031,11 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
       status = result.status
       vaultLog = result.vaultId
       deviceLog = result.deviceId
-      sendJson(res, result.status, result.body)
+      if (result.binary !== undefined) {
+        sendBinary(res, result.status, result.binary, result.headers)
+      } else {
+        sendJson(res, result.status, result.body)
+      }
     } catch (err) {
       req.resume()
       let httpErr: HttpError
@@ -630,6 +1045,8 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
         httpErr = new HttpError(404, 'not-found', 'not found')
       } else if (err instanceof HubStoreError && err.code === 'bad-vault-id') {
         httpErr = new HttpError(400, 'bad-request', 'invalid vaultId')
+      } else if (err instanceof HubStoreError && err.code === 'bad-upload') {
+        httpErr = new HttpError(400, 'bad-request', 'invalid upload request')
       } else {
         httpErr = new HttpError(500, 'internal-error')
       }
@@ -680,10 +1097,10 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   const baseUrl = `http://${host.includes(':') ? `[${host}]` : host}:${actualPort}`
 
   let sweepTimer: NodeJS.Timeout | undefined
-  const sweepIntervalMs = options.sweepIntervalMs ?? 0
+  const sweepIntervalMs = options.sweepIntervalMs ?? INVITE_SWEEP_INTERVAL_MS
   if (sweepIntervalMs > 0) {
     sweepTimer = setInterval(() => {
-      void store.sweepExpiredSecrets().catch(() => undefined)
+      void Promise.all([store.sweepExpiredSecrets(), store.sweepStorage()]).catch(() => undefined)
     }, sweepIntervalMs)
     sweepTimer.unref?.()
   }
@@ -695,6 +1112,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     store,
     server,
     sweepExpiredSecrets: () => store.sweepExpiredSecrets(),
+    sweepStorage: () => store.sweepStorage(),
     close: async () => {
       if (sweepTimer) clearInterval(sweepTimer)
       await new Promise<void>((resolve, reject) => {
