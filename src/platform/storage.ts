@@ -4,7 +4,7 @@
  */
 import { randomHex } from '../core/crypto'
 import { toBase64, fromBase64, utf8Decode, utf8Encode } from '../core/bytes'
-import type { ConflictRecord, LedgerEntry, VersionEntry } from '../core/types'
+import type { ConflictRecord, DeletionBatch, LedgerEntry, VersionEntry } from '../core/types'
 import { parentDir, type FilePort } from './file-port'
 
 export class PluginStore {
@@ -229,6 +229,66 @@ export class ConflictStore {
   async clearResolved(): Promise<void> {
     const resolved = this.items.filter((item) => item.status === 'resolved')
     for (const item of resolved) await this.remove(item.id)
+  }
+}
+
+/** 待确认删除批次：持久化在插件 .store（deletion-batches/index.json），重载仍在。 */
+export class DeletionBatchStore {
+  private store: PluginStore
+  private items: DeletionBatch[] = []
+  private loaded = false
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return
+    const raw = await this.store.readJson<DeletionBatch[]>('deletion-batches/index.json', [])
+    this.items = Array.isArray(raw)
+      ? raw.filter(
+          (item): item is DeletionBatch =>
+            Boolean(
+              item &&
+                typeof item.id === 'string' &&
+                (item.direction === 'remote' || item.direction === 'local') &&
+                Array.isArray(item.files),
+            ),
+        )
+      : []
+    this.loaded = true
+  }
+
+  list(): DeletionBatch[] {
+    return [...this.items].sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  find(id: string): DeletionBatch | undefined {
+    return this.items.find((item) => item.id === id)
+  }
+
+  async add(batch: DeletionBatch): Promise<void> {
+    await this.load()
+    this.items = [...this.items.filter((item) => item.id !== batch.id), batch]
+    await this.save()
+  }
+
+  async update(batch: DeletionBatch): Promise<void> {
+    await this.load()
+    const idx = this.items.findIndex((item) => item.id === batch.id)
+    if (idx === -1) this.items.push(batch)
+    else this.items[idx] = batch
+    await this.save()
+  }
+
+  async remove(id: string): Promise<void> {
+    await this.load()
+    this.items = this.items.filter((item) => item.id !== id)
+    await this.save()
+  }
+
+  private async save(): Promise<void> {
+    await this.store.writeJsonAtomic('deletion-batches/index.json', this.items)
   }
 }
 

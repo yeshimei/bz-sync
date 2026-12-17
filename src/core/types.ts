@@ -53,6 +53,27 @@ export interface SyncState {
 
 export type TransportKind = 'http' | 'ws'
 
+export type DeletionBatchDirection = 'remote' | 'local'
+
+export interface DeletionBatchEntry {
+  path: string
+  /** 审批时本地文件 hash（用于确认删除时核对是否已改；本地批次为删除前基线 hash） */
+  hash: string
+}
+
+/** 待确认删除批次：持久化在插件 .store，不进笔记库/不同步，直到用户处理或对端已不再要求删除。 */
+export interface DeletionBatch {
+  id: string
+  direction: DeletionBatchDirection
+  peerId: string
+  peerName: string
+  createdAt: number
+  files: DeletionBatchEntry[]
+  count: number
+  total: number
+  percent: number
+}
+
 /** 文件历史版本：内容在 blobs 里按 hash 存，索引只记元信息。 */
 export interface VersionEntry {
   path: string
