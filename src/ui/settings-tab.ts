@@ -2,7 +2,8 @@
 import { PluginSettingTab, Setting, type Plugin } from 'obsidian'
 
 import { hasWebCrypto } from '../core/crypto'
-import { formatRelative, makeButton, makeCard } from './common'
+import { hostOfAddress, isPrivateLanIPv4 } from '../platform/lan-address'
+import { addressReasonText, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
 import { ConfirmModal, PairModal } from './center'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
@@ -111,10 +112,27 @@ export class SyncSettingTab extends PluginSettingTab {
 
         const info = makeCard(el, 'bz-sync-server-card')
         info.createDiv({ text: t('settings.server.addresses'), cls: 'bz-sync-section-title' })
-        info.createDiv({
-          text: this.host.addresses().join('  ·  ') || '—',
-          cls: 'bz-sync-mono bz-sync-addresses',
-        })
+        const port = this.host.server?.port ?? this.host.settings.port
+        const views = this.host.addressViews()
+        const usable = views.filter((view) => view.usable)
+        if (usable.length === 0) {
+          info.createDiv({ text: t('settings.server.noAddresses'), cls: 'bz-sync-muted bz-sync-addresses' })
+        } else {
+          for (const view of usable) {
+            info.createDiv({ text: formatLanAddress(view, port), cls: 'bz-sync-mono bz-sync-addresses' })
+          }
+        }
+        if (views.length > 0) {
+          const details = info.createEl('details', { cls: 'bz-sync-all-addresses' })
+          details.createEl('summary', { text: t('settings.server.allAddresses') })
+          for (const view of views) {
+            const line = details.createDiv({ cls: 'bz-sync-address-line' })
+            line.createSpan({ text: `${view.name} · ${view.address}`, cls: 'bz-sync-mono' })
+            if (!view.usable && view.reason) {
+              line.createSpan({ text: ` · ${addressReasonText(t, view.reason)}`, cls: 'bz-sync-muted' })
+            }
+          }
+        }
         const codeRow = info.createDiv('bz-sync-code-row')
         codeRow.createDiv({ text: this.host.ensurePairCode().code, cls: 'bz-sync-code' })
         makeButton(codeRow, t('settings.server.refresh'), () => {
@@ -134,7 +152,9 @@ export class SyncSettingTab extends PluginSettingTab {
       el.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-muted bz-sync-note' })
     }
     const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
-    const nearby = this.host.discoveredPeers().filter((peer) => !pairedIds.has(peer.deviceId))
+    const nearby = this.host
+      .discoveredPeers()
+      .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
     if (nearby.length > 0) {
       new Setting(el).setName(t('settings.discovered.heading')).setHeading()
       el.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })

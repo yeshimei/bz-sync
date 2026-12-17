@@ -19,7 +19,8 @@ import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
-import { startSyncServer, lanAddresses, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { allLanAddresses, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
 import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
 import { ReplayCache } from './platform/replay-cache'
@@ -357,15 +358,25 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.pairCode
   }
 
+  private networkInterfaces(): NetworkInterfaceMap {
+    const os = this.nodeBuiltin('os') as { networkInterfaces?: () => NetworkInterfaceMap } | null
+    if (!os || typeof os.networkInterfaces !== 'function') return {}
+    try {
+      return os.networkInterfaces() ?? {}
+    } catch {
+      return {}
+    }
+  }
+
+  /** 全部网卡地址及排除原因；「查看全部地址」折叠区用。 */
+  addressViews(): LanAddressView[] {
+    return allLanAddresses(this.networkInterfaces())
+  }
+
+  /** 可供其他设备连接的可用地址（仅私有 IPv4，绝不回退 127.0.0.1）。 */
   addresses(): string[] {
-    const os = this.nodeBuiltin('os') as {
-      networkInterfaces?: () => Record<string, Array<{ family: string; address: string; internal: boolean }> | undefined>
-    } | null
-    if (!os || typeof os.networkInterfaces !== 'function') return [`127.0.0.1:${this.server?.port ?? this.settings.port}`]
     const port = this.server?.port ?? this.settings.port
-    const list = lanAddresses(() => os.networkInterfaces?.() ?? {})
-    if (list.length === 0) return [`127.0.0.1:${port}`]
-    return list.map((ip) => `${ip}:${port}`)
+    return usableLanAddresses(this.networkInterfaces()).map((entry) => `${entry.address}:${port}`)
   }
 
   private cleanVaultPath(path: string): string {
@@ -418,7 +429,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const info = this.ensurePairCode()
     return buildPairingLink({
       v: 2,
-      address: address ?? this.addresses()[0] ?? `127.0.0.1:${this.settings.port}`,
+      address: address ?? this.addresses()[0] ?? '',
       code: info.code,
       secret: info.secret,
       deviceId: this.state.deviceId,
