@@ -4,6 +4,44 @@ import { connectionSignature, defaultSettings, normalizeSettings } from '../src/
 import type { Settings } from '../src/core/types'
 
 describe('settings peer diagnostics', () => {
+  it('旧配置迁移 lastGoodAddress，保留合法 lastDiscoveredAddress，坏值丢弃并可往返', () => {
+    const settings = normalizeSettings({
+      peers: [
+        { id: 'old', token: 't', address: '192.168.1.5:8747' },
+        {
+          id: 'explicit',
+          token: 't',
+          address: '192.168.1.5:8747',
+          lastGoodAddress: 'http://192.168.1.8:8747/',
+          lastDiscoveredAddress: '192.168.1.9:8747',
+        },
+        { id: 'bad', token: 't', address: 'not-an-address', lastGoodAddress: 'nope', lastDiscoveredAddress: 'also bad' },
+        { id: 'badlg', token: 't', address: '192.168.1.5:8747', lastGoodAddress: 'bad value' },
+      ],
+    })
+    expect(settings.peers[0]).toMatchObject({ address: '192.168.1.5:8747', lastGoodAddress: '192.168.1.5:8747' })
+    expect(settings.peers[0]?.lastDiscoveredAddress).toBeUndefined()
+    expect(settings.peers[1]).toMatchObject({
+      address: '192.168.1.5:8747',
+      lastGoodAddress: '192.168.1.8:8747',
+      lastDiscoveredAddress: '192.168.1.9:8747',
+    })
+    expect(settings.peers[2]).toMatchObject({
+      address: '',
+      lastGoodAddress: undefined,
+      lastDiscoveredAddress: undefined,
+    })
+    expect(settings.peers[3]?.lastGoodAddress).toBeUndefined()
+
+    const again = normalizeSettings({ peers: settings.peers })
+    expect(again.peers[0]?.lastGoodAddress).toBe('192.168.1.5:8747')
+    expect(again.peers[1]).toMatchObject({
+      lastGoodAddress: '192.168.1.8:8747',
+      lastDiscoveredAddress: '192.168.1.9:8747',
+    })
+    expect(again.peers[2]).toMatchObject({ address: '', lastGoodAddress: undefined, lastDiscoveredAddress: undefined })
+  })
+
   it('重载后 encryption-failed 分类不降级成 unknown，仍按加密失败提示', () => {
     const settings = normalizeSettings({
       peers: [
@@ -102,6 +140,8 @@ describe('settings peer diagnostics', () => {
     diagnosticOnly.peers[0]!.lastSuccessAt = 5
     diagnosticOnly.peers[0]!.lastSyncAt = 9
     diagnosticOnly.peers[0]!.lastSeenAt = 11
+    diagnosticOnly.peers[0]!.lastGoodAddress = '192.168.1.5:8747'
+    diagnosticOnly.peers[0]!.lastDiscoveredAddress = '192.168.1.9:8747'
     expect(connectionSignature(diagnosticOnly)).toBe(sig)
 
     const mutations: Array<(settings: Settings) => void> = [

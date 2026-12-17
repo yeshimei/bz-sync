@@ -1,6 +1,6 @@
 /** 设置默认值与归一：坏值不炸插件，全部落回安全默认。 */
 import { randomHex } from './crypto'
-import { normalizeErrorCode } from './diagnosis'
+import { normalizeAddress, normalizeErrorCode } from './diagnosis'
 import type { PeerConfig, Platform, Settings } from './types'
 
 export const DEFAULT_PORT = 8747
@@ -62,10 +62,23 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     const at = typeof peer.lastFailure.at === 'number' && Number.isFinite(peer.lastFailure.at) ? peer.lastFailure.at : null
     if (at !== null) lastFailure = { code: code === 'ok' ? 'unknown' : code, at }
   }
+  const address = normalizeAddress(String(peer.address || ''))
+  // 旧配置没有 lastGoodAddress → 从合法 address 迁移；显式存在但非法的坏值丢弃，不回退成别的值
+  let lastGoodAddress: string | undefined
+  if (peer.lastGoodAddress === undefined || peer.lastGoodAddress === null) {
+    if (address) lastGoodAddress = address
+  } else if (typeof peer.lastGoodAddress === 'string') {
+    const good = normalizeAddress(peer.lastGoodAddress)
+    if (good) lastGoodAddress = good
+  }
+  const lastDiscoveredAddress =
+    typeof peer.lastDiscoveredAddress === 'string'
+      ? normalizeAddress(peer.lastDiscoveredAddress) || undefined
+      : undefined
   return {
     id: String(peer.id),
     name: String(peer.name || peer.address || '设备'),
-    address: String(peer.address || '').replace(/^https?:\/\//, '').replace(/\/+$/, ''),
+    address,
     token: String(peer.token),
     platform,
     hasServer: peer.hasServer !== false,
@@ -81,6 +94,8 @@ function normalizePeer(raw: unknown): PeerConfig | null {
         : typeof peer.lastSyncAt === 'number' && Number.isFinite(peer.lastSyncAt)
           ? peer.lastSyncAt
           : undefined,
+    lastGoodAddress,
+    lastDiscoveredAddress,
   }
 }
 

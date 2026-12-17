@@ -1,0 +1,76 @@
+import { describe, expect, it } from 'vitest'
+
+import { markPeerAddressGood, peerAddressCandidates, recordPeerDiscovery } from '../src/core/peer-address'
+import type { PeerConfig } from '../src/core/types'
+
+function makePeer(overrides: Partial<PeerConfig> = {}): PeerConfig {
+  return {
+    id: 'peer-1',
+    name: '书房电脑',
+    address: '192.168.1.5:8747',
+    token: 'test-token',
+    platform: 'desktop',
+    hasServer: true,
+    autoSync: true,
+    transport: 'ws',
+    ...overrides,
+  }
+}
+
+describe('peer address memory', () => {
+  it('候选按 当前→上次可用→发现候补 排序，归一后去重并丢弃非法值', () => {
+    const peer = makePeer({
+      address: 'http://192.168.1.5:8747/',
+      lastGoodAddress: '192.168.1.5:8747',
+      lastDiscoveredAddress: '192.168.1.6:8747',
+    })
+    expect(peerAddressCandidates(peer)).toEqual([
+      { address: '192.168.1.5:8747', source: 'current' },
+      { address: '192.168.1.6:8747', source: 'discovered' },
+    ])
+
+    expect(
+      peerAddressCandidates({
+        address: 'not-an-address',
+        lastGoodAddress: '10.0.0.2:8747',
+        lastDiscoveredAddress: 'bad value',
+      }),
+    ).toEqual([{ address: '10.0.0.2:8747', source: 'last-good' }])
+
+    expect(peerAddressCandidates(makePeer({ address: '', lastGoodAddress: undefined, lastDiscoveredAddress: undefined }))).toEqual([])
+    expect(
+      peerAddressCandidates({
+        address: '192.168.1.5:8747',
+        lastGoodAddress: '192.168.1.6:8747',
+        lastDiscoveredAddress: '192.168.1.7:8747',
+      }),
+    ).toEqual([
+      { address: '192.168.1.5:8747', source: 'current' },
+      { address: '192.168.1.6:8747', source: 'last-good' },
+      { address: '192.168.1.7:8747', source: 'discovered' },
+    ])
+  })
+
+  it('发现到已配对设备只写合法候补地址，绝不改当前 address 或上次可用地址', () => {
+    const peer = makePeer()
+    expect(recordPeerDiscovery(peer, 'http://192.168.1.9:8747/')).toBe(true)
+    expect(peer.lastDiscoveredAddress).toBe('192.168.1.9:8747')
+    expect(peer.address).toBe('192.168.1.5:8747')
+    expect(peer.lastGoodAddress).toBeUndefined()
+
+    expect(recordPeerDiscovery(peer, '192.168.1.9:8747')).toBe(false)
+    expect(recordPeerDiscovery(peer, 'not-an-address')).toBe(false)
+    expect(peer.lastDiscoveredAddress).toBe('192.168.1.9:8747')
+    expect(peer.address).toBe('192.168.1.5:8747')
+  })
+
+  it('只有验证成功才把归一地址同时写成当前地址与上次可用地址；非法值不动', () => {
+    const peer = makePeer({ address: '192.168.1.5:8747', lastGoodAddress: '192.168.1.4:8747' })
+    expect(markPeerAddressGood(peer, 'http://192.168.1.8:8747/')).toBe(true)
+    expect(peer.address).toBe('192.168.1.8:8747')
+    expect(peer.lastGoodAddress).toBe('192.168.1.8:8747')
+    expect(markPeerAddressGood(peer, 'bad')).toBe(false)
+    expect(peer.address).toBe('192.168.1.8:8747')
+    expect(peer.lastGoodAddress).toBe('192.168.1.8:8747')
+  })
+})

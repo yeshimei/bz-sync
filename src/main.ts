@@ -20,6 +20,7 @@ import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
+import { recordPeerDiscovery } from './core/peer-address'
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
@@ -752,12 +753,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.discovered.set(peer.deviceId, peer)
     const known = this.settings.peers.find((item) => item.id === peer.deviceId)
     if (!known) return
-    // 已配对地址是可信来源，UDP 只做“发现”，不能改写它，否则广播可被伪造。
-    let changed = false
-    if (!known.address) {
-      known.address = peer.address
-      changed = true
-    }
+    // UDP 未鉴权：只把合法地址记为候补（lastDiscoveredAddress），绝不直接写当前 address
+    const changed = recordPeerDiscovery(known, peer.address)
     known.lastSeenAt = peer.lastSeenAt
     if (changed) void this.saveSettings().then(() => this.updateStatus())
   }
