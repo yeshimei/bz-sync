@@ -388,6 +388,11 @@ export async function sealHubMeta(
   if (!isHubEntryMeta(input.meta)) throw new Error('bad-meta')
   assertEntryMetaForKey(input.key, input.meta)
   const plain = utf8Encode(JSON.stringify(input.meta))
+  // 加密前按容器长度精确预检（base64url 无填充长度 = ceil(bytes*4/3)）：超限的 meta 不进入随机数/派生/加密。
+  const encodedLength = Math.ceil(
+    ((META_HEADER_LEN + GCM_TAG_LEN + plain.length) * 4) / 3,
+  )
+  if (encodedLength > HUB_MAX_META_BYTES) throw new Error('meta-too-large')
   const nonce = randomBytes(META_NONCE_LEN)
   const keys = derived ? await verifyDerived(vk, derived) : await deriveHubKeys(vk)
   const cipher = await aesGcmSeal(
@@ -396,9 +401,7 @@ export async function sealHubMeta(
     plain,
     metaAad(input.vaultId, input.key, input.v),
   )
-  const metaC = toBase64Url(concatBytes([META_MAGIC, nonce, cipher]))
-  if (metaC.length > HUB_MAX_META_BYTES) throw new Error('meta-too-large')
-  return metaC
+  return toBase64Url(concatBytes([META_MAGIC, nonce, cipher]))
 }
 
 /** 解开并校验 meta 形状；换 VK / vaultId / key / v 或改一个字节都会被 AEAD 拒绝。 */

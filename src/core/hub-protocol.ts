@@ -40,7 +40,7 @@ export const HUB_MAX_META_BYTES = 16 * 1024
 export const HUB_MAX_INVITE_LINK_LENGTH = 4096
 /** hub 基址（含反代前缀）长度上限 */
 export const HUB_MAX_HUB_URL_LENGTH = 2048
-/** hub 基址 pathname 长度上限 */
+/** hub 基址 pathname 长度上限（含前导 `/`；路径内容最多 1023 个字符） */
 export const HUB_MAX_HUB_PATH_LENGTH = 1024
 
 // ---------------------------------------------------------------------------

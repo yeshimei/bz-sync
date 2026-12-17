@@ -668,6 +668,16 @@ describe('hub crypto size limits (H0 M-3)', () => {
         meta: { ...fileMeta, p: 'a'.repeat(HUB_MAX_META_BYTES) },
       }),
     ).rejects.toThrow('meta-too-large')
+    // R1: the size precheck happens before nonce/derived-key verification/encryption. Passing mismatched
+    // derived keys must still yield meta-too-large (not derived-key-mismatch) for an oversized meta.
+    const keysOtherVk = await deriveHubKeys(wrongVk)
+    await expect(
+      sealHubMeta(
+        vk,
+        { vaultId, key: metaKey, v: 1, meta: { ...fileMeta, p: 'a'.repeat(HUB_MAX_META_BYTES) } },
+        keysOtherVk,
+      ),
+    ).rejects.toThrow('meta-too-large')
     await expect(
       openHubMeta(vk, {
         vaultId,
