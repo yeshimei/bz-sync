@@ -56,18 +56,20 @@ export function platformLabel(t: T, platform: string | undefined): string {
 }
 
 export interface PeerFailureLines {
-  /** 持久化的上次失败：仅在没有本次测试结果时显示，避免同一错误与本次结果并排重复 */
+  /** 持久化的上次失败：仅在没有更晚的本次测试结果时显示，避免同一错误并排重复 */
   persisted?: { code: DiagnosisCode; at: number }
-  /** 本次测试结果（成功或失败都代表「本次」，成功时由调用方渲染成功文案） */
-  current?: { ok: boolean; code: DiagnosisCode }
+  /** 本次测试结果（成功或失败都代表「本次」；带时间用于与新发生的失败比较） */
+  current?: { ok: boolean; code: DiagnosisCode; at: number }
 }
 
 export function peerFailureLines(
   peer: { lastFailure?: { code: DiagnosisCode; at: number } },
-  current?: { ok: boolean; code: DiagnosisCode },
+  current?: { ok: boolean; code: DiagnosisCode; at: number },
 ): PeerFailureLines {
-  if (current) return { current: { ok: current.ok, code: current.code } }
-  return peer.lastFailure ? { persisted: peer.lastFailure } : {}
+  if (!current) return peer.lastFailure ? { persisted: peer.lastFailure } : {}
+  // 本次结果早于持久化失败（例如测试成功后自动同步又失败）时不抑制新失败，也不再显示过期的本次结果
+  if (peer.lastFailure && current.at < peer.lastFailure.at) return { persisted: peer.lastFailure }
+  return { current: { ok: current.ok, code: current.code, at: current.at } }
 }
 
 export function makeButton(
