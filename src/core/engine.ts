@@ -8,7 +8,8 @@ import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from '
 import { normalizeVaultPath, shouldIgnore } from './path'
 import { planFiles, type PlanItem } from './planner'
 import { checkDeleteGuard } from './delete-guard'
-import { classifyFailure, recordPeerDiagnosis } from './diagnosis'
+import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type DiagnosisCode } from './diagnosis'
+import { backoffDelay, isUnrecoverableCode } from './backoff'
 import {
   emptyState,
   mergeAgreement,
@@ -40,6 +41,14 @@ import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
 import { PeerClient, type HttpFn, type PeerTransport } from '../platform/client'
 
+/** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
+export interface EngineClock {
+  now(): number
+  setTimeout(fn: () => void, ms: number): number
+  clearTimeout(handle: number): void
+  random(): number
+}
+
 export interface EngineDeps {
   port: FilePort
   store: PluginStore
@@ -69,6 +78,24 @@ export interface EngineDeps {
   reloadPlugin: (id: string) => Promise<void>
   onStatus: () => void
   log: (message: string) => void
+  /** 测试注入的时钟；默认 Date.now / window 定时器 / Math.random */
+  clock?: EngineClock
+  /** 是否处于前台；默认看 document.visibilityState（无 document 视为可见） */
+  isForeground?: () => boolean
+}
+
+/** 单台设备的退避快照：失败计数只在内存，重载后归零。 */
+export interface PeerRetrySnapshot {
+  failures: number
+  stopped: boolean
+  nextAt?: number
+}
+
+interface RetryState {
+  failures: number
+  stopped: boolean
+  timer: number | null
+  nextAt?: number
 }
 
 export interface EngineStatus {
@@ -76,7 +103,7 @@ export interface EngineStatus {
   conflicts: number
   lastSyncAt?: number
   lastError?: string
-  peers: Array<{ peer: PeerConfig; syncing: boolean; lastSyncAt?: number }>
+  peers: Array<{ peer: PeerConfig; syncing: boolean; lastSyncAt?: number; retry?: PeerRetrySnapshot }>
 }
 
 export class SyncEngine {
@@ -98,9 +125,21 @@ export class SyncEngine {
   private syncTimer: number | null = null
   private intervalTimer: number | null = null
   private disposed = false
+  private readonly clock: EngineClock
+  private readonly foreground: () => boolean
+  private retries = new Map<string, RetryState>()
+  private retryQueue = new Set<string>()
+  private drainingRetries = false
 
   constructor(deps: EngineDeps) {
     this.deps = deps
+    this.clock = deps.clock ?? {
+      now: () => Date.now(),
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (handle) => window.clearTimeout(handle),
+      random: () => Math.random(),
+    }
+    this.foreground = deps.isForeground ?? (() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
     this.blobs = new BlobStore(deps.store)
     this.conflicts = new ConflictStore(deps.store)
     this.undo = new UndoStore(deps.store)
@@ -141,6 +180,8 @@ export class SyncEngine {
 
   dispose(): void {
     this.disposed = true
+    this.retryQueue.clear()
+    for (const state of this.retries.values()) this.clearRetryTimer(state)
     if (this.refreshTimer) window.clearTimeout(this.refreshTimer)
     if (this.syncTimer) window.clearTimeout(this.syncTimer)
     if (this.intervalTimer) window.clearInterval(this.intervalTimer)
@@ -157,6 +198,7 @@ export class SyncEngine {
         peer,
         syncing: this.syncingPeers.has(peer.id),
         lastSyncAt: peer.lastSyncAt,
+        retry: this.retrySnapshot(peer.id),
       })),
     }
   }
@@ -382,22 +424,188 @@ export class SyncEngine {
     this.startInterval()
   }
 
+  // ───────────────────────────── 每设备退避 / 恢复 ─────────────────────────────
+
+  private retrySnapshot(peerId: string): PeerRetrySnapshot {
+    const state = this.retries.get(peerId)
+    if (!state) return { failures: 0, stopped: false }
+    return {
+      failures: state.failures,
+      stopped: state.stopped,
+      ...(state.nextAt !== undefined ? { nextAt: state.nextAt } : {}),
+    }
+  }
+
+  private ensureRetry(peerId: string): RetryState {
+    let state = this.retries.get(peerId)
+    if (!state) {
+      state = { failures: 0, stopped: false, timer: null }
+      this.retries.set(peerId, state)
+    }
+    return state
+  }
+
+  private clearRetryTimer(state: RetryState): void {
+    if (state.timer !== null) {
+      this.clock.clearTimeout(state.timer)
+      state.timer = null
+    }
+    state.nextAt = undefined
+  }
+
+  private resetRetry(peerId: string): void {
+    this.retryQueue.delete(peerId)
+    const state = this.retries.get(peerId)
+    if (!state) return
+    this.clearRetryTimer(state)
+    state.failures = 0
+    state.stopped = false
+  }
+
+  /** 成功/停止/手动同步时清掉所有待触发的退避；不动失败计数。 */
+  private clearRetryTriggers(): void {
+    this.retryQueue.clear()
+    for (const state of this.retries.values()) this.clearRetryTimer(state)
+  }
+
+  private armRetry(peerId: string, failures: number): void {
+    const state = this.ensureRetry(peerId)
+    this.clearRetryTimer(state)
+    if (this.disposed) return
+    const delay = backoffDelay(failures, this.clock.random)
+    state.nextAt = this.clock.now() + delay
+    state.timer = this.clock.setTimeout(() => {
+      state.timer = null
+      state.nextAt = undefined
+      // 隐藏期间不发起同步；到点的退避不丢，恢复事件会用持久化的失败状态立刻重试
+      if (this.disposed || !this.foreground()) return
+      this.retryQueue.add(peerId)
+      void this.drainRetryQueue()
+    }, delay)
+  }
+
+  /** 自动同步/定时 tick 是否应跳过这台设备（正在退避或已停止）。 */
+  private autoRetryDeferred(peerId: string): boolean {
+    const state = this.retries.get(peerId)
+    if (!state) return false
+    return state.stopped || state.timer !== null || this.retryQueue.has(peerId)
+  }
+
+  /** 手动同步优先：清掉该设备下一次定时，并解除不可恢复停止（失败计数不归零）。 */
+  private beginManualSync(peerId: string): void {
+    this.retryQueue.delete(peerId)
+    const state = this.ensureRetry(peerId)
+    this.clearRetryTimer(state)
+    state.stopped = false
+  }
+
+  private updateRetryAfterSync(peerId: string, ok: boolean, manual: boolean, code: DiagnosisCode): void {
+    if (ok) {
+      this.resetRetry(peerId)
+      return
+    }
+    const state = this.ensureRetry(peerId)
+    if (manual) {
+      if (isUnrecoverableCode(code)) {
+        state.stopped = true
+        this.clearRetryTimer(state)
+        return
+      }
+      state.stopped = false
+      // 手动失败不增加失败计数；仍排下一次自动重试（按已有档位，否则第一档）
+      this.armRetry(peerId, Math.max(1, state.failures))
+      return
+    }
+    state.failures = Math.min(state.failures + 1, 30)
+    if (isUnrecoverableCode(code)) {
+      state.stopped = true
+      this.clearRetryTimer(state)
+      return
+    }
+    this.armRetry(peerId, state.failures)
+  }
+
+  async drainRetryQueue(): Promise<void> {
+    if (this.drainingRetries || this.syncingAll || this.disposed) return
+    if (!this.foreground()) return
+    this.drainingRetries = true
+    try {
+      while (this.retryQueue.size > 0 && !this.disposed && this.foreground()) {
+        const next = this.retryQueue.values().next()
+        if (next.done) break
+        const peerId = next.value
+        this.retryQueue.delete(peerId)
+        if (this.retries.get(peerId)?.stopped) continue
+        const peer = this.deps.settings().peers.find((item) => item.id === peerId)
+        if (!peer || !peer.autoSync || !this.shouldInitiate(peer)) continue
+        await this.syncPeer(peerId, false)
+      }
+    } finally {
+      this.drainingRetries = false
+    }
+  }
+
+  /** visibilitychange 可见 / focus / online / 网卡变化后调用：立即重试此前失败的设备（跳过已停止的）。 */
+  resumeRetries(): void {
+    if (this.disposed || !this.foreground()) return
+    let queued = false
+    for (const peer of this.deps.settings().peers) {
+      if (!peer.autoSync || !this.shouldInitiate(peer)) continue
+      const state = this.retries.get(peer.id)
+      if (state?.stopped) continue
+      const failed = (state?.failures ?? 0) > 0 || peerConnectionState(peer) === 'failed'
+      if (!failed) continue
+      if (state) this.clearRetryTimer(state)
+      this.retryQueue.add(peer.id)
+      queued = true
+    }
+    if (queued) void this.drainRetryQueue()
+  }
+
+  /** 手动「测试连接」结果：不改失败计数；成功归零并解除停止，失败按分类决定是否停止。 */
+  noteManualTest(peerId: string, result: { ok: boolean; code: string }): void {
+    if (result.ok) {
+      this.resetRetry(peerId)
+      return
+    }
+    const state = this.ensureRetry(peerId)
+    if (isUnrecoverableCode(result.code)) {
+      state.stopped = true
+      this.clearRetryTimer(state)
+      return
+    }
+    state.stopped = false
+    if (state.failures > 0 && state.timer === null && !this.retryQueue.has(peerId)) {
+      this.armRetry(peerId, state.failures)
+    }
+  }
+
+  /** 连接相关设置 / 配对变化：清掉计数、停止标记与定时，让自动同步重新评估。 */
+  settingsChanged(): void {
+    this.clearRetryTriggers()
+    this.retries.clear()
+  }
+
   // ───────────────────────────── 同步 ─────────────────────────────
 
   async syncAll(manual: boolean): Promise<SyncReport[]> {
     if (this.syncingAll) return []
     this.syncingAll = true
+    if (manual) this.clearRetryTriggers()
     this.deps.onStatus()
     const reports: SyncReport[] = []
     try {
       const settings = this.deps.settings()
       for (const peer of settings.peers) {
         if (!peer.autoSync && !manual) continue
-        if (this.shouldInitiate(peer)) reports.push(await this.syncPeer(peer.id, manual))
+        if (!this.shouldInitiate(peer)) continue
+        if (!manual && this.autoRetryDeferred(peer.id)) continue
+        reports.push(await this.syncPeer(peer.id, manual))
       }
     } finally {
       this.syncingAll = false
       this.deps.onStatus()
+      void this.drainRetryQueue()
     }
     return reports
   }
@@ -433,6 +641,7 @@ export class SyncEngine {
       report.error = 'busy'
       return report
     }
+    if (manual) this.beginManualSync(peerId)
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
     let client: PeerTransport | null = null
@@ -449,8 +658,7 @@ export class SyncEngine {
         client = this.makePeerClient(peer, settings.encryption, 'http')
         this.resetReport(report)
         await this.runPeerSync(peer, client, report, settings, at, manual)
-        peer.transport = 'http'
-        await this.deps.saveSettings()
+        // 只对当轮回退 HTTP：不写回 peer.transport，下一轮仍先试 WS
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -470,6 +678,12 @@ export class SyncEngine {
       client?.close?.()
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
+    }
+    if (report.ok || report.error === 'delete-guard') {
+      // 到达对端后仅被本机删除保护拦下，连接本身是通的
+      this.updateRetryAfterSync(peerId, true, manual, 'ok')
+    } else if (report.error) {
+      this.updateRetryAfterSync(peerId, false, manual, classifyFailure(report.error))
     }
     return report
   }

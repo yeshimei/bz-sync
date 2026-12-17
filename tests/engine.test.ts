@@ -1,7 +1,8 @@
 import http from 'node:http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { SyncEngine } from '../src/core/engine'
+import { SyncEngine, type EngineClock, type EngineDeps } from '../src/core/engine'
+import { ManualClock } from './helpers/manual-clock'
 import { defaultSettings } from '../src/core/settings'
 import { emptyState } from '../src/core/state'
 import type { Settings, SyncState } from '../src/core/types'
@@ -25,7 +26,15 @@ class Node {
   server: SyncServer | null = null
   id: string
 
-  constructor(id: string, seed: Record<string, string> = {}) {
+  constructor(
+    id: string,
+    seed: Record<string, string> = {},
+    opts: {
+      clock?: EngineClock
+      isForeground?: () => boolean
+      createWsClient?: EngineDeps['createWsClient']
+    } = {},
+  ) {
     this.id = id
     this.port = new MemoryPort(seed)
     this.state = emptyState(id)
@@ -50,6 +59,9 @@ class Node {
       reloadPlugin: async () => {},
       onStatus: () => {},
       log: () => {},
+      clock: opts.clock,
+      isForeground: opts.isForeground,
+      createWsClient: opts.createWsClient,
     })
   }
 
@@ -94,6 +106,14 @@ class Node {
 
 function text(node: Node, path: string): string {
   return node.port.text(path)
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('waitFor timeout')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
 }
 
 describe('sync engine', () => {
@@ -165,7 +185,8 @@ describe('sync engine', () => {
     expect(report.ok).toBe(true)
     expect(report.pulled).toBe(1)
     expect(closed).toBe(1)
-    expect(peer.transport).toBe('http')
+    // S2：只对当轮回退 HTTP，首选传输仍是 ws
+    expect(peer.transport).toBe('ws')
     expect(text(b, 'notes/a.md')).toBe('line1\nline2\n')
   })
 
@@ -382,5 +403,253 @@ describe('sync engine', () => {
     expect(again.ok).toBe(true)
     expect(peer.lastFailure).toEqual({ code: 'unreachable', at: failureAt })
     expect(peer.lastSuccessAt).toBeGreaterThan(failureAt)
+  })
+})
+
+describe('sync retry scheduling', () => {
+  let a: Node
+  let b: Node
+  let clock: ManualClock
+  let foreground: boolean
+
+  beforeEach(async () => {
+    clock = new ManualClock()
+    foreground = true
+    a = new Node('device-a', { 'notes/a.md': 'line1\nline2\n' })
+    b = new Node('device-b', {}, { clock, isForeground: () => foreground })
+    await a.init()
+    await b.init()
+    await a.startServer()
+    a.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${a.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: false })
+    b.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${a.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+  })
+
+  afterEach(() => {
+    a.engine.dispose()
+    b.engine.dispose()
+    a.server?.close()
+    b.server?.close()
+  })
+
+  function retryOf(node: Node, peerId = 'device-a') {
+    return node.engine.status().peers.find((item) => item.peer.id === peerId)?.retry
+  }
+
+  it('failed peer gets 5s→10s retry delays, does not retry before due, and resets after success', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    a.server!.close()
+    const first = await b.engine.syncPeer('device-a', false)
+    expect(first.ok).toBe(false)
+    expect(retryOf(b)).toMatchObject({ failures: 1, stopped: false })
+    expect(clock.pendingDelays()).toEqual([5_000])
+
+    await clock.advance(4_999)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(retryOf(b)?.failures).toBe(1)
+    expect(clock.pendingDelays()).toEqual([1])
+
+    await clock.advance(1)
+    await waitFor(() => retryOf(b)?.failures === 2)
+    expect(clock.pendingDelays()).toEqual([10_000])
+
+    await a.startServer()
+    peer.address = `127.0.0.1:${a.server!.port}`
+    await clock.advance(10_000)
+    await waitFor(() => retryOf(b)?.failures === 0)
+    expect(clock.pendingDelays()).toEqual([])
+    expect(peer.lastSuccessAt).toBeTypeOf('number')
+  })
+
+  it('manual sync runs before the due time, clears the pending timer, and resets failures after success', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(retryOf(b)?.failures).toBe(1)
+    expect(clock.pendingDelays()).toEqual([5_000])
+    await a.startServer()
+    peer.address = `127.0.0.1:${a.server!.port}`
+    const at = clock.now()
+    const reports = await b.engine.syncAll(true)
+    expect(reports).toHaveLength(1)
+    expect(reports[0]?.ok).toBe(true)
+    expect(peer.lastSuccessAt).toBeTypeOf('number')
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+    expect(clock.now()).toBe(at)
+  })
+
+  it('a manual sync failure does not increase failures but still schedules the next retry', async () => {
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(retryOf(b)?.failures).toBe(1)
+    const report = await b.engine.syncPeer('device-a', true)
+    expect(report.ok).toBe(false)
+    expect(retryOf(b)).toMatchObject({ failures: 1, stopped: false })
+    expect(clock.pendingDelays()).toEqual([5_000])
+  })
+
+  it('does not retry while hidden; returning to foreground retries failed peers immediately', async () => {
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(clock.pendingDelays()).toEqual([5_000])
+    foreground = false
+    await clock.advance(5_000)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(retryOf(b)?.failures).toBe(1)
+    expect(clock.pendingDelays()).toEqual([])
+    b.engine.resumeRetries()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(retryOf(b)?.failures).toBe(1)
+    foreground = true
+    b.engine.resumeRetries()
+    await waitFor(() => retryOf(b)?.failures === 2)
+    expect(clock.pendingDelays()).toEqual([10_000])
+  })
+
+  it('resumeRetries retries a failed peer immediately without waiting for the scheduled delay', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    a.server!.close()
+    await b.engine.syncPeer('device-a', false)
+    expect(clock.pendingDelays()).toEqual([5_000])
+    await a.startServer()
+    peer.address = `127.0.0.1:${a.server!.port}`
+    const at = clock.now()
+    b.engine.resumeRetries()
+    await waitFor(() => retryOf(b)?.failures === 0)
+    expect(clock.now()).toBe(at)
+    expect(clock.pendingDelays()).toEqual([])
+    expect(peer.lastSuccessAt).toBeTypeOf('number')
+  })
+
+  it('unauthorized stops auto retry; settings change and manual sync let it try again', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    peer.token = 'wrong-token'
+    const bad = await b.engine.syncPeer('device-a', false)
+    expect(bad.ok).toBe(false)
+    expect(retryOf(b)).toMatchObject({ failures: 1, stopped: true })
+    expect(clock.pendingDelays()).toEqual([])
+    await clock.advance(60_000)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(retryOf(b)?.failures).toBe(1)
+    const skipped = await b.engine.syncAll(false)
+    expect(skipped).toEqual([])
+    expect(retryOf(b)?.failures).toBe(1)
+    b.engine.settingsChanged()
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+    peer.token = 'shared-token'
+    const ok = await b.engine.syncPeer('device-a', true)
+    expect(ok.ok).toBe(true)
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+  })
+
+  it('a manual sync is tried after stopped and succeeds once the token is fixed', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    peer.token = 'wrong-token'
+    await b.engine.syncPeer('device-a', false)
+    expect(retryOf(b)?.stopped).toBe(true)
+    peer.token = 'shared-token'
+    const ok = await b.engine.syncPeer('device-a', true)
+    expect(ok.ok).toBe(true)
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+  })
+
+  it('manual test results never raise failures; success clears, unrecoverable code stops, retryable code lifts stop', async () => {
+    b.engine.noteManualTest('device-a', { ok: false, code: 'timeout' })
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+    for (const code of ['unauthorized', 'encryption-failed', 'protocol-mismatch', 'device-mismatch']) {
+      b.engine.settingsChanged()
+      b.engine.noteManualTest('device-a', { ok: false, code })
+      expect(retryOf(b), code).toMatchObject({ failures: 0, stopped: true })
+      expect(clock.pendingDelays(), code).toEqual([])
+    }
+    b.engine.settingsChanged()
+    b.engine.noteManualTest('device-a', { ok: true, code: 'ok' })
+    expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
+    expect(clock.pendingDelays()).toEqual([])
+  })
+
+  it('one failing peer does not block another; the failed peer is skipped by later auto ticks until due', async () => {
+    const c = new Node('device-c', { 'notes/c.md': 'from c' })
+    try {
+      await c.init()
+      await c.startServer()
+      c.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${c.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: false })
+      b.addPeer({ id: 'device-c', name: 'C', address: `127.0.0.1:${c.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      a.server!.close()
+      const reports = await b.engine.syncAll(false)
+      expect(reports.map((report) => [report.peerId, report.ok])).toEqual([['device-a', false], ['device-c', true]])
+      expect(retryOf(b, 'device-a')).toMatchObject({ failures: 1, stopped: false })
+      expect(retryOf(b, 'device-c')?.failures ?? 0).toBe(0)
+      expect(clock.pendingDelays()).toEqual([5_000])
+      expect(text(b, 'notes/c.md')).toBe('from c')
+
+      const second = await b.engine.syncAll(false)
+      expect(second.map((report) => report.peerId)).toEqual(['device-c'])
+      expect(second[0]?.ok).toBe(true)
+      expect(retryOf(b, 'device-a')?.failures).toBe(1)
+      expect(clock.pendingDelays()).toEqual([5_000])
+    } finally {
+      c.engine.dispose()
+      c.server?.close()
+    }
+  })
+
+  it('WS fallback is only for the round: transport stays ws and the next round tries WS first', async () => {
+    let wsAttempts = 0
+    const w = new Node('device-w', {}, {
+      clock,
+      createWsClient: () => {
+        wsAttempts += 1
+        const fail = async (): Promise<never> => {
+          throw new SyncHttpError('network')
+        }
+        return {
+          state: fail,
+          ping: fail,
+          lock: fail,
+          unlock: fail,
+          getFile: fail,
+          download: fail,
+          putFile: fail,
+          deleteFile: fail,
+          getData: fail,
+          putData: fail,
+          commit: fail,
+          close: () => {},
+        } satisfies PeerTransport
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: `127.0.0.1:${a.server!.port}`,
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const savedTransports: Array<string | undefined> = []
+      w.engine.deps.saveSettings = async () => {
+        savedTransports.push(peer.transport)
+      }
+      const first = await w.engine.syncPeer('device-a', true)
+      expect(first.ok).toBe(true)
+      expect(wsAttempts).toBe(1)
+      expect(peer.transport).toBe('ws')
+      expect(savedTransports.length).toBeGreaterThan(0)
+      expect(savedTransports.every((value) => value === 'ws')).toBe(true)
+      const second = await w.engine.syncPeer('device-a', true)
+      expect(second.ok).toBe(true)
+      expect(wsAttempts).toBe(2)
+    } finally {
+      w.engine.dispose()
+    }
   })
 })
