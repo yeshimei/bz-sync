@@ -9,6 +9,8 @@ import { normalizeVaultPath, shouldIgnore } from './path'
 import { planFiles, type PlanItem } from './planner'
 import { checkDeleteGuard } from './delete-guard'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type DiagnosisCode } from './diagnosis'
+import { failureKindOfCode, syncFailureKind } from './failure-kind'
+import { LocalWriteGate } from './local-write-gate'
 import { backoffDelay, isUnrecoverableCode } from './backoff'
 import { markPeerAddressGood, peerAddressCandidates } from './peer-address'
 import {
@@ -122,6 +124,7 @@ export class SyncEngine {
   private dataSets = new Map<string, DataRecordSet>()
   private dataPaths = new Set<string>()
   private syncingPeers = new Set<string>()
+  private readonly localWrite = new LocalWriteGate()
   private syncingAll = false
   private lastError: string | undefined
   private lastSyncAt: number | undefined
@@ -706,7 +709,11 @@ export class SyncEngine {
     const epoch = this.settingsEpoch
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
+    let holdingLocalWrite = false
     try {
+      // 本机写互斥：与入站写请求串行（入站遇此忙返回 busy）；整轮同步/候补/回退/异常都由 finally 释放
+      await this.localWrite.enterOutbound()
+      holdingLocalWrite = true
       await this.scanAll()
       const allCandidates = peerAddressCandidates(peer)
       // 安全（S3 review R1）：明文模式（encryption=false）下 hello.deviceId 未鉴权，
@@ -737,7 +744,8 @@ export class SyncEngine {
               probe.code,
               probe.code.startsWith('http-') ? Number(probe.code.slice(5)) : 0,
             )
-            if (isUnrecoverableCode(probe.code)) break
+            // 候补回退只在连接/认证类失败时继续；busy/数据面错误立即停，不再试后续候补
+            if (failureKindOfCode(probe.code) !== 'connection' || isUnrecoverableCode(probe.code)) break
             continue
           }
         }
@@ -748,7 +756,8 @@ export class SyncEngine {
           const failure = error instanceof Error ? error : new Error(String(error))
           finalError = failure
           this.resetReport(report)
-          if (isUnrecoverableCode(classifyFailure(failure))) break
+          // S5/N1：锁忙与数据面错误不触发换地址/试下一候选
+          if (syncFailureKind(failure) !== 'connection' || isUnrecoverableCode(classifyFailure(failure))) break
           continue
         }
         if (report.ok) {
@@ -775,8 +784,11 @@ export class SyncEngine {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
       this.lastError = message
-      recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
-      await this.deps.saveSettings()
+      // N1：只有连接/认证类失败写设备 lastFailure；busy/数据面/写盘错误只留 report/台账/摘要
+      if (syncFailureKind(error) === 'connection') {
+        recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
+        await this.deps.saveSettings()
+      }
       await this.ledger.append({
         at,
         peerId,
@@ -786,6 +798,7 @@ export class SyncEngine {
         detail: message,
       })
     } finally {
+      if (holdingLocalWrite) this.localWrite.leave('outbound')
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
     }
@@ -1730,7 +1743,20 @@ export class SyncEngine {
     await this.deps.saveState()
   }
 
+  private async runInboundWrite<T>(work: () => Promise<T>): Promise<T> {
+    if (!this.localWrite.tryEnterInbound()) throw new Error('busy')
+    try {
+      return await work()
+    } finally {
+      this.localWrite.leave('inbound')
+    }
+  }
+
   async applyIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
+    return this.runInboundWrite(() => this.writeIncomingFile(path, bytes))
+  }
+
+  private async writeIncomingFile(path: string, bytes: Uint8Array): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
@@ -1766,6 +1792,10 @@ export class SyncEngine {
   }
 
   async applyIncomingDelete(path: string): Promise<void> {
+    return this.runInboundWrite(() => this.deleteIncomingFile(path))
+  }
+
+  private async deleteIncomingFile(path: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
@@ -1784,6 +1814,13 @@ export class SyncEngine {
   }
 
   async applyIncomingData(
+    collection: string,
+    entries: Array<{ id: string; record: unknown }>,
+  ): Promise<void> {
+    return this.runInboundWrite(() => this.writeIncomingData(collection, entries))
+  }
+
+  private async writeIncomingData(
     collection: string,
     entries: Array<{ id: string; record: unknown }>,
   ): Promise<void> {
@@ -1884,6 +1921,10 @@ export class SyncEngine {
 
   /** 供服务端 commit：把对面报来的「已一致」写进基线 */
   async recordPeerCommit(peerId: string, files: Record<string, string>, data: Record<string, Record<string, string>>, dataDeleted: Record<string, Record<string, number>>): Promise<void> {
+    return this.runInboundWrite(() => this.writePeerCommit(peerId, files, data, dataDeleted))
+  }
+
+  private async writePeerCommit(peerId: string, files: Record<string, string>, data: Record<string, Record<string, string>>, dataDeleted: Record<string, Record<string, number>>): Promise<void> {
     const merged = mergeAgreement(this.deps.state.peers[peerId], files, data, dataDeleted)
     setPeerBase(
       this.deps.state,

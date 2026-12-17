@@ -19,14 +19,14 @@ import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
-import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
+import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
 import { markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
 import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
-import { diagnosisText } from './ui/common'
+import { diagnosisText, syncErrorReason } from './ui/common'
 import { allLanAddresses, hostOfAddress, isPrivateLanIPv4, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
 import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
@@ -363,7 +363,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private syncErrorText(code: string): string {
     if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
-    return this.t('toast.syncFailed', { e: diagnosisText(this.t, normalizeErrorCode(code)) })
+    const raw = code.trim()
+    if (raw === 'busy' || raw === 'peer-busy') return this.t('center.busy')
+    return this.t('toast.syncFailed', { e: syncErrorReason(this.t, raw) })
   }
 
   /** 每设备「测试连接」：按 当前→上次可用→发现候补 顺序短超时预检；成功才把命中地址写为当前+lastGood。 */

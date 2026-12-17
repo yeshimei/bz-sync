@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createT } from '../src/i18n/strings'
-import { diagnosisText, peerFailureLines } from '../src/ui/common'
+import { diagnosisText, peerFailureLines, syncErrorReason } from '../src/ui/common'
 
 import {
   classifyFailure,
@@ -106,6 +106,18 @@ describe('diagnosis codes', () => {
     expect(diagnosisText(t, 'http-405')).toContain('405')
     expect(diagnosisText(t, 'encryption-failed')).toContain('加密')
     expect(diagnosisText(t, 'pair-code-expired')).toContain('过期')
+  })
+
+  it('锁忙在同步错误文案里用独立「另一场同步正在进行」中英文案，不显示连接失败/原因未知', () => {
+    const zh = createT('zh')
+    const en = createT('en')
+    for (const code of ['busy', 'peer-busy']) {
+      expect(syncErrorReason(zh, code)).toBe('另一场同步正在进行')
+      expect(syncErrorReason(en, code)).toBe('Another sync is running')
+    }
+    expect(syncErrorReason(zh, 'unauthorized')).toContain('令牌失效')
+    expect(syncErrorReason(en, 'unauthorized')).toContain('Token')
+    expect(syncErrorReason(zh, 'http-502')).toContain('502')
   })
 
   it('设备行选择：本次结果不早于旧失败时只显示本次；新失败晚于旧本次结果时显示新失败', () => {

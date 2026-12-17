@@ -11,6 +11,8 @@ import { PluginStore } from '../src/platform/storage'
 import { keyIdOf, startSyncServer, type SyncServer } from '../src/platform/server'
 import { BasePeerClient, type BaseClientOptions, type HttpFn, type PeerTransport } from '../src/platform/client'
 import { SyncHttpError } from '../src/platform/client'
+import { SyncLock } from '../src/platform/sync-lock'
+import { peerConnectionState } from '../src/core/diagnosis'
 import { sha256 } from '../src/core/hash'
 import { toBase64 } from '../src/core/bytes'
 import { tempFilePathFor } from '../src/platform/atomic-file'
@@ -26,6 +28,7 @@ class Node {
   settings: Settings
   engine: SyncEngine
   server: SyncServer | null = null
+  syncLock = new SyncLock()
   id: string
 
   constructor(
@@ -87,6 +90,7 @@ class Node {
           this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
         getPairCode: () => ({ code: '123456', expiresAt: Date.now() + 60_000 }),
         pair: async (info) => ({ token: 'shared-token', peerId: info.deviceId }),
+        syncLock: this.syncLock,
         findPeerByKey: (key) => {
           for (const peer of this.settings.peers) {
             if (keyIdOf(peer.token) === key) return { id: peer.id, token: peer.token }
@@ -1661,6 +1665,382 @@ describe('S3 review response R1-R5', () => {
       expect(retryOf(w)?.failures ?? 0).toBe(0)
     } finally {
       w.engine.dispose()
+    }
+  })
+})
+
+class GateablePort extends MemoryPort {
+  blockMatch: string | null = null
+  blockStarted: () => void = () => {}
+  blockGate: Promise<void> | null = null
+  failMatch: string | null = null
+
+  override async write(path: string, data: Uint8Array): Promise<void> {
+    if (this.failMatch && path.includes(this.failMatch)) {
+      this.failMatch = null
+      throw new Error('disk-full')
+    }
+    if (this.blockMatch && path.includes(this.blockMatch) && this.blockGate) {
+      const started = this.blockStarted
+      const gate = this.blockGate
+      this.blockMatch = null
+      this.blockGate = null
+      started()
+      await gate
+    }
+    await super.write(path, data)
+  }
+}
+
+describe('S5 locking and N1 classification', () => {
+  function retryOf(node: Node, peerId = 'device-a') {
+    return node.engine.status().peers.find((item) => item.peer.id === peerId)?.retry
+  }
+
+  it('busy lock failure: no lastFailure/success overwrite, report+ledger evidence, retry backoff, no candidate fallback', async () => {
+    const clock = new ManualClock()
+    const createdAt: string[] = []
+    const w = new Node('device-b', {}, {
+      clock,
+      createWsClient: (opts) => {
+        createdAt.push(opts.address)
+        return transportFrom({ lock: async () => false })
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastSuccessAt = 111
+      peer.lastGoodAddress = '127.0.0.1:9902'
+      peer.lastDiscoveredAddress = '127.0.0.1:9903'
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('peer-busy')
+      expect(peer.lastFailure).toBeUndefined()
+      expect(peer.lastSuccessAt).toBe(111)
+      expect(peerConnectionState(peer)).toBe('ok')
+      expect(peer.address).toBe('127.0.0.1:9901')
+      expect(createdAt).toEqual(['127.0.0.1:9901'])
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+      expect(clock.pendingDelays()).toEqual([5_000])
+      const entries = await w.engine.ledgerTail(10)
+      expect(entries.at(-1)).toMatchObject({ action: 'error', result: 'fail', detail: 'peer-busy' })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('data-plane and apply errors never write lastFailure, never switch candidates, keep success state and back off', async () => {
+    for (const code of [
+      'offset-mismatch',
+      'size-mismatch',
+      'invalid-total',
+      'hash-mismatch',
+      'file-too-large',
+      'path-not-syncable',
+      'ENOSPC: disk full',
+    ]) {
+      const clock = new ManualClock()
+      const createdAt: string[] = []
+      const w = new Node('device-b', {}, {
+        clock,
+        createWsClient: (opts) => {
+          createdAt.push(opts.address)
+          return transportFrom({
+            lock: async () => {
+              throw new SyncHttpError(code)
+            },
+          })
+        },
+      })
+      try {
+        await w.init()
+        w.addPeer({
+          id: 'device-a',
+          name: 'A',
+          address: '127.0.0.1:9901',
+          token: 'shared-token',
+          platform: 'desktop',
+          hasServer: true,
+          transport: 'ws',
+        })
+        const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+        peer.lastSuccessAt = 77
+        peer.lastGoodAddress = '127.0.0.1:9902'
+        peer.lastDiscoveredAddress = '127.0.0.1:9903'
+        const report = await w.engine.syncPeer('device-a', false)
+        expect(report.ok, code).toBe(false)
+        expect(report.error, code).toBe(code)
+        expect(peer.lastFailure, code).toBeUndefined()
+        expect(peer.lastSuccessAt, code).toBe(77)
+        expect(peerConnectionState(peer), code).toBe('ok')
+        expect(peer.address, code).toBe('127.0.0.1:9901')
+        expect(createdAt, code).toEqual(['127.0.0.1:9901'])
+        expect(retryOf(w), code).toMatchObject({ failures: 1, stopped: false })
+        expect(clock.pendingDelays(), code).toEqual([5_000])
+        const entries = await w.engine.ledgerTail(10)
+        expect(entries.at(-1), code).toMatchObject({ action: 'error', result: 'fail', detail: code })
+      } finally {
+        w.engine.dispose()
+      }
+    }
+  })
+
+  it('inbound writes are busy while outbound sync is in flight and succeed after release; reads still work', async () => {
+    let release: () => void = () => {}
+    let startedResolve: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let stateCalls = 0
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            stateCalls += 1
+            if (stateCalls === 1) {
+              startedResolve()
+              await gate
+            }
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const syncing = w.engine.syncPeer('device-a', true)
+      await started
+      const bytes = new TextEncoder().encode('hello')
+      await expect(w.engine.applyIncomingFile('notes/in.md', bytes)).rejects.toThrow('busy')
+      await expect(w.engine.applyIncomingDelete('notes/del.md')).rejects.toThrow('busy')
+      await expect(w.engine.applyIncomingData('unknown', [{ id: '1', record: {} }])).rejects.toThrow('busy')
+      await expect(w.engine.recordPeerCommit('device-a', {}, {}, {})).rejects.toThrow('busy')
+      expect(w.port.files.has('notes/in.md')).toBe(false)
+      expect(w.engine.manifest().files['notes/in.md']).toBeUndefined()
+      release()
+      const report = await syncing
+      expect(report.ok).toBe(true)
+
+      await w.engine.applyIncomingFile('notes/in.md', bytes)
+      expect(w.port.text('notes/in.md')).toBe('hello')
+      await w.engine.applyIncomingDelete('notes/in.md')
+      expect(w.port.files.has('notes/in.md')).toBe(false)
+      await expect(w.engine.applyIncomingData('unknown', [])).rejects.toThrow('collection-unknown')
+      await expect(w.engine.recordPeerCommit('device-a', {}, {}, {})).resolves.toBeUndefined()
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('outbound sync waits for an in-flight inbound write; other inbound writes are busy; exception releases the gate', async () => {
+    const port = new GateablePort()
+    let startedResolve: () => void = () => {}
+    let release: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let stateCalls = 0
+    const w = new Node('device-b', {}, {
+      port,
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            stateCalls += 1
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      port.blockMatch = 'block.md'
+      port.blockStarted = startedResolve
+      port.blockGate = gate
+      const inbound = w.engine.applyIncomingFile('notes/block.md', new TextEncoder().encode('inbound'))
+      await started
+      const syncing = w.engine.syncPeer('device-a', true)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(stateCalls).toBe(0)
+      await expect(w.engine.applyIncomingFile('notes/second.md', new TextEncoder().encode('x'))).rejects.toThrow('busy')
+      release()
+      await inbound
+      await waitFor(() => stateCalls === 1, 1500)
+      expect((await syncing).ok).toBe(true)
+      expect(w.port.text('notes/block.md')).toBe('inbound')
+
+      // inbound exception releases the gate
+      port.failMatch = 'fail.md'
+      await expect(w.engine.applyIncomingFile('notes/fail.md', new TextEncoder().encode('x'))).rejects.toThrow('disk-full')
+      await w.engine.applyIncomingFile('notes/good.md', new TextEncoder().encode('ok'))
+      expect(w.port.text('notes/good.md')).toBe('ok')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('outbound failure releases the local gate for later inbound writes', async () => {
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            throw new SyncHttpError('http-502', 502)
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      await w.engine.applyIncomingFile('notes/after.md', new TextEncoder().encode('after'))
+      expect(w.port.text('notes/after.md')).toBe('after')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('two real clients: second gets busy without lastFailure, retries after backoff, and both sides converge', async () => {
+    const a = new Node('device-a', { 'notes/a.md': 'from a' })
+    const bClock = new ManualClock()
+    let httpCalls = 0
+    let pauseResolve: () => void = () => {}
+    let releaseResolve: () => void = () => {}
+    const paused = new Promise<void>((resolve) => {
+      pauseResolve = resolve
+    })
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve
+    })
+    const bHttp: HttpFn = async (req) => {
+      httpCalls += 1
+      if (httpCalls === 2) {
+        pauseResolve()
+        await release
+      }
+      return httpFn(req)
+    }
+    const b = new Node('device-b', { 'notes/b.md': 'from b' }, { clock: bClock, http: bHttp })
+    const cClock = new ManualClock()
+    const c = new Node('device-c', { 'notes/c.md': 'from c' }, { clock: cClock })
+    try {
+      await a.init()
+      await b.init()
+      await c.init()
+      await a.startServer()
+      const port = a.server!.port
+      a.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${port}`, token: 'token-b', platform: 'desktop', hasServer: false })
+      a.addPeer({ id: 'device-c', name: 'C', address: `127.0.0.1:${port}`, token: 'token-c', platform: 'desktop', hasServer: false })
+      b.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${port}`, token: 'token-b', platform: 'desktop', hasServer: true })
+      c.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${port}`, token: 'token-c', platform: 'desktop', hasServer: true })
+      const cPeer = c.settings.peers.find((item) => item.id === 'device-a')!
+
+      const bSync = b.engine.syncPeer('device-a', true)
+      await paused
+      const busy = await c.engine.syncPeer('device-a', false)
+      expect(busy.ok).toBe(false)
+      expect(busy.error).toBe('peer-busy')
+      expect(cPeer.lastFailure).toBeUndefined()
+      expect(cPeer.lastSuccessAt).toBeUndefined()
+      expect(retryOf(c)).toMatchObject({ failures: 1, stopped: false })
+      expect(cClock.pendingDelays()).toEqual([5_000])
+      releaseResolve()
+      expect((await bSync).ok).toBe(true)
+
+      await cClock.advance(5_000)
+      await waitFor(() => typeof cPeer.lastSuccessAt === 'number' && (retryOf(c)?.failures ?? 1) === 0, 2000)
+      expect(retryOf(c)?.failures ?? 0).toBe(0)
+      expect(cPeer.lastFailure).toBeUndefined()
+      expect((await b.engine.syncPeer('device-a', true)).ok).toBe(true)
+
+      for (const node of [a, b, c]) {
+        expect(text(node, 'notes/a.md'), node.id).toBe('from a')
+        expect(text(node, 'notes/b.md'), node.id).toBe('from b')
+        expect(text(node, 'notes/c.md'), node.id).toBe('from c')
+      }
+    } finally {
+      a.engine.dispose()
+      b.engine.dispose()
+      c.engine.dispose()
+      a.server?.close()
+    }
+  })
+})
+
+describe('S5 HTTP data-plane error propagation', () => {
+  it('HTTP 500 apply/write failure keeps the original data-plane code, writes no lastFailure, and recovers on retry', async () => {
+    const aPort = new GateablePort()
+    const a = new Node('device-a', {}, { port: aPort })
+    const b = new Node('device-b', { 'notes/bad.md': 'payload' }, { clock: new ManualClock() })
+    try {
+      await a.init()
+      await b.init()
+      await a.startServer()
+      const port = a.server!.port
+      a.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${port}`, token: 'token-b', platform: 'desktop', hasServer: false })
+      b.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${port}`, token: 'token-b', platform: 'desktop', hasServer: true })
+      const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+      aPort.failMatch = 'bad.md'
+      const failed = await b.engine.syncPeer('device-a', false)
+      expect(failed.ok).toBe(false)
+      expect(failed.error).toBe('disk-full')
+      expect(peer.lastFailure).toBeUndefined()
+      expect(peer.lastSuccessAt).toBeUndefined()
+      expect(aPort.files.has('notes/bad.md')).toBe(false)
+      expect(b.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({
+        failures: 1,
+        stopped: false,
+      })
+      const ok = await b.engine.syncPeer('device-a', true)
+      expect(ok.ok).toBe(true)
+      expect(aPort.text('notes/bad.md')).toBe('payload')
+      expect(peer.lastSuccessAt).toBeTypeOf('number')
+    } finally {
+      a.engine.dispose()
+      b.engine.dispose()
+      a.server?.close()
     }
   })
 })
