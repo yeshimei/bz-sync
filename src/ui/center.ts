@@ -22,6 +22,7 @@ import {
   platformLabel,
 } from './common'
 import type { SyncHost } from './host'
+import { storageErrorText, storageHostLabel } from './storage-ui'
 
 export class SyncCenterModal extends Modal {
   private host: SyncHost
@@ -195,6 +196,47 @@ export class SyncCenterModal extends Modal {
         syncBtn.disabled = syncing
       } else if (!peer.address) {
         right.createSpan({ text: t('center.waitingPeer'), cls: 'bz-sync-muted' })
+      }
+    }
+
+    // 直连存储：独立区块，不把合成 peer（st:*）混进 LAN 设备
+    const storageStatuses = status.storages ?? []
+    if (storageStatuses.length > 0) {
+      const storageBox = makeCard(el, 'bz-sync-peer-setting')
+      storageBox.createDiv({ text: t('center.storages.heading'), cls: 'bz-sync-section-title' })
+      for (const item of storageStatuses) {
+        const cfg = item.storage
+        const row = storageBox.createDiv('bz-sync-peer-main')
+        const nameRow = row.createDiv({ cls: 'bz-sync-peer-name' })
+        nameRow.createSpan({ text: cfg.name })
+        nameRow.createSpan({ text: t('center.storages.devices', { n: item.devices.length }), cls: 'bz-sync-tag' })
+        row.createDiv({ text: storageHostLabel(cfg.endpoint), cls: 'bz-sync-mono bz-sync-muted' })
+        row.createDiv({
+          text: cfg.lastSyncAt
+            ? t('center.storages.lastSuccess', { t: formatRelative(cfg.lastSyncAt, t) })
+            : t('storage.neverSynced'),
+          cls: 'bz-sync-muted',
+        })
+        if (cfg.lastError) {
+          row.createDiv({ text: t('storage.lastError', { e: storageErrorText(t, cfg.lastError) }), cls: 'bz-sync-error' })
+        }
+        for (const blocked of item.blocked ?? []) {
+          row.createDiv({
+            text: t('center.storages.blocked', {
+              name: blocked.deviceName || blocked.deviceId.slice(0, 8),
+              rev: String(blocked.rev),
+              observed: String(blocked.observedRev),
+            }),
+            cls: 'bz-sync-error',
+          })
+          makeButton(row, t('center.storages.acceptRollback'), () => {
+            void this.host.acceptStorageRollback?.(cfg.id, blocked.deviceId).then(() => this.render())
+          }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        }
+        const syncBtn = makeButton(row, item.syncing ? t('storage.syncing') : t('center.storages.sync'), () => {
+          if (!item.syncing) void this.host.syncStorage?.(cfg.id)
+        }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        syncBtn.disabled = item.syncing
       }
     }
 

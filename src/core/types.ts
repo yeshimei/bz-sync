@@ -101,6 +101,8 @@ export interface StorageStatus {
   lastSyncAt?: number
   lastError?: string
   devices: StorageDeviceStatus[]
+  /** 被回滚检测拒收的设备（remote-rollback）：需用户确认后接受回退 */
+  blocked: Array<{ deviceId: string; deviceName: string; rev: number; observedRev: number }>
 }
 
 export type DeletionBatchDirection = 'remote' | 'local'

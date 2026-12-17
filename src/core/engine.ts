@@ -156,6 +156,7 @@ export class SyncEngine {
   private syncingPeers = new Set<string>()
   private syncingStorages = new Set<string>()
   private storageDevices = new Map<string, StorageDeviceStatus[]>()
+  private storageBlocked = new Map<string, Array<{ deviceId: string; deviceName: string; rev: number; observedRev: number }>>()
   private storageStateCache: StoragesLocalFile | null = null
   private storageStateStore: StorageStateStore | null = null
   /** 发布存储 manifest 时按 hash 找本地文件路径的懒索引（每次 syncStorage 重置） */
@@ -280,6 +281,7 @@ export class SyncEngine {
         lastSyncAt: storage.lastSyncAt,
         lastError: storage.lastError,
         devices: this.storageDevices.get(storage.id) ?? [],
+        blocked: this.storageBlocked.get(storage.id) ?? [],
       })),
     }
   }
@@ -1237,6 +1239,7 @@ export class SyncEngine {
           isSelf: device.deviceId === space.selfDeviceId,
         })),
       )
+      this.storageBlocked.set(cfg.id, listing.blocked)
       const settings = this.deps.settings()
       const targets = listing.devices.filter((device) => device.deviceId !== space.selfDeviceId)
       for (const target of targets) {
@@ -1397,6 +1400,7 @@ export class SyncEngine {
       await this.saveStorageState()
     }
     this.storageDevices.delete(storageId)
+    this.storageBlocked.delete(storageId)
     await this.deps.saveState()
     this.deps.onStatus()
   }
@@ -1415,6 +1419,8 @@ export class SyncEngine {
       delete this.deps.state.peers[peerId]
       await this.deps.saveState()
     }
+    const blocked = this.storageBlocked.get(storageId)
+    if (blocked) this.storageBlocked.set(storageId, blocked.filter((item) => item.deviceId !== deviceId))
     return true
   }
 

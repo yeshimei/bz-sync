@@ -9,6 +9,8 @@ import { ConfirmModal, PairModal, PeerAddressModal } from './center'
 import { LanPairModal } from './lan-pair'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
+import { StorageEditModal, StorageSpaceModal } from './storage-modals'
+import { storageErrorText, storageHostLabel, storageKindLabel } from './storage-ui'
 
 export class SyncSettingTab extends PluginSettingTab {
   private host: SyncHost
@@ -287,6 +289,69 @@ export class SyncSettingTab extends PluginSettingTab {
     }
     const addRow = el.createDiv('bz-sync-footer')
     makeButton(addRow, t('settings.peers.add'), () => new PairModal(this.host, '', () => this.display()).open(), 'bz-sync-btn bz-sync-btn-primary')
+
+    new Setting(el).setName(t('storage.heading')).setHeading()
+    el.createDiv({ text: t('storage.desc'), cls: 'bz-sync-muted bz-sync-note' })
+    const storages = this.host.settings.storages ?? []
+    if (storages.length === 0) el.createDiv({ text: t('storage.empty'), cls: 'bz-sync-muted bz-sync-note' })
+    for (const cfg of storages) {
+      const row = makeCard(el, 'bz-sync-peer-setting')
+      const main = row.createDiv('bz-sync-peer-main')
+      const status = engineStatus.storages?.find((item) => item.storage.id === cfg.id)
+      const nameRow = main.createDiv({ cls: 'bz-sync-peer-name' })
+      nameRow.createSpan({ text: cfg.name })
+      nameRow.createSpan({ text: storageKindLabel(t, cfg.kind), cls: 'bz-sync-tag' })
+      main.createDiv({ text: storageHostLabel(cfg.endpoint), cls: 'bz-sync-mono bz-sync-muted' })
+      main.createDiv({
+        text: cfg.lastSyncAt ? t('storage.lastSuccess', { t: formatRelative(cfg.lastSyncAt, t) }) : t('storage.neverSynced'),
+        cls: 'bz-sync-muted',
+      })
+      main.createDiv({ text: t('storage.devices', { n: status?.devices.length ?? 0 }), cls: 'bz-sync-muted' })
+      if (cfg.lastError) {
+        main.createDiv({ text: t('storage.lastError', { e: storageErrorText(t, cfg.lastError) }), cls: 'bz-sync-error' })
+      }
+      const actions = row.createDiv('bz-sync-actions')
+      const syncing = status?.syncing ?? false
+      const syncBtn = makeButton(
+        actions,
+        syncing ? t('storage.syncing') : t('storage.sync'),
+        () => void this.host.syncStorage?.(cfg.id),
+        'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small',
+      )
+      syncBtn.disabled = syncing
+      const testKey = `st:${cfg.id}`
+      const testing = this.testing.has(testKey)
+      const testBtn = makeButton(actions, testing ? t('storage.testing') : t('storage.test'), () => {
+        if (this.testing.has(testKey)) return
+        this.testing.add(testKey)
+        testBtn.setText(t('storage.testing'))
+        testBtn.disabled = true
+        void (async () => {
+          let res: { ok: boolean; code?: string } = { ok: false, code: 'raw-http-unavailable' }
+          try {
+            res = (await this.host.testStorage?.(cfg.id)) ?? res
+          } catch {
+            res = { ok: false, code: 'storage-error' }
+          }
+          this.testing.delete(testKey)
+          this.host.notify(
+            res.ok ? t('storage.testOk') : t('storage.testFailed', { e: storageErrorText(t, res.code) }),
+            res.ok ? 4000 : 7000,
+          )
+          this.display()
+        })()
+      }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      testBtn.disabled = testing
+      makeButton(actions, t('storage.space'), () => new StorageSpaceModal(this.host, cfg.id, () => this.display()).open(), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      makeButton(actions, t('storage.edit'), () => new StorageEditModal(this.host, cfg, () => this.display()).open(), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      makeButton(actions, t('storage.remove'), () => {
+        new ConfirmModal(this.host, t('confirm.removeStorage', { name: cfg.name }), () => {
+          void this.host.removeStorage?.(cfg.id).then(() => this.display())
+        }).open()
+      }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small bz-sync-danger')
+    }
+    const storageAdd = el.createDiv('bz-sync-footer')
+    makeButton(storageAdd, t('storage.add'), () => new StorageEditModal(this.host, null, () => this.display()).open(), 'bz-sync-btn bz-sync-btn-primary')
 
     new Setting(el).setName(t('settings.scope.heading')).setHeading()
     new Setting(el)

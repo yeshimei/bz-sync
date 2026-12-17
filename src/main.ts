@@ -12,12 +12,12 @@ import {
 } from 'obsidian'
 
 import { emptyState } from './core/state'
-import { newDeviceId, normalizeSettings, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
+import { newDeviceId, normalizeSettings, normalizeStorages, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
 import { toBase64 } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
-import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
+import type { ConflictRecord, PeerConfig, Settings, StorageConfig, SyncState, VersionEntry } from './core/types'
 import type { VersionPreview } from './core/version-preview'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
@@ -51,6 +51,13 @@ import { ConflictCenterModal, ResolverModal } from './ui/conflicts'
 import { LogModal } from './ui/log'
 import { SyncSettingTab } from './ui/settings-tab'
 import type { SyncHost } from './ui/host'
+import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
+import { StorageSpaceModal } from './ui/storage-modals'
+import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
+import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
+import { WebdavStore } from './platform/webdav-store'
+import { createSpace, parseSpaceCode } from './platform/storage-crypto'
+import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
 
 export default class BzSyncPlugin extends Plugin implements SyncHost {
   override settings: Settings = defaultSettings()
@@ -97,6 +104,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
       void this.handlePairParams(params)
     })
+    this.registerObsidianProtocolHandler('bz-sync-space', (params) => {
+      void this.handleSpaceParams(params)
+    })
 
     const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
     this.port = new VaultPort(this.app)
@@ -115,6 +125,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       // 引擎自己写的诊断时间戳/自愈地址按内部保存：不触发“设置变化解除停止”
       saveSettings: () => this.saveSettings({ internal: true }),
       http: (req) => this.httpPost(req),
+      rawHttp: (req) => this.rawHttp(req),
       isMobile: this.isMobile,
       platform: this.isMobile ? 'mobile' : 'desktop',
       deviceName: () => this.settings.deviceName,
@@ -234,7 +245,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       return
     }
     // 状态栏只汇总：任一设备最新一次是失败就显示异常样式，不列设备细节
-    const failing = status.peers.some((item) => peerConnectionState(item.peer, item.syncing) === 'failed')
+    const failing =
+      status.peers.some((item) => peerConnectionState(item.peer, item.syncing) === 'failed') ||
+      (status.storages ?? []).some((item) => Boolean(item.storage.lastError))
     if (status.conflicts > 0) {
       this.statusBarEl.setText(t('app.status.conflicts', { n: status.conflicts }))
       this.statusBarEl.addClass('bz-sync-has-conflicts')
@@ -242,7 +255,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.statusBarEl.removeClass('bz-sync-has-conflicts')
       if (failing) {
         this.statusBarEl.setText(t('app.status.error'))
-      } else if (!this.settings.serverEnabled && this.settings.peers.length === 0) {
+      } else if (
+        !this.settings.serverEnabled &&
+        this.settings.peers.length === 0 &&
+        (this.settings.storages ?? []).length === 0
+      ) {
         this.statusBarEl.setText(t('app.status.off'))
       } else {
         this.statusBarEl.setText(t('app.status.ready'))
@@ -387,6 +404,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
     const raw = code.trim()
     if (raw === 'busy' || raw === 'peer-busy') return this.t('center.busy')
+    const key = storageErrorKey(raw)
+    if (key) return this.t('toast.syncFailed', { e: this.t(key) })
     return this.t('toast.syncFailed', { e: syncErrorReason(this.t, raw) })
   }
 
@@ -475,6 +494,148 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.notifyPeersChanged()
   }
 
+  // ───────────────────────────── 直连存储（WebDAV） ─────────────────────────────
+
+  private storageWebdav(cfg: StorageConfig): WebdavStore {
+    return new WebdavStore({
+      url: cfg.endpoint,
+      username: cfg.username ?? '',
+      password: cfg.password ?? '',
+      http: (req) => this.rawHttp(req),
+    })
+  }
+
+  /** 新增/更新直连存储：归一后保存（密码留空由 normalizeStorages 沿用旧值）；无效返回 null */
+  async saveStorage(input: Partial<StorageConfig>): Promise<StorageConfig | null> {
+    const previous = this.settings.storages ?? []
+    const existing = input.id ? previous.find((item) => item.id === input.id) : undefined
+    const raw: Record<string, unknown> = { ...(existing ?? {}), ...input, kind: 'webdav' }
+    if (existing) raw.id = existing.id
+    const normalized = normalizeStorages([raw], previous)[0]
+    if (!normalized) return null
+    this.settings.storages = previous.some((item) => item.id === normalized.id)
+      ? previous.map((item) => (item.id === normalized.id ? normalized : item))
+      : [...previous, normalized]
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    return normalized
+  }
+
+  /** 删除直连存储配置与本机同步状态（不动本地文件/远端对象） */
+  async removeStorage(id: string): Promise<void> {
+    this.settings.storages = (this.settings.storages ?? []).filter((item) => item.id !== id)
+    await this.engine.forgetStorage(id)
+    await this.saveSettings()
+    await this.saveState()
+    this.notify(this.t('storage.removed'))
+    this.updateStatus()
+    this.notifyPeersChanged()
+  }
+
+  async testStorage(id: string): Promise<StorageTestResult> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return { ok: false, code: 'storage-missing' }
+    return this.testStorageConfig(cfg)
+  }
+
+  /** 测试连接（草稿或已保存配置）：WebdavStore.testConnection 的 MKCOL→PUT→GET→DELETE 探针；只回安全短码 */
+  async testStorageConfig(config: StorageConfig): Promise<StorageTestResult> {
+    try {
+      const store = this.storageWebdav(config)
+      await store.testConnection(config.prefix ?? '')
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, code: storageErrorCode(error) }
+    }
+  }
+
+  async syncStorage(id: string): Promise<void> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) {
+      this.notify(this.t('storage.err.storageMissing'), 6000)
+      return
+    }
+    const report = await this.engine.syncStorage(cfg, true)
+    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
+    else this.notify(this.t('toast.syncDone'))
+    this.updateStatus()
+    this.notifyPeersChanged()
+  }
+
+  /** 创建新空间：生成新空间码并保存；若之前属于别的空间，先清掉旧空间的本机同步状态（不动文件） */
+  async createStorageSpace(id: string): Promise<StorageSpaceInfo | null> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return null
+    if (cfg.spaceCode) {
+      await this.engine.forgetStorage(id)
+    }
+    const space = createSpace()
+    cfg.spaceCode = space.spaceCode
+    delete cfg.lastError
+    cfg.lastSyncAt = undefined
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    return { spaceCode: space.spaceCode, fingerprint: spaceFingerprint(space.spaceCode) }
+  }
+
+  /** 只读预览：解析空间码，列远端设备并统计存活文件路径并集；不写本机状态、不保存空间码 */
+  async previewStorageJoin(id: string, rawCode: string): Promise<StorageJoinPreview> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return { ok: false, code: 'storage-missing' }
+    const code = parseSpaceCodeInput(rawCode)
+    if (!code) return { ok: false, code: 'space-code-invalid' }
+    try {
+      const parsed = parseSpaceCode(code)
+      const local = newStorageDeviceState(parsed.spaceId)
+      const space = new StorageSpace({
+        store: this.storageWebdav(cfg),
+        configId: cfg.id,
+        spaceCode: code,
+        prefix: cfg.prefix,
+        local,
+        saveLocal: async () => {},
+        now: () => Date.now(),
+      })
+      const listing = await space.listDeviceManifests()
+      const paths = new Set<string>()
+      for (const device of listing.devices) {
+        for (const [path, meta] of Object.entries(device.manifest.files)) {
+          if (!meta.deleted && meta.hash) paths.add(path)
+        }
+      }
+      return { ok: true, spaceCode: code, devices: listing.devices.length, files: paths.size }
+    } catch (error) {
+      return { ok: false, code: storageErrorCode(error) }
+    }
+  }
+
+  /** 保存空间码并开始同步；更换空间时清掉旧空间的本机同步状态（不清本库/不动远端） */
+  async joinStorageSpace(id: string, rawCode: string): Promise<boolean> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return false
+    const code = parseSpaceCodeInput(rawCode)
+    if (!code) return false
+    if (cfg.spaceCode !== code) {
+      await this.engine.forgetStorage(id)
+      const current = (this.settings.storages ?? []).find((item) => item.id === id)
+      if (!current) return false
+      current.spaceCode = code
+      delete current.lastError
+      current.lastSyncAt = undefined
+      await this.saveSettings()
+    }
+    this.notifyPeersChanged()
+    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    return true
+  }
+
+  async acceptStorageRollback(storageId: string, deviceId: string): Promise<boolean> {
+    const ok = await this.engine.acceptStorageRollback(storageId, deviceId)
+    if (ok) this.updateStatus()
+    return ok
+  }
+
   /** 设备列表变化（配对添加/移除/深链配对/对端接受请求）时通知已打开的设置页刷新。 */
   subscribePeersChanged(listener: () => void): () => void {
     this.peerChangeListeners.add(listener)
@@ -541,6 +702,37 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return { status: res.status, text: res.text }
   }
 
+  /**
+   * 直连 WebDAV 的原始 HTTP（任意 method、二进制 body）：用 Obsidian requestUrl 发，返回 status/headers/bytes。
+   * 不自动重试；重试/超时/错误分类由 WebdavStore + RemoteStore 负责。body 复制成独立 ArrayBuffer（不共享视图）。
+   */
+  private async rawHttp(req: RawHttpRequest): Promise<RawHttpResponse> {
+    const headers: Record<string, string> = { ...(req.headers ?? {}) }
+    if (req.contentType && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = req.contentType
+    }
+    let body: string | ArrayBuffer | undefined
+    if (typeof req.body === 'string') {
+      body = req.body
+    } else if (req.body instanceof ArrayBuffer) {
+      const buffer = new ArrayBuffer(req.body.byteLength)
+      new Uint8Array(buffer).set(new Uint8Array(req.body))
+      body = buffer
+    } else if (req.body) {
+      const buffer = new ArrayBuffer(req.body.length)
+      new Uint8Array(buffer).set(req.body)
+      body = buffer
+    }
+    const res = await requestUrl({
+      url: req.url,
+      method: req.method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      throw: false,
+    })
+    return { status: res.status, headers: res.headers, bytes: new Uint8Array(res.arrayBuffer) }
+  }
+
   private cleanVaultPath(path: string): string {
     const clean = normalizeVaultPath(path)
     if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
@@ -603,6 +795,26 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   showPairQr(): void {
     new PairQrModal(this).open()
+  }
+
+  /**
+   * 空间深链 `obsidian://bz-sync-space?c=…`：解析空间码后打开空间弹层（预填并预览）。
+   * 深链只携带空间码；WebDAV 地址/账号需本机已有配置——只有唯一一个存储时直接用它，否则引导去设置。
+   */
+  private async handleSpaceParams(params: Record<string, string>): Promise<void> {
+    const raw = params.c ?? params.code ?? ''
+    const code = parseSpaceCodeInput(raw)
+    if (!code) {
+      this.notify(this.t('storage.join.badLink'), 6000)
+      return
+    }
+    const storages = this.settings.storages ?? []
+    if (storages.length === 1) {
+      new StorageSpaceModal(this, storages[0]!.id, () => this.updateStatus(), code).open()
+      return
+    }
+    this.notify(this.t('storage.space.needStorage'), 8000)
+    this.openSettings()
   }
 
   /** 手机扫码跳回来时走这里：先校验，再按 WS → HTTP 的顺序配对。 */
