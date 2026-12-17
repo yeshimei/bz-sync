@@ -1461,3 +1461,90 @@ describe('H4 multi-device convergence', () => {
     expect(hd.entries.filter((e: { key: string; deleted: boolean }) => e.key !== '_vaultmeta' && e.deleted)).toHaveLength(1)
   })
 })
+
+describe('H5 remote record collection discovery', () => {
+  const ledger = 'bz-bill/txns/2026-12.jsonl'
+  const collection = 'bz-bill:txns/2026-12.jsonl'
+  const enc = (text: string): Uint8Array => new TextEncoder().encode(text)
+  const row = (id: string, note: string, updatedAt: number): string =>
+    JSON.stringify({ id, amount: -100 * updatedAt, note, updatedAt }) + '\n'
+
+  it('an empty bz-bill device discovers the collection from hub data entries and writes the JSONL file', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    expect((await aT.bootstrapVaultMeta({ name: 'H5 record vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const A = makeDevice('device-a', { [ledger]: row('t1', 'lunch', 1) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok, 'A push').toBe(true)
+    expect(A.state.data[collection]?.t1).toBeTruthy()
+    expect(B.state.data[collection]).toBeUndefined()
+
+    const bPull = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bPull.ok, bPull.error).toBe(true)
+    expect(bPull.conflicts).toBe(0)
+    expect(B.state.data[collection]?.t1).toMatch(/^[0-9a-f]{64}$/)
+    expect(B.port.text(ledger)).toContain('"note":"lunch"')
+    expect(B.port.text(ledger)).toContain('"amount":-100')
+
+    // B adds a second record to the newly discovered local collection; A pulls it.
+    B.port.set(ledger, enc(B.port.text(ledger) + row('t2', 'coffee', 2)))
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok, 'B push').toBe(true)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok, 'A pull').toBe(true)
+    expect(A.state.data[collection]?.t2).toMatch(/^[0-9a-f]{64}$/)
+    expect(A.state.data[collection]?.t1).toMatch(/^[0-9a-f]{64}$/)
+    expect(A.port.text(ledger)).toContain('"note":"coffee"')
+    const hd = await headJson(env, env.tokenA)
+    const files = Object.keys((await aT.state()).files)
+    expect(files).not.toContain(ledger)
+    expect(hd.entries.some((e: { deleted: boolean }) => !e.deleted)).toBe(true)
+  })
+
+  it('an empty bz-reader device discovers the shelf, writes it back, and unions new highlights', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, countingFetch().fetchImpl)
+    const bT = makeTransport(env, env.tokenB, countingFetch().fetchImpl)
+    expect((await aT.bootstrapVaultMeta({ name: 'H5 reader vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const readerPath = 'bz-reader/storage/bz-reader.json'
+    const highlight = (id: string, text: string, at: number): Record<string, unknown> => ({ id, text, comment: '', createdAt: at })
+    const shelf = (highlights: Array<Record<string, unknown>>, updatedAt: number): string =>
+      JSON.stringify({
+        version: 1,
+        schemaVersion: 4,
+        prefs: { fontSize: 18 },
+        books: [{
+          id: 'b1',
+          meta: { title: 'Reader Book' },
+          notes: { highlights, excerpts: [], bookmarks: [] },
+          reading: { stats: { lastReadTime: 1 }, sessions: [] },
+          updatedAt,
+        }],
+      })
+    const A = makeDevice('device-a', { [readerPath]: shelf([highlight('h1', 'one', 1)], 100) })
+    const B = makeDevice('device-b', {})
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok, 'A push').toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok, 'B pull').toBe(true)
+    expect(B.state.data['bz-reader:books']?.b1).toMatch(/^[0-9a-f]{64}$/)
+    expect(B.port.text(readerPath)).toContain('Reader Book')
+    expect(B.port.text(readerPath)).toContain('"text": "one"')
+
+    const bShelf = JSON.parse(B.port.text(readerPath)) as { books: Array<Record<string, any>> }
+    bShelf.books[0]!.notes.highlights.push(highlight('h2', 'two', 2))
+    bShelf.books[0]!.updatedAt = 200
+    B.port.set(readerPath, enc(JSON.stringify(bShelf)))
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok, 'B union push').toBe(true)
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok, 'A union pull').toBe(true)
+    const aBook = JSON.parse(A.port.text(readerPath)) as { books: Array<Record<string, any>> }
+    const ids = (aBook.books[0]!.notes.highlights as Array<Record<string, unknown>>).map((item) => item.id)
+    expect(ids).toEqual(['h1', 'h2'])
+    expect(aBook.books[0]!.notes.highlights[1]!.text).toBe('two')
+  })
+})

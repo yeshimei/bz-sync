@@ -1652,6 +1652,23 @@ export class SyncEngine {
     return set
   }
 
+  /** 空设备收到远端 data collections 时，让 adapter 按已知 key 规则建立空集合（仍需 adapter 写回本地文件）。 */
+  private async discoverDataSet(collection: string): Promise<DataRecordSet | undefined> {
+    for (const adapter of this.adapters) {
+      if (!adapter.discover) continue
+      try {
+        const set = await adapter.discover(collection, this.deps.port, this.deps.configDir)
+        if (!set || set.key !== collection) continue
+        this.dataSets.set(collection, set)
+        this.dataPaths.add(set.path)
+        return set
+      } catch (error) {
+        this.deps.log(`data discover failed (${adapter.id}): ${String(error)}`)
+      }
+    }
+    return undefined
+  }
+
   private entry(
     peer: PeerConfig,
     action: LedgerEntry['action'],
@@ -1764,7 +1781,7 @@ export class SyncEngine {
       const existing = this.dataSets.get(key)
       if (existing && !existing.valid) continue
       // 本地整份删掉、对面还有记录时，也要为这个集合建一个空壳来接/做冲突
-      const set = existing ?? this.ensureDataSet(key)
+      const set = existing ?? this.ensureDataSet(key) ?? (await this.discoverDataSet(key))
       if (!set) continue
       const remoteBucket = remote.data[key] ?? {}
       const remoteDeleted = remote.dataDeleted[key] ?? {}
