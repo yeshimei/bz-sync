@@ -97,6 +97,13 @@ export function makeCard(parent: HTMLElement, cls = ''): HTMLElement {
   return parent.createDiv(`bz-sync-card${cls ? ' ' + cls : ''}`)
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.floor(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
 export function formatRelative(ts: number | undefined, t: T): string {
   if (!ts) return t('time.never')
   const diff = Date.now() - ts

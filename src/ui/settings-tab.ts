@@ -4,7 +4,7 @@ import { PluginSettingTab, Setting, type Plugin } from 'obsidian'
 import { hasWebCrypto } from '../core/crypto'
 import { peerConnectionState } from '../core/diagnosis'
 import { hostOfAddress, isPrivateLanIPv4 } from '../platform/lan-address'
-import { addressReasonText, diagnosisText, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText, platformLabel } from './common'
+import { addressReasonText, diagnosisText, formatBytes, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText, platformLabel } from './common'
 import { ConfirmModal, PairModal, PeerAddressModal } from './center'
 import { LanPairModal } from './lan-pair'
 import { TrashModal } from './trash'
@@ -394,8 +394,30 @@ export class SyncSettingTab extends PluginSettingTab {
       }
     }
 
+    new Setting(el)
+      .setName(t('settings.retention.name'))
+      .setDesc(t('settings.retention.desc'))
+      .addText((text) => {
+        text.inputEl.type = 'number'
+        text.inputEl.min = '0'
+        text.setValue(String(this.host.settings.versionRetentionDays))
+        text.onChange((value) => {
+          if (!value.trim()) return
+          const days = Number(value)
+          if (!Number.isFinite(days) || days < 0) return
+          this.host.settings.versionRetentionDays = Math.min(36500, Math.floor(days))
+          void this.host.saveSettings()
+        })
+      })
+
     new Setting(el).setName(t('settings.maint.heading')).setHeading()
+    const versionUsage = this.host.versionUsage()
+    el.createDiv({
+      text: t('settings.versions.usage', { count: versionUsage.count, bytes: formatBytes(versionUsage.bytes) }),
+      cls: 'bz-sync-muted bz-sync-note',
+    })
     const maint = el.createDiv('bz-sync-footer')
+    makeButton(maint, t('settings.maint.restoreCenter'), () => this.host.openRestoreCenter(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.rescan'), () => void this.host.rescan(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.conflicts'), () => this.host.openConflicts(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.logs'), () => this.host.openLogs(), 'bz-sync-btn bz-sync-btn-ghost')

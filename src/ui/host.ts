@@ -4,6 +4,7 @@ import type { App } from 'obsidian'
 import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
 import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
+import type { VersionPreview } from '../core/version-preview'
 import type { DiscoveredPeer } from '../platform/discovery'
 import type { LanPairHooks } from '../platform/lan-pair-client'
 import type { LanPairPendingView } from '../platform/lan-pairing'
@@ -52,8 +53,13 @@ export interface SyncHost {
   openLogs(): void
   openResolver(conflict: ConflictRecord): void
   fileVersions(path: string): VersionEntry[]
+  allVersions(): VersionEntry[]
+  versionUsage(): { count: number; bytes: number }
+  previewVersion(hash: string): Promise<VersionPreview>
   restoreVersion(path: string, hash: string): Promise<void>
+  restoreVersions(items: Array<{ path: string; hash: string }>): Promise<Array<{ path: string; hash: string; ok: boolean; error?: string }>>
   openVersions(path: string): void
+  openRestoreCenter(): void
   notify(message: string, timeout?: number): void
   openSettings(): void
 }

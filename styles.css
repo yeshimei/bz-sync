@@ -770,3 +770,85 @@
   font-weight: 700;
   letter-spacing: 0.18em;
 }
+
+/* ── 恢复中心 / 版本预览 ─────────────────────────────── */
+.bz-sync-version-group {
+  margin-bottom: 10px;
+}
+
+.bz-sync-version-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.bz-sync-version-group-device {
+  font-weight: 600;
+}
+
+.bz-sync-version-group-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.bz-sync-version-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bz-sync-version-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bz-sync-version-main {
+  min-width: 0;
+}
+
+.bz-sync-version-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bz-sync-version-meta {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bz-sync-version-preview {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.bz-sync-version-preview.is-hidden {
+  display: none;
+}
+
+.bz-sync-version-preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--font-monospace);
+  font-size: 0.85em;
+}
+
+.bz-sync-version-preview-hint {
+  margin-top: 4px;
+  font-size: 0.85em;
+}
+
+.bz-sync-version-report {
+  margin-bottom: 10px;
+}
+
+.bz-sync-version-report-summary {
+  font-weight: 600;
+  margin-bottom: 4px;
+}

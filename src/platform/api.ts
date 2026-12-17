@@ -28,8 +28,8 @@ export interface ApiDeps {
   readFile(path: string): Promise<Uint8Array>
   /** 可选：服务端缓存整文件与哈希，避免每个分块都重读/重算 */
   readFileCached?(path: string): Promise<{ bytes: Uint8Array; hash: string }>
-  writeFile(path: string, bytes: Uint8Array): Promise<void>
-  deleteFile(path: string): Promise<void>
+  writeFile(path: string, bytes: Uint8Array, peerId?: string): Promise<void>
+  deleteFile(path: string, peerId?: string): Promise<void>
   getData(collection: string, ids: string[]): Promise<Record<string, unknown>>
   putData(collection: string, entries: Array<{ id: string; record: unknown }>): Promise<void>
   commit(peerId: string, req: CommitRequest): Promise<void>
@@ -216,7 +216,7 @@ export async function handleApiRequest(
         ctx.pending.delete(uploadKey)
         const actual = sha256(all)
         if (actual !== upload.hash) return { ok: false, error: 'hash-mismatch' }
-        const wrote = await runWrite(() => deps.writeFile(body.path, all))
+        const wrote = await runWrite(() => deps.writeFile(body.path, all, ctx.peerId))
         if (!wrote.ok) return wrote
         return { ok: true, complete: true, hash: actual }
       }
@@ -224,7 +224,7 @@ export async function handleApiRequest(
     }
 
     case 'file-del':
-      return await runWrite(() => deps.deleteFile(body.path))
+      return await runWrite(() => deps.deleteFile(body.path, ctx.peerId))
 
     case 'data-get':
       return { ok: true, records: await deps.getData(body.collection, body.ids) }

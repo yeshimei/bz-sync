@@ -83,8 +83,8 @@ class Node {
         encryption: true,
         getManifest: () => this.engine.manifest(),
         readFile: (path) => this.port.read(path),
-        writeFile: (path, bytes) => this.engine.applyIncomingFile(path, bytes),
-        deleteFile: (path) => this.engine.applyIncomingDelete(path),
+        writeFile: (path, bytes, peerId) => this.engine.applyIncomingFile(path, bytes, peerId),
+        deleteFile: (path, peerId) => this.engine.applyIncomingDelete(path, peerId),
         getData: async (collection, ids) => this.engine.incomingData(collection, ids),
         putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
         commit: (peerId, req) =>
@@ -3028,3 +3028,330 @@ describe('S5 review response G1-G3', () => {
     await expect(w.engine.restoreTrash('trash/none')).rejects.toThrow('disposed')
   })
 })
+
+describe('S8 restore center engine behavior', () => {
+  const enc = (value: string) => new TextEncoder().encode(value)
+
+  function peerOf(id: string, name: string): { id: string; name: string; address: string; token: string; platform: 'desktop'; hasServer: boolean; autoSync: boolean; transport: 'ws' } {
+    return { id, name, address: '127.0.0.1:9901', token: 'shared-token', platform: 'desktop', hasServer: true, autoSync: true, transport: 'ws' }
+  }
+
+  it('pull records source peer/name and shared batchId for pre-snapshot and incoming content', async () => {
+    const port = new MemoryPort({ 'notes/a.md': 'local-old' })
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          state: async () =>
+            manifestFor('device-a', {
+              'notes/a.md': { hash: sha256(enc('remote-new')), size: 10, mtime: 2 },
+            }),
+          download: async () => enc('remote-new'),
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer(peerOf('device-a', 'Phone'))
+      w.state.peers['device-a'] = {
+        name: 'Phone',
+        files: { 'notes/a.md': sha256(enc('local-old')) },
+        data: {},
+        dataDeleted: {},
+      }
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(text(w, 'notes/a.md')).toBe('remote-new')
+      const versions = w.engine.fileVersions('notes/a.md')
+      const pulled = versions.filter((item) => item.source === 'pull')
+      expect(pulled.length).toBe(2)
+      for (const item of pulled) {
+        expect(item.peerId).toBe('device-a')
+        expect(item.peerName).toBe('Phone')
+        expect(item.batchId).toBeTruthy()
+      }
+      expect(pulled[0]!.batchId).toBe(pulled[1]!.batchId)
+      expect(new Set(pulled.map((item) => item.hash))).toEqual(new Set([sha256(enc('local-old')), sha256(enc('remote-new'))]))
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('auto-merge records both snapshots as merge from the peer with one batchId', async () => {
+    const base = 'line1\nline2\n'
+    const local = 'LINE1\nline2\n'
+    const remote = 'line1\nline2 changed\n'
+    const port = new MemoryPort({ 'notes/a.md': local })
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          state: async () =>
+            manifestFor('device-a', {
+              'notes/a.md': { hash: sha256(enc(remote)), size: remote.length, mtime: 2 },
+            }),
+          download: async () => enc(remote),
+        }),
+    })
+    try {
+      await w.init()
+      await w.engine.blobs.putText(sha256(enc(base)), base)
+      w.addPeer(peerOf('device-a', 'Phone'))
+      w.state.peers['device-a'] = {
+        name: 'Phone',
+        files: { 'notes/a.md': sha256(enc(base)) },
+        data: {},
+        dataDeleted: {},
+      }
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(text(w, 'notes/a.md')).toBe('LINE1\nline2 changed\n')
+      const merged = w.engine.fileVersions('notes/a.md').filter((item) => item.source === 'merge')
+      expect(merged.length).toBe(2)
+      expect(merged.every((item) => item.peerId === 'device-a' && item.peerName === 'Phone')).toBe(true)
+      expect(merged[0]!.batchId).toBeTruthy()
+      expect(merged[0]!.batchId).toBe(merged[1]!.batchId)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('push and remote delete snapshots record the triggering peer; inbound write/delete propagate peer via apply methods', async () => {
+    const port = new MemoryPort({ 'notes/push.md': 'pushed', 'notes/del.md': 'will-delete', 'notes/in.md': 'old' })
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          state: async () =>
+            manifestFor('device-a', {
+              'notes/push.md': { hash: sha256(enc('old-remote')), size: 10, mtime: 1 },
+            }),
+          download: async () => enc('old-remote'),
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer(peerOf('device-a', 'Phone'))
+      w.state.peers['device-a'] = {
+        name: 'Phone',
+        files: {
+          'notes/push.md': sha256(enc('old-remote')),
+          'notes/del.md': sha256(enc('will-delete')),
+        },
+        data: {},
+        dataDeleted: {},
+      }
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      const pushed = w.engine.fileVersions('notes/push.md').filter((item) => item.source === 'push')
+      expect(pushed[0]).toMatchObject({ peerId: 'device-a', peerName: 'Phone' })
+      expect(pushed[0]!.batchId).toBeTruthy()
+      const deleted = w.engine.fileVersions('notes/del.md').filter((item) => item.source === 'delete')
+      expect(deleted[0]).toMatchObject({ peerId: 'device-a', peerName: 'Phone' })
+      expect(deleted[0]!.batchId).toBeTruthy()
+      expect(deleted[0]!.batchId).toBe(pushed[0]!.batchId)
+
+      await w.engine.applyIncomingFile('notes/in.md', enc('new-in'), 'device-a')
+      let incoming = w.engine.fileVersions('notes/in.md').filter((item) => item.source === 'pull')
+      expect(incoming.length).toBe(1)
+      expect(incoming[0]).toMatchObject({ peerId: 'device-a', peerName: 'Phone' })
+      // 新路径（之前没有同 hash 版本）同时记录恢复前旧内容与新内容，且共享 incoming batch
+      await port.write('notes/in-new.md', enc('old-new'))
+      await w.engine.applyIncomingFile('notes/in-new.md', enc('new-new'), 'device-a')
+      incoming = w.engine.fileVersions('notes/in-new.md').filter((item) => item.source === 'pull')
+      expect(incoming.length).toBe(2)
+      expect(incoming.every((item) => item.peerId === 'device-a' && item.peerName === 'Phone')).toBe(true)
+      expect(incoming[0]!.batchId).toBe(incoming[1]!.batchId)
+      await w.engine.applyIncomingDelete('notes/in.md', 'device-a')
+      const removed = w.engine.fileVersions('notes/in.md').filter((item) => item.source === 'delete')
+      expect(removed[0]).toMatchObject({ peerId: 'device-a', peerName: 'Phone' })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('real HTTP file-put/file-del snapshots record the sending peer through API ctx', async () => {
+    const a = new Node('device-a', { 'notes/a.md': 'old' })
+    await a.init()
+    await a.startServer()
+    const b = new Node('device-b', { 'notes/a.md': 'old' })
+    await b.init()
+    try {
+      a.settings.peers.push(peerOf('device-b', 'Phone B'))
+      b.settings.peers.push({ ...peerOf('device-a', 'Desktop A'), address: `127.0.0.1:${a.server!.port}` })
+      b.state.peers['device-a'] = { name: 'Desktop A', files: { 'notes/a.md': sha256(enc('old')) }, data: {}, dataDeleted: {} }
+      await b.port.write('notes/a.md', enc('new-from-b'))
+      await b.engine.scanAll()
+      const pushed = await b.engine.syncPeer('device-a', true)
+      expect(pushed.ok).toBe(true)
+      const received = a.engine.fileVersions('notes/a.md').filter((item) => item.source === 'pull')
+      expect(received.length).toBeGreaterThanOrEqual(1)
+      expect(received.every((item) => item.peerId === 'device-b' && item.peerName === 'Phone B')).toBe(true)
+      expect(a.engine.fileVersions('notes/a.md').some((item) => item.peerName === 'Phone B' && item.batchId)).toBe(true)
+      // b 删除并推送 -> a 的删除前快照来自 device-b
+      await b.port.remove('notes/a.md')
+      await b.engine.scanAll()
+      const deleted = await b.engine.syncPeer('device-a', true)
+      expect(deleted.ok).toBe(true)
+      const snap = a.engine.fileVersions('notes/a.md').filter((item) => item.source === 'delete')
+      expect(snap[0]).toMatchObject({ peerId: 'device-b', peerName: 'Phone B' })
+      expect(snap[0]!.batchId).toBeTruthy()
+    } finally {
+      a.engine.dispose()
+      b.engine.dispose()
+      a.server?.close()
+    }
+  })
+
+  it('restoreVersion snapshots current first, queues pendingPush to all peers, writes undo, rolls back, and GC keeps restored/history hashes', async () => {
+    const oldBytes = enc('version-old')
+    const oldHash = sha256(oldBytes)
+    const currentBytes = enc('current-now')
+    const currentHash = sha256(currentBytes)
+    const port = new MemoryPort({ 'notes/a.md': 'current-now' })
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () => transportFrom({ lock: async () => false }),
+    })
+    try {
+      await w.init()
+      w.addPeer(peerOf('peer-1', 'Phone One'))
+      w.addPeer(peerOf('peer-2', 'Phone Two'))
+      await w.engine.blobs.put(oldHash, oldBytes)
+      await w.engine.versions.record({ path: 'notes/a.md', hash: oldHash, size: oldBytes.length, mtime: 1, at: Date.now(), source: 'pull', peerId: 'peer-1', peerName: 'Phone One', batchId: 'old-batch' })
+      await w.engine.restoreVersion('notes/a.md', oldHash)
+      expect(text(w, 'notes/a.md')).toBe('version-old')
+      const versions = w.engine.fileVersions('notes/a.md')
+      const restoredBatch = versions.find((item) => item.hash === oldHash && item.batchId && item.batchId !== 'old-batch')
+      const beforeSnapshot = versions.find((item) => item.hash === currentHash)
+      expect(restoredBatch).toBeTruthy()
+      expect(beforeSnapshot).toBeTruthy()
+      expect(beforeSnapshot!.batchId).toBe(restoredBatch!.batchId)
+      expect(beforeSnapshot!.source).toBe('snapshot')
+      expect(beforeSnapshot!.peerId).toBeUndefined()
+      expect(w.state.pendingPush).toEqual(expect.arrayContaining([
+        { peerId: 'peer-1', kind: 'file', path: 'notes/a.md' },
+        { peerId: 'peer-2', kind: 'file', path: 'notes/a.md' },
+      ]))
+      const undoList = await w.engine.undo.list()
+      expect(undoList[0]).toMatchObject({ path: 'notes/a.md', label: 'restore-version' })
+      expect(new TextDecoder().decode(w.engine.undo.beforeBytes(undoList[0]!))).toBe('current-now')
+      expect(await w.engine.undoEntry(undoList[0]!.id)).toBe(true)
+      expect(text(w, 'notes/a.md')).toBe('current-now')
+      // GC 保留恢复后的 hash、恢复前快照 hash 与历史 hash
+      await w.engine.blobs.put(hashOfText('only-history'), enc('only-history'))
+      await w.engine.versions.record({ path: 'notes/history.md', hash: hashOfText('only-history'), size: 12, mtime: 1, at: Date.now(), source: 'pull' })
+      await w.engine.gcBlobs()
+      expect(await w.engine.blobs.has(oldHash)).toBe(true)
+      expect(await w.engine.blobs.has(currentHash)).toBe(true)
+      expect(await w.engine.blobs.has(hashOfText('only-history'))).toBe(true)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('engine versionRetentionDays getter controls retention via injected clock and 0 disables age expiry', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const clock = new ManualClock(100 * DAY)
+    const w = new Node('device-b', {}, { clock })
+    try {
+      await w.init()
+      expect(w.settings.versionRetentionDays).toBe(30)
+      await w.engine.versions.record({ path: 'notes/a.md', hash: 'too-old', size: 1, mtime: 1, at: clock.time - 31 * DAY, source: 'pull' })
+      expect(w.engine.fileVersions('notes/a.md')).toEqual([])
+      await w.engine.versions.record({ path: 'notes/a.md', hash: 'edge', size: 1, mtime: 1, at: clock.time - 30 * DAY, source: 'pull' })
+      expect(w.engine.fileVersions('notes/a.md').map((item) => item.hash)).toEqual(['edge'])
+      w.settings.versionRetentionDays = 0
+      await w.engine.versions.record({ path: 'notes/b.md', hash: 'ancient', size: 1, mtime: 1, at: 1, source: 'pull' })
+      expect(w.engine.fileVersions('notes/b.md').map((item) => item.hash)).toEqual(['ancient'])
+      w.settings.versionRetentionDays = 30
+      expect(w.engine.versionUsage().count).toBe(1)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('restoreTrash also snapshots current content and records undo so it can be rolled back', async () => {
+    const port = new MemoryPort({ 'notes/a.md': 'current-before-trash' })
+    const w = new Node('device-b', {}, { clock: new ManualClock(), port, createWsClient: () => transportFrom({ lock: async () => false }) })
+    try {
+      await w.init()
+      w.addPeer(peerOf('peer-1', 'Phone One'))
+      await w.engine.deps.store.writeBinary('trash/2026-12-17T00-00-00-000Z/notes/a.md', enc('from-trash'))
+      const path = await w.engine.restoreTrash('trash/2026-12-17T00-00-00-000Z/notes/a.md')
+      expect(path).toBe('notes/a.md')
+      expect(text(w, 'notes/a.md')).toBe('from-trash')
+      const versions = w.engine.fileVersions('notes/a.md')
+      expect(versions.some((item) => item.hash === sha256(enc('current-before-trash')) && item.source === 'snapshot')).toBe(true)
+      expect(w.state.pendingPush).toContainEqual({ peerId: 'peer-1', kind: 'file', path: 'notes/a.md' })
+      const undo = (await w.engine.undo.list())[0]!
+      expect(undo.label).toBe('restore-trash')
+      expect(await w.engine.undoEntry(undo.id)).toBe(true)
+      expect(text(w, 'notes/a.md')).toBe('current-before-trash')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('blob missing reports version-missing and never deletes current content or writes undo', async () => {
+    const w = new Node('device-b', { 'notes/a.md': 'keep-me' })
+    try {
+      await w.init()
+      await w.engine.versions.record({ path: 'notes/a.md', hash: 'missing-blob', size: 10, mtime: 1, at: Date.now(), source: 'snapshot' })
+      await expect(w.engine.restoreVersion('notes/a.md', 'missing-blob')).rejects.toThrow('version-missing')
+      expect(text(w, 'notes/a.md')).toBe('keep-me')
+      expect(await w.engine.undo.list()).toEqual([])
+      expect(w.state.pendingPush).toEqual([])
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('restoreVersions restores each item, reports partial failures, and shares batchId across the batch', async () => {
+    const good1 = enc('good-one')
+    const good2 = enc('good-two')
+    const w = new Node('device-b', { 'notes/a.md': 'a-current', 'notes/b.md': 'b-current', 'notes/c.md': 'c-current' }, {
+      clock: new ManualClock(),
+      createWsClient: () => transportFrom({ lock: async () => false }),
+    })
+    try {
+      await w.init()
+      w.addPeer(peerOf('peer-1', 'Phone One'))
+      await w.engine.blobs.put(hashOfText('good-one'), good1)
+      await w.engine.blobs.put(hashOfText('good-two'), good2)
+      await w.engine.versions.record({ path: 'notes/a.md', hash: hashOfText('good-one'), size: good1.length, mtime: 1, at: Date.now(), source: 'pull', peerId: 'peer-1', peerName: 'Phone One', batchId: 'batch-x' })
+      await w.engine.versions.record({ path: 'notes/b.md', hash: 'gone-blob', size: 4, mtime: 1, at: Date.now(), source: 'pull', peerId: 'peer-1', peerName: 'Phone One', batchId: 'batch-x' })
+      await w.engine.versions.record({ path: 'notes/c.md', hash: hashOfText('good-two'), size: good2.length, mtime: 1, at: Date.now(), source: 'pull', peerId: 'peer-1', peerName: 'Phone One', batchId: 'batch-x' })
+      const reports = await w.engine.restoreVersions([
+        { path: 'notes/a.md', hash: hashOfText('good-one') },
+        { path: 'notes/b.md', hash: 'gone-blob' },
+        { path: 'notes/c.md', hash: hashOfText('good-two') },
+      ])
+      expect(reports).toEqual([
+        { path: 'notes/a.md', hash: hashOfText('good-one'), ok: true },
+        { path: 'notes/b.md', hash: 'gone-blob', ok: false, error: 'version-missing' },
+        { path: 'notes/c.md', hash: hashOfText('good-two'), ok: true },
+      ])
+      expect(text(w, 'notes/a.md')).toBe('good-one')
+      expect(text(w, 'notes/c.md')).toBe('good-two')
+      expect(text(w, 'notes/b.md')).toBe('b-current')
+      const restoredBatches = [
+        ...w.engine.fileVersions('notes/a.md').filter((item) => item.batchId?.startsWith('restore-batch-')),
+        ...w.engine.fileVersions('notes/c.md').filter((item) => item.batchId?.startsWith('restore-batch-')),
+      ]
+      expect(restoredBatches.length).toBeGreaterThanOrEqual(2)
+      expect(restoredBatches.every((item) => item.batchId === restoredBatches[0]!.batchId)).toBe(true)
+      expect(w.state.pendingPush.filter((entry) => entry.peerId === 'peer-1').map((entry) => entry.path).sort()).toEqual(['notes/a.md', 'notes/c.md'])
+      expect((await w.engine.undo.list()).length).toBe(2)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+})
+
+function hashOfText(value: string): string {
+  return sha256(new TextEncoder().encode(value))
+}
