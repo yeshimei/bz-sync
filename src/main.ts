@@ -32,10 +32,14 @@ import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
 import { ReplayCache } from './platform/replay-cache'
 import { SyncLock } from './platform/sync-lock'
-import { pairWithPeer } from './platform/client'
+import { pairWithPeer, SyncHttpError } from './platform/client'
+import { pairWithPeerLan, type LanPairHooks } from './platform/lan-pair-client'
+import { LanPairingStore, type LanPairPendingView } from './platform/lan-pairing'
 import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
 import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
+import { DiscoveryRegistry } from './core/discovery-registry'
+import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
 import { VersionsModal } from './ui/versions'
 import { PluginStore } from './platform/storage'
@@ -59,7 +63,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   serverError: string | undefined
 
   private discovery: { close(): void } | null = null
-  private discovered = new Map<string, DiscoveredPeer>()
+  private discovered = new DiscoveryRegistry()
+  private readonly lanPairing = new LanPairingStore({
+    ownerDeviceId: () => this.state?.deviceId ?? '',
+    hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
+  })
+  private activeLanPair = false
+  private readonly shownPairRequests = new Set<string>()
   private store!: PluginStore
   private port!: VaultPort
   private statusBarEl: HTMLElement | null = null
@@ -129,6 +139,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.app.workspace.onLayoutReady(() => {
       void this.initEngine()
     })
+    if (!this.isMobile) {
+      this.registerInterval(window.setInterval(() => this.watchPairRequests(), 1_000))
+    }
 
     // 前台可见、窗口聚焦、联网恢复后立即重试此前失败的设备（隐藏时由引擎拒绝发起）
     this.registerDomEvent(window, 'online', () => this.engine.resumeRetries())
@@ -699,6 +712,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
         commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
         getPairCode: () => this.ensurePairCode(),
+        hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
+        lanPairing: this.lanPairing,
         pair: async (info) => {
           const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
           const token = existing?.token ?? randomHex(24)
@@ -781,6 +796,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
           deviceName: this.settings.deviceName,
           platform: this.isMobile ? 'mobile' : 'desktop',
           serverPort: this.server?.port ?? this.settings.port,
+          networkInterfaces: () => this.networkInterfaces(),
           onPeer: (peer) => this.onDiscovered(peer),
           log: (message) => console.debug(`[bz sync] ${message}`),
         })
@@ -791,7 +807,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   private onDiscovered(peer: DiscoveredPeer): void {
-    this.discovered.set(peer.deviceId, peer)
+    this.discovered.add(peer)
     const known = this.settings.peers.find((item) => item.id === peer.deviceId)
     if (!known) return
     // UDP 未鉴权：只把私有 IPv4 的合法候选记为候补（lastDiscoveredAddress），绝不直接写当前 address
@@ -801,10 +817,69 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (changed) void this.saveSettings().then(() => this.updateStatus())
   }
 
-  /** 最近 15 秒内还在广播、且不是自己的设备。 */
+  /** 最近 30 秒内还在广播、且不是自己的设备（按 deviceId 去重）。 */
   discoveredPeers(): DiscoveredPeer[] {
-    const cutoff = Date.now() - 15_000
-    return [...this.discovered.values()].filter((peer) => peer.lastSeenAt >= cutoff && peer.deviceId !== this.state.deviceId)
+    return this.discovered.list(Date.now()).filter((peer) => peer.deviceId !== this.state.deviceId)
+  }
+
+  private watchPairRequests(): void {
+    if (this.isMobile) return
+    const pending = this.lanPairing.listPending()
+    const pendingIds = new Set(pending.map((request) => request.id))
+    for (const id of [...this.shownPairRequests]) {
+      if (!pendingIds.has(id)) this.shownPairRequests.delete(id)
+    }
+    for (const request of pending) {
+      if (this.shownPairRequests.has(request.id)) continue
+      this.shownPairRequests.add(request.id)
+      new LanPairConfirmModal(this, request).open()
+    }
+  }
+
+  pendingPairRequests(): LanPairPendingView[] {
+    return this.lanPairing.listPending()
+  }
+
+  async respondPairRequest(id: string, allow: boolean): Promise<{ ok: boolean; error?: string }> {
+    const result = allow ? this.lanPairing.allow(id) : this.lanPairing.reject(id)
+    this.shownPairRequests.delete(id)
+    if (result.ok) this.watchPairRequests()
+    return result
+  }
+
+  /** S7 发现一键配对请求端：先 hello 核对发现身份，允许后落 peer（默认 WS）并启动首次同步。 */
+  async pairDiscovered(peer: DiscoveredPeer, hooks: LanPairHooks = {}): Promise<void> {
+    if (this.isMobile) throw new SyncHttpError('pair-mobile-unsupported')
+    if (this.activeLanPair) throw new SyncHttpError('pair-busy')
+    if (peer.deviceId === this.state.deviceId) throw new SyncHttpError('pair-self')
+    if (this.settings.peers.some((item) => item.id === peer.deviceId)) throw new SyncHttpError('already-paired')
+    this.activeLanPair = true
+    try {
+      const result = await pairWithPeerLan({
+        address: peer.address,
+        http: (req) => this.httpPost(req),
+        deviceId: this.state.deviceId,
+        deviceName: this.settings.deviceName,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+        expectedDeviceId: peer.deviceId,
+        onCode: hooks.onCode,
+        onStatus: hooks.onStatus,
+        signal: hooks.signal,
+      })
+      await this.addPeer({
+        id: result.peerId,
+        name: result.deviceName || peer.deviceName,
+        address: peer.address,
+        token: result.token,
+        platform: result.platform,
+        hasServer: true,
+        autoSync: true,
+        transport: 'ws',
+      })
+      this.notify(this.t('pair.success', { name: result.deviceName || peer.deviceName }))
+    } finally {
+      this.activeLanPair = false
+    }
   }
 
   async cleanResolved(): Promise<void> {

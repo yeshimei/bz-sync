@@ -5,6 +5,8 @@ import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
 import { classifyFailure, normalizeAddress, peerConnectionState, type Diagnosis } from '../core/diagnosis'
 import type { DeletionBatch, PeerConfig } from '../core/types'
+import { isPrivateLanIPv4, hostOfAddress } from '../platform/lan-address'
+import { LanPairModal } from './lan-pair'
 import {
   diagnosisText,
   dot,
@@ -162,6 +164,28 @@ export class SyncCenterModal extends Modal {
         syncBtn.disabled = syncing
       } else if (!peer.address) {
         right.createSpan({ text: t('center.waitingPeer'), cls: 'bz-sync-muted' })
+      }
+    }
+
+    if (!this.host.isMobile) {
+      const nearbyBox = el.createDiv('bz-sync-nearby')
+      nearbyBox.createDiv({ text: t('settings.discovered.heading'), cls: 'bz-sync-section-title' })
+      const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
+      const nearby = this.host
+        .discoveredPeers()
+        .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
+      if (nearby.length === 0) {
+        nearbyBox.createDiv({ text: t('settings.discovered.empty'), cls: 'bz-sync-muted' })
+      } else {
+        for (const found of nearby) {
+          const card = makeCard(nearbyBox, 'bz-sync-peer-row')
+          const left = card.createDiv('bz-sync-peer-main')
+          left.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
+          left.createDiv({ text: `${found.address} · ${platformLabel(t, found.platform)}`, cls: 'bz-sync-mono bz-sync-muted' })
+          makeButton(card, t('settings.discovered.pair'), () => {
+            new LanPairModal(this.host, found).open()
+          }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        }
       }
     }
 

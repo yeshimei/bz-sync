@@ -36,6 +36,27 @@ describe('i18n packs', () => {
     expect(en['center.deleteBatch.deleteSync']).toBe('Delete & sync')
   })
 
+  it('S7 发现一键配对的等待/拒绝/超时/确认弹层/按钮中英同键且含关键占位符', () => {
+    expect(zh['lanPair.targetTitle']).toContain('{name}')
+    expect(en['lanPair.targetTitle']).toContain('{name}')
+    expect(zh['lanPair.requestTitle']).toContain('{name}')
+    expect(en['lanPair.requestTitle']).toContain('{name}')
+    expect(zh['lanPair.status.waiting']).toContain('等待')
+    expect(en['lanPair.status.waiting']).toContain('Waiting')
+    expect(zh['lanPair.status.allowed']).toContain('允许')
+    expect(en['lanPair.status.allowed']).toContain('Allowed')
+    expect(zh['lanPair.error.rejected']).toBe('对方已拒绝配对')
+    expect(en['lanPair.error.rejected']).toBe('Pairing was rejected')
+    expect(zh['lanPair.error.timeout']).toBe('等待对方确认超时')
+    expect(en['lanPair.error.timeout']).toBe('Timed out waiting for confirmation')
+    expect(zh['lanPair.allow']).toBe('允许')
+    expect(en['lanPair.allow']).toBe('Allow')
+    expect(zh['lanPair.reject']).toBe('拒绝')
+    expect(en['lanPair.reject']).toBe('Reject')
+    expect(zh['settings.discovered.empty']).toContain('未发现附近设备')
+    expect(en['settings.discovered.empty']).toContain('No nearby devices')
+  })
+
   it('WebSocket 文案改成「同步时优先」并说明当轮回退，不再声称保持一条连接', () => {
     expect(`${zh['settings.server.ws']} ${zh['settings.server.wsDesc']}`).not.toMatch(/保持一条连接|长连接/)
     expect(zh['settings.server.ws']).toContain('优先使用 WebSocket')

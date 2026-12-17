@@ -753,3 +753,20 @@
   word-break: break-word;
   border-bottom: 1px solid var(--background-modifier-border);
 }
+
+/* ── 发现一键配对确认码 ─────────────────────────────── */
+.bz-sync-pair-code {
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  text-align: center;
+}
+
+.bz-sync-pair-code-value {
+  margin-top: 4px;
+  font-family: var(--font-monospace);
+  font-size: 2em;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+}
