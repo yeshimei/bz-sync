@@ -824,6 +824,9 @@ export class HubStore {
         }
         if (active) {
           if (active.size !== size) return { kind: 'size-mismatch' as const }
+          // 幂等恢复（POST 同 size）也算上传活动：刷新 idle（总 TTL 仍以 createdAt 为准）。
+          active.updatedAt = now
+          await writeJsonAtomic(uploadMetaPath(this.dataDir, vaultId, active.uploadId), active)
           const offset = await this.partLength(vaultId, active.uploadId)
           return { kind: 'resume' as const, session: structuredClone(active), offset }
         }

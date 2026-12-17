@@ -38,11 +38,13 @@ export interface HubBlobHttpResponse {
 
 export type HubBlobHttpFn = (request: HubBlobHttpRequest) => Promise<HubBlobHttpResponse>
 
-/** 用 fetch 构造真实 HTTP 适配（Node 22 全局 fetch；H3 由调用方换 requestUrl 适配即可）。 */
-export function createFetchHubBlobHttp(fetchImpl?: typeof fetch): HubBlobHttpFn {
-  const doFetch = fetchImpl ?? globalThis.fetch
+/**
+ * 把调用方传入的 fetch 实现（Node 测试传全局 fetch；Obsidian 侧 H3 传 requestUrl 适配 / 注入实现）
+ * 适配为 HubBlobHttpFn。库内不直接引用 fetch 全局标识符（Obsidian lint 禁止；也便于隔离网络实现）。
+ */
+export function createFetchHubBlobHttp(fetchImpl: typeof fetch): HubBlobHttpFn {
   return async (request) => {
-    const res = await doFetch.call(globalThis, request.url, {
+    const res = await fetchImpl(request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body as unknown as BodyInit | undefined,

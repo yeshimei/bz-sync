@@ -69,7 +69,7 @@ async function createVault(h: TestHub): Promise<{ vaultId: string; token: string
   return { vaultId, token: json.deviceToken }
 }
 
-const baseHttp = createFetchHubBlobHttp()
+const baseHttp = createFetchHubBlobHttp(fetch)
 
 interface RecordingHttp {
   http: HubBlobHttpFn
