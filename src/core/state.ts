@@ -92,18 +92,27 @@ export function mergeAgreement(
   }
   const nextData: Record<string, Record<string, string>> = {}
   for (const [c, bucket] of Object.entries(peer?.data ?? {})) nextData[c] = { ...bucket }
+  const nextDeleted: Record<string, Record<string, number>> = {}
+  for (const [c, bucket] of Object.entries(peer?.dataDeleted ?? {})) nextDeleted[c] = { ...bucket }
   for (const [collection, bucket] of Object.entries(data)) {
     if (!nextData[collection]) nextData[collection] = {}
     for (const [id, hash] of Object.entries(bucket)) {
-      if (hash === '') delete nextData[collection]![id]
-      else nextData[collection]![id] = hash
+      if (hash === '') {
+        delete nextData[collection]![id]
+      } else {
+        nextData[collection]![id] = hash
+        // 记录重新存在（例如删除后撤销/重新添加）：旧墓碑不再属于基线
+        if (nextDeleted[collection]) delete nextDeleted[collection]![id]
+      }
     }
   }
-  const nextDeleted: Record<string, Record<string, number>> = {}
-  for (const [c, bucket] of Object.entries(peer?.dataDeleted ?? {})) nextDeleted[c] = { ...bucket }
   for (const [collection, bucket] of Object.entries(dataDeleted)) {
     if (!nextDeleted[collection]) nextDeleted[collection] = {}
-    for (const [id, at] of Object.entries(bucket)) nextDeleted[collection]![id] = at
+    for (const [id, at] of Object.entries(bucket)) {
+      nextDeleted[collection]![id] = at
+      // 已达成一致的删除必须同时从基线数据里摘掉：否则重加同一 id 会被误判成 delete-modify 冲突
+      if (nextData[collection]) delete nextData[collection]![id]
+    }
   }
   return { files: nextFiles, data: nextData, dataDeleted: nextDeleted }
 }

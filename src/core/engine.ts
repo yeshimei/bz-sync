@@ -2015,6 +2015,11 @@ export class SyncEngine {
         setLocalRecord(this.deps.state, key, id, hash)
         await this.blobs.putText(hash, canonical(record))
       }
+      // 远端删除已在 set.records 里被移除的记录：本地 state.data 也要跟着清掉并记入 dataDeleted，
+      // 否则重写文件后 state.data 仍留着已不存在的记录哈希（下一轮扫描因 fileHash/mtime 未变不会纠正）。
+      for (const id of Object.keys(this.deps.state.data[key] ?? {})) {
+        if (!set.records.has(id)) setLocalRecord(this.deps.state, key, id, null)
+      }
     } catch {
       /* 文件被删 */
     }
