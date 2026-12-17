@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "局域网多设备同步：无感同步，冲突逐块逐条解决",
+  "license": "GPL-3.0-only",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",

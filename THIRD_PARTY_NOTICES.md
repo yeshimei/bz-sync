@@ -1,6 +1,6 @@
 # Third-party notices
 
-bz sync is distributed under the MIT License (see `LICENSE`).
+bz sync is distributed under the GNU General Public License v3.0 (see `LICENSE`).
 
 ## qrcode-generator 2.0.4
 
