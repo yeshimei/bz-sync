@@ -974,3 +974,346 @@ describe('hub enrollment with invite proof', () => {
 function anotherVaultId(_h: RunningHub): string {
   return newVaultId()
 }
+
+describe('hub enrollment rate limiting', () => {
+  it('limits 10 enroll attempts per IP per minute; bad proofs count and 429 precedes body parsing', async () => {
+    const h = await freshHub()
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'owner' })
+    const ownerToken = created.json.deviceToken as string
+    const inv = await createInviteFor(h, ownerToken)
+    const good = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'new-1')
+    const bad = `${good.slice(0, -1)}A`
+    for (let i = 0; i < 10; i += 1) {
+      const res = await call(h, 'POST', '/bz/v1/enroll', {
+        body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: bad },
+      })
+      expect(res.status).toBe(403)
+      expect(res.json.error.code).toBe('invite-invalid')
+    }
+    const limited = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: good },
+    })
+    expect(limited.status).toBe(429)
+    expect(limited.json.ok).toBe(false)
+    expect(limited.json.error.code).toBe('rate-limited')
+    expect(limited.json.error.retryAfterSec).toBe(60)
+    expect(limited.headers.get('retry-after')).toBe('60')
+
+    // Rate limit is checked before the body is parsed: malformed JSON also gets 429.
+    const malformed = await call(h, 'POST', '/bz/v1/enroll', {
+      rawBody: '{bad',
+      headers: { 'content-type': 'application/json' },
+    })
+    expect(malformed.status).toBe(429)
+    expect(malformed.json.error.code).toBe('rate-limited')
+
+    h.clock.advance(59_000)
+    const almost = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: good },
+    })
+    expect(almost.status).toBe(429)
+    expect(almost.json.error.retryAfterSec).toBe(1)
+    h.clock.advance(1_000)
+    const ok = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: good },
+    })
+    expect(ok.status).toBe(201)
+  })
+
+  async function enrollAttempt(
+    h: RunningHub,
+    headers: Record<string, string> = {},
+  ): Promise<HttpResult> {
+    return call(h, 'POST', '/bz/v1/enroll', {
+      headers,
+      body: {
+        vaultId: newVaultId(),
+        inviteId: 'B'.repeat(22),
+        deviceId: 'nobody',
+        platform: 'desktop',
+        proof: 'A'.repeat(43),
+      },
+    })
+  }
+
+  it('ignores X-Forwarded-For unless trustProxy is enabled', async () => {
+    const h = await freshHub()
+    for (let i = 0; i < 10; i += 1) {
+      const res = await enrollAttempt(h, { 'x-forwarded-for': '1.2.3.4' })
+      expect(res.status).toBe(403)
+    }
+    const sameSocketDifferentHeader = await enrollAttempt(h, { 'x-forwarded-for': '5.6.7.8' })
+    expect(sameSocketDifferentHeader.status).toBe(429)
+    expect(sameSocketDifferentHeader.json.error.code).toBe('rate-limited')
+  })
+
+  it('uses the first X-Forwarded-For hop per client when trustProxy is enabled', async () => {
+    const h = await freshHub({ trustProxy: true })
+    for (let i = 0; i < 10; i += 1) {
+      const res = await enrollAttempt(h, { 'x-forwarded-for': '1.2.3.4, 10.0.0.1' })
+      expect(res.status).toBe(403)
+    }
+    const sameClient = await enrollAttempt(h, { 'x-forwarded-for': '1.2.3.4' })
+    expect(sameClient.status).toBe(429)
+    const otherClient = await enrollAttempt(h, { 'x-forwarded-for': '5.6.7.8, 10.0.0.2' })
+    expect(otherClient.status).toBe(403)
+    expect(otherClient.json.error.code).toBe('invite-invalid')
+  })
+})
+
+describe('hub routing, body limits and error hygiene', () => {
+  it('returns JSON 404 for unknown routes and 405 for known paths with the wrong method, without CORS wildcard', async () => {
+    const h = await freshHub()
+    for (const [method, pathname] of [
+      ['GET', '/bz/v1/nope'],
+      ['GET', '/'],
+      ['GET', '/bz/v1/admin/vaults/'],
+      ['POST', '/bz/v1/healthz/extra'],
+    ] as const) {
+      const res = await call(h, method, pathname)
+      expect(res.status).toBe(404)
+      expect(res.json).toEqual({ ok: false, error: { code: 'not-found', message: 'route not found' } })
+      expect(res.headers.get('content-type')).toBe('application/json; charset=utf-8')
+      expect(res.headers.get('access-control-allow-origin')).toBeNull()
+      expect(res.text).not.toMatch(/at [A-Za-z]+\.|Error:/)
+    }
+    for (const [method, pathname] of [
+      ['DELETE', '/bz/v1/healthz'],
+      ['GET', '/bz/v1/invites'],
+      ['OPTIONS', '/bz/v1/enroll'],
+      ['PUT', '/bz/v1/admin/vaults/AAECAwQFBgcICQoLDA0ODw/status'],
+    ] as const) {
+      const res = await call(h, method, pathname)
+      expect(res.status).toBe(405)
+      expect(res.json.error.code).toBe('method-not-allowed')
+      expect(res.headers.get('access-control-allow-origin')).toBeNull()
+    }
+    const ok = await call(h, 'GET', '/bz/v1/healthz')
+    expect(ok.headers.get('access-control-allow-origin')).toBeNull()
+  })
+
+  it('enforces the 256 KiB default JSON body limit and a configured smaller limit with 413 too-large', async () => {
+    const h = await freshHub()
+    const big = await call(h, 'POST', '/bz/v1/enroll', {
+      body: {
+        vaultId: newVaultId(),
+        inviteId: 'B'.repeat(22),
+        deviceId: 'x',
+        platform: 'desktop',
+        proof: 'A'.repeat(43),
+        pad: 'x'.repeat(300 * 1024),
+      },
+    })
+    expect(big.status).toBe(413)
+    expect(big.json).toEqual({ ok: false, error: { code: 'too-large', message: 'request body is too large' } })
+    expect(big.headers.get('access-control-allow-origin')).toBeNull()
+
+    const small = await freshHub({ maxBodyBytes: 512 })
+    const tooBig = await call(small, 'POST', '/bz/v1/enroll', {
+      body: {
+        vaultId: newVaultId(),
+        inviteId: 'B'.repeat(22),
+        deviceId: 'x',
+        platform: 'desktop',
+        proof: 'A'.repeat(43),
+        pad: 'x'.repeat(600),
+      },
+    })
+    expect(tooBig.status).toBe(413)
+    expect(tooBig.json.error.code).toBe('too-large')
+
+    // A body under the configured limit still reaches normal validation (needs content-type json).
+    const under = await call(small, 'POST', '/bz/v1/enroll', {
+      body: { vaultId: newVaultId(), pad: 'x' },
+    })
+    expect(under.status).toBe(400)
+    expect(under.json.error.code).toBe('bad-request')
+  })
+})
+
+describe('hub log hygiene', () => {
+  it('logs only structured route templates/prefixes and never tokens, invite secrets, proofs or bodies', async () => {
+    const h = await freshHub()
+    const wrongAdmin = 'wrong-admin-token-should-never-be-logged'
+    const querySecret = 'query-secret-should-never-be-logged'
+    await call(h, 'GET', `/bz/v1/healthz?token=${querySecret}`)
+    await call(h, 'POST', '/bz/v1/admin/vaults', {
+      token: wrongAdmin,
+      body: { vaultId: newVaultId(), device: { deviceId: 'dev-z', platform: 'desktop' } },
+    })
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'owner' })
+    const ownerToken = created.json.deviceToken as string
+    const inv = await createInviteFor(h, ownerToken)
+    const regOther = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'tablet-7', platform: 'mobile' },
+    })
+    expect(regOther.status).toBe(200)
+    const badProof = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'someone-else')
+    const badEnroll = await call(h, 'POST', '/bz/v1/enroll', {
+      body: {
+        vaultId,
+        inviteId: inv.inviteId,
+        deviceId: 'intruder',
+        platform: 'mobile',
+        proof: badProof,
+      },
+    })
+    expect(badEnroll.status).toBe(403)
+    const goodProof = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'phone-9')
+    const enrolled = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'phone-9', platform: 'mobile', proof: goodProof },
+    })
+    expect(enrolled.status).toBe(201)
+    const phoneToken = enrolled.json.token as string
+    expect((await call(h, 'POST', '/bz/v1/invites', { token: phoneToken, body: {} })).status).toBe(201)
+    await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    await call(h, 'GET', '/bz/v1/no-such-route')
+    await call(h, 'DELETE', '/bz/v1/healthz')
+
+    expect(h.logs.length).toBeGreaterThan(0)
+    const allowed = new Set([
+      'at', 'level', 'method', 'route', 'status', 'ms', 'remote', 'vaultId', 'deviceId',
+    ])
+    for (const entry of h.logs) {
+      for (const key of Object.keys(entry)) expect(allowed.has(key)).toBe(true)
+      expect(entry.route).not.toContain('?')
+      expect(entry.route).not.toContain(vaultId)
+      if (entry.vaultId !== undefined) expect(entry.vaultId.length).toBeLessThanOrEqual(8)
+      if (entry.deviceId !== undefined) expect(entry.deviceId.length).toBeLessThanOrEqual(8)
+    }
+    expect(h.logs.some((e) => e.route === 'POST /bz/v1/admin/vaults/:id/devices' && e.status === 200)).toBe(true)
+    expect(h.logs.some((e) => e.status === 403)).toBe(true)
+    expect(h.logs.some((e) => e.route === 'GET /bz/v1/healthz' && e.status === 200)).toBe(true)
+
+    const serialized = JSON.stringify(h.logs)
+    for (const secret of [ADMIN, ownerToken, phoneToken, inv.secret, badProof, goodProof, wrongAdmin, querySecret]) {
+      expect(serialized).not.toContain(secret)
+    }
+    expect(serialized).not.toContain('Bearer')
+    expect(serialized).not.toContain('authorization')
+    expect(serialized).not.toContain('notes/a.md')
+  })
+})
+
+describe('hub restart persistence and secret cleanup', () => {
+  it('keeps vaults/devices/invites/revocations across restart and allows unused invites to be redeemed', async () => {
+    const dataDir = await tempDataDir()
+    const clock = makeClock()
+    const first = await startAt(dataDir, clock)
+    const vaultId = newVaultId()
+    const created = await createVault(first, { vaultId, deviceId: 'owner' })
+    const ownerToken = created.json.deviceToken as string
+    const regB = await call(first, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'phone-b', platform: 'mobile' },
+    })
+    const tokenB = regB.json.deviceToken as string
+    await call(first, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/phone-b/revoke`, { admin: true })
+
+    const unusedInvite = await createInviteFor(first, ownerToken, { ttlSec: 300 })
+    const usedInvite = await createInviteFor(first, ownerToken)
+    const proofC = await hubEnrollProof(usedInvite.secret, vaultId, usedInvite.inviteId, 'tablet-c')
+    const enrolledC = await call(first, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: usedInvite.inviteId, deviceId: 'tablet-c', platform: 'desktop', proof: proofC },
+    })
+    expect(enrolledC.status).toBe(201)
+    const tokenC = enrolledC.json.token as string
+    const expiredInvite = await createInviteFor(first, ownerToken, { ttlSec: 1 })
+    clock.advance(1000)
+    // Any vault operation cleans expired secrets; use the status endpoint to persist the cleanup.
+    expect((await call(first, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })).status).toBe(200)
+    await first.hub.close()
+
+    const second = await startAt(dataDir, clock)
+    const status = await call(second, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.status).toBe(200)
+    expect(status.json.seq).toBe(0)
+    expect(status.json.bytes).toBe(0)
+    const devices = status.json.devices as Array<{ deviceId: string; revoked: boolean; lastSeenAt: number }>
+    expect(devices.map((d) => d.deviceId).sort()).toEqual(['owner', 'phone-b', 'tablet-c'])
+    expect(devices.find((d) => d.deviceId === 'phone-b')!.revoked).toBe(true)
+    expect(devices.find((d) => d.deviceId === 'tablet-c')!.revoked).toBe(false)
+
+    // Existing admin + device tokens still work; the revoked device stays revoked; old token after re-register is dead.
+    const newInviteAfterRestart = await call(second, 'POST', '/bz/v1/invites', { token: ownerToken, body: {} })
+    expect(newInviteAfterRestart.status).toBe(201)
+    const revokedAfterRestart = await call(second, 'POST', '/bz/v1/invites', { token: tokenB, body: {} })
+    expect(revokedAfterRestart.status).toBe(401)
+    expect(revokedAfterRestart.json.error.code).toBe('device-revoked')
+    expect((await call(second, 'POST', '/bz/v1/invites', { token: tokenC, body: {} })).status).toBe(201)
+    const rereg = await call(second, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'phone-b', platform: 'mobile' },
+    })
+    expect(rereg.status).toBe(200)
+    expect((await call(second, 'POST', '/bz/v1/invites', { token: tokenB, body: {} })).status).toBe(401)
+    expect(
+      (await call(second, 'POST', '/bz/v1/invites', { token: rereg.json.deviceToken as string, body: {} })).status,
+    ).toBe(201)
+
+    // Invite states survive: unused still redeemable, used → invite-used, expired → invite-expired.
+    const proofD = await hubEnrollProof(unusedInvite.secret, vaultId, unusedInvite.inviteId, 'laptop-d')
+    const redeem = await call(second, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: unusedInvite.inviteId, deviceId: 'laptop-d', platform: 'desktop', proof: proofD },
+    })
+    expect(redeem.status).toBe(201)
+    const proofAgain = await hubEnrollProof(usedInvite.secret, vaultId, usedInvite.inviteId, 'extra-e')
+    const usedAgain = await call(second, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: usedInvite.inviteId, deviceId: 'extra-e', platform: 'desktop', proof: proofAgain },
+    })
+    expect(usedAgain.status).toBe(403)
+    expect(usedAgain.json.error.code).toBe('invite-used')
+    const proofExpired = await hubEnrollProof(expiredInvite.secret, vaultId, expiredInvite.inviteId, 'late-f')
+    const expiredAgain = await call(second, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: expiredInvite.inviteId, deviceId: 'late-f', platform: 'desktop', proof: proofExpired },
+    })
+    expect(expiredAgain.status).toBe(403)
+    expect(expiredAgain.json.error.code).toBe('invite-expired')
+
+    // The expired invite's original secret was erased on disk before the restart.
+    const vault = await readVault(dataDir, vaultId)
+    const invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[expiredInvite.inviteId]!.secret).toBeUndefined()
+    expect(invites[unusedInvite.inviteId]!.secret).toBeUndefined() // now used & erased too
+    expect(invites[usedInvite.inviteId]!.secret).toBeUndefined()
+    await second.hub.close()
+  })
+
+  it('sweeps expired invite secrets on status operations and via the periodic timer', async () => {
+    const h = await freshHub()
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'owner' })
+    const ownerToken = created.json.deviceToken as string
+    const inv = await createInviteFor(h, ownerToken, { ttlSec: 1 })
+    h.clock.advance(1_000)
+    const status = await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.status).toBe(200)
+    const vault = await readVault(h.dataDir, vaultId)
+    const invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv.inviteId]!.secret).toBeUndefined()
+    expect(invites[inv.inviteId]).toBeDefined()
+
+    // Periodic sweep: separate hub with a short interval and a polled assertion.
+    const timed = await freshHub({ sweepIntervalMs: 25 })
+    const vaultId2 = newVaultId()
+    const created2 = await createVault(timed, { vaultId: vaultId2, deviceId: 'owner' })
+    const inv2 = await createInviteFor(timed, created2.json.deviceToken as string, { ttlSec: 1 })
+    timed.clock.advance(2_000)
+    // Generous upper bound: under a loaded full-suite run the 25ms interval may be delayed.
+    const deadline = Date.now() + 10_000
+    let swept = false
+    while (Date.now() < deadline) {
+      const data = await readVault(timed.dataDir, vaultId2)
+      const record = (data.invites as Record<string, Record<string, unknown>>)[inv2.inviteId]
+      if (record && record.secret === undefined) {
+        swept = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect(swept).toBe(true)
+  })
+})
