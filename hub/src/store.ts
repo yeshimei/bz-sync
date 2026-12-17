@@ -165,6 +165,7 @@ export type HubStoreErrorCode =
   | 'bad-quota'
   | 'invalid-admin-token'
   | 'bad-upload'
+  | 'blob-missing'
 
 export class HubStoreError extends Error {
   constructor(
@@ -874,15 +875,11 @@ export class HubStore {
       this.vaultTransaction(vaultId, async (draft) => {
         const existingBlob = await this.statBlob(vaultId, blobId)
         if (existingBlob) {
+          // H2 review（GC 竞态）：POST 得到 exists 后客户端会认为该 blob 已持久。刷新 createdAt（24h 宽限期），
+          // 这样紧接着（同锁序中）运行的 GC 不会把一个刚回答过 exists 的旧未引用 blob 删掉。
+          // 代价：设备 token 可用重复 POST exists 给孤儿 blob 续命；配额/总量仍受 H2 配额约束。见 H2 review 响应。
           draft.blobs ??= {}
-          const meta = draft.blobs[blobId]
-          if (!meta || meta.ctSize !== existingBlob.size) {
-            draft.blobs[blobId] = {
-              blobId,
-              ctSize: existingBlob.size,
-              createdAt: meta?.createdAt ?? now,
-            }
-          }
+          draft.blobs[blobId] = { blobId, ctSize: existingBlob.size, createdAt: now }
           return { kind: 'exists' as const }
         }
         let map = this.uploads.get(vaultId)
@@ -1080,23 +1077,29 @@ export class HubStore {
       throw new HubStoreError('bad-upload', 'invalid blob refs')
     }
     const clean = [...new Set(refs)]
-    await this.mutateVault(vaultId, (draft) => {
+    await this.mutateVault(vaultId, async (draft) => {
       if (clean.length === 0) {
         if (draft.blobRefs) {
           delete draft.blobRefs[blobId]
           if (Object.keys(draft.blobRefs).length === 0) delete draft.blobRefs
         }
-      } else {
-        draft.blobRefs ??= {}
-        draft.blobRefs[blobId] = clean
+        return
       }
+      // H2 review（GC 竞态）：加引用与 GC 删除都在 vault 锁内串行。若等待锁期间 GC 已删掉该 blob，
+      // 这里必须失败（不能返回成功却引用一个不存在的 blob）；若本操作先拿到锁，GC 之后会看到 ref 并保留它。
+      const stat = await this.statBlob(vaultId, blobId)
+      if (!stat) throw new HubStoreError('blob-missing', 'blob not found')
+      draft.blobRefs ??= {}
+      draft.blobRefs[blobId] = clean
     })
   }
 
   /**
    * 安全 GC：只删除「未被引用 + 无活跃上传会话引用 + 超过 24h 宽限期」的已完成 blob。
    * 受保护集合 = vault.blobRefs 非空的 blobId ∪ opts.referencedBlobIds ∪ 当前活跃 upload 会话的 blobId。
-   * 先删元数据（原子写），再删最终文件；不动 .part。返回删除的 blobId 列表与保留数量（不写日志路径）。
+   * H2 review 修复：候选最终文件的 rm 在 **vault 锁内** 执行（没有「先删元数据、释放锁、再 rm」的窗口），
+   * 与 beginUpload / setBlobRefs / commit 串行；删除失败则保留元数据且不计入 deleted（下次 GC 重试），不抛半提交错误。
+   * 不动 .part。返回删除的 blobId 列表与保留数量（不写日志路径）。
    */
   async gcBlobs(
     vaultId: string,
@@ -1105,8 +1108,8 @@ export class HubStore {
     if (!isHubVaultId(vaultId)) throw new HubStoreError('bad-vault-id', 'invalid vaultId')
     const now = opts.now ?? this.now()
     await this.cleanupExpiredUploads(vaultId, now)
-    const result = await this.withLock(`vault:${vaultId}`, () =>
-      this.vaultTransaction(vaultId, (draft) => {
+    return this.withLock(`vault:${vaultId}`, () =>
+      this.vaultTransaction(vaultId, async (draft) => {
         const blobs = draft.blobs ?? {}
         const protectedIds = new Set<string>()
         for (const [blobId, refs] of Object.entries(draft.blobRefs ?? {})) {
@@ -1125,6 +1128,14 @@ export class HubStore {
             kept += 1
             continue
           }
+          // 持 vault 锁删除最终文件：与 beginUpload/setBlobRefs/commit 串行（这些操作也要拿 vault 锁）。
+          // 失败（权限/IO）→ 保留元数据、不计 deleted、不删内存快照；下次 GC 再试。
+          try {
+            await fsp.rm(blobFilePath(this.dataDir, vaultId, blobId), { force: true })
+          } catch {
+            kept += 1
+            continue
+          }
           delete blobs[blobId]
           deleted.push(blobId)
         }
@@ -1132,10 +1143,6 @@ export class HubStore {
         return { deleted, kept }
       }),
     )
-    for (const blobId of result.deleted) {
-      await fsp.rm(blobFilePath(this.dataDir, vaultId, blobId), { force: true }).catch(() => undefined)
-    }
-    return result
   }
 
   /** 周期/显式维护：清理过期上传会话 + GC 所有 vault 的可删 blob。返回计数（不含路径/内容，供调用方只记数字）。 */
