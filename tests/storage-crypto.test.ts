@@ -160,6 +160,18 @@ describe('HKDF / HMAC（手写，与 Node 独立向量对照）', () => {
     expect(a).not.toEqual(c)
   })
 
+  it('空 salt 按 RFC 5869 视为 32 个零字节（与 Node hkdfSync 一致，RFC 5869 测试向量 #3）', async () => {
+    const ikm = Buffer.alloc(22, 0x0b)
+    const ours = await hkdfSha256(ikm, new Uint8Array(0), new Uint8Array(0), 42)
+    expect(hexOf(ours)).toBe(
+      '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8',
+    )
+    const node = Buffer.from(hkdfSync('sha256', ikm, Buffer.alloc(0), Buffer.alloc(0), 42))
+    expect(hexOf(ours)).toBe(node.toString('hex'))
+    // 等价于显式 32 字节全零 salt
+    expect(hexOf(await hkdfSha256(ikm, new Uint8Array(32), new Uint8Array(0), 42))).toBe(hexOf(ours))
+  })
+
   it('hmacSha256 与 Node createHmac 一致，支持多段拼接', async () => {
     const key = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
     const a = utf8('hello ')

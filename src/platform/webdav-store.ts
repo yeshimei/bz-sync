@@ -31,8 +31,22 @@ export interface WebdavStoreOptions {
   http: RawHttpFn
   timeoutMs?: number
   retry?: RetryOptions
+  /** 列表递归最大深度（层数，从 startDir 起算 0）；默认 16 */
   maxDepth?: number
+  /** 单次 list 里处理/返回的条目上限（含目录）；默认 20000 */
   maxObjects?: number
+  /** 单次 PROPFIND 响应 XML 的字节/字符上限；默认 4 MiB */
+  maxXmlBytes?: number
+  /** XML 元素嵌套深度上限（根元素为 1）；默认 64 */
+  maxXmlDepth?: number
+  /** XML 元素节点总数上限；默认 200000 */
+  maxXmlNodes?: number
+  /** 单次 PROPFIND 里 <response> 条目数上限；默认 10000 */
+  maxResponses?: number
+  /** 单次 list 递归访问的目录数上限；默认 2000 */
+  maxListDirs?: number
+  /** 单次 list 发出的 PROPFIND 请求数上限；默认 4000 */
+  maxListRequests?: number
   now?: () => number
 }
 
@@ -50,6 +64,23 @@ export interface ParseMultistatusOptions {
   endpointUrl: string
   /** 本次 PROPFIND 的 URL（用于解析相对 href）；缺省 = endpointUrl */
   requestUrl?: string
+  /** 资源上限（缺省用默认值，只允许调小、不允许超过默认上限） */
+  limits?: Partial<XmlLimits>
+}
+
+/** XML / multistatus 解析的资源上限（防超大/超深/海量 response 的 DoS） */
+export interface XmlLimits {
+  maxXmlBytes: number
+  maxXmlDepth: number
+  maxXmlNodes: number
+  maxResponses: number
+}
+
+export const DEFAULT_XML_LIMITS: XmlLimits = {
+  maxXmlBytes: 4 * 1024 * 1024,
+  maxXmlDepth: 64,
+  maxXmlNodes: 200_000,
+  maxResponses: 10_000,
 }
 
 const PROPFIND_BODY =
@@ -58,7 +89,23 @@ const XML_CONTENT_TYPE = 'application/xml; charset=utf-8'
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_DEPTH = 16
 const DEFAULT_MAX_OBJECTS = 20_000
+const DEFAULT_MAX_LIST_DIRS = 2_000
+const DEFAULT_MAX_LIST_REQUESTS = 4_000
 const MAX_KEY_LENGTH = 4096
+
+function clampLimit(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback
+  return Math.min(Math.floor(value), fallback)
+}
+
+function resolveXmlLimits(partial?: Partial<XmlLimits>): XmlLimits {
+  return {
+    maxXmlBytes: clampLimit(partial?.maxXmlBytes, DEFAULT_XML_LIMITS.maxXmlBytes),
+    maxXmlDepth: clampLimit(partial?.maxXmlDepth, DEFAULT_XML_LIMITS.maxXmlDepth),
+    maxXmlNodes: clampLimit(partial?.maxXmlNodes, DEFAULT_XML_LIMITS.maxXmlNodes),
+    maxResponses: clampLimit(partial?.maxResponses, DEFAULT_XML_LIMITS.maxResponses),
+  }
+}
 
 export function normalizeEtag(raw: string | undefined | null): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -109,13 +156,15 @@ function localName(name: string): string {
   return (idx >= 0 ? name.slice(idx + 1) : name).toLowerCase()
 }
 
-function parseXmlTree(xml: string): XmlNode {
+function parseXmlTree(xml: string, limits: XmlLimits): XmlNode {
   if (typeof xml !== 'string' || !xml.trim()) throw new RemoteError('xml-parse', 'empty XML')
+  if (xml.length > limits.maxXmlBytes) throw new RemoteError('remote-too-large', 'XML exceeds maxXmlBytes')
   const fail = (message: string): never => {
     throw new RemoteError('xml-parse', message)
   }
   const root: XmlNode = { name: '#root', children: [], text: '' }
   const stack: XmlNode[] = [root]
+  let nodeCount = 0
   let i = 0
   const len = xml.length
   while (i < len) {
@@ -176,6 +225,9 @@ function parseXmlTree(xml: string): XmlNode {
     if (selfClosing) tag = tag.slice(0, -1)
     const nameMatch = /^([A-Za-z_][\w.:-]*)/.exec(tag)
     if (!nameMatch) fail('bad tag name')
+    nodeCount += 1
+    if (nodeCount > limits.maxXmlNodes) throw new RemoteError('remote-too-large', 'XML exceeds maxXmlNodes')
+    if (stack.length > limits.maxXmlDepth) throw new RemoteError('remote-too-large', 'XML exceeds maxXmlDepth')
     const node: XmlNode = { name: localName(nameMatch![1]!), children: [], text: '' }
     stack[stack.length - 1]!.children.push(node)
     if (!selfClosing) stack.push(node)
@@ -250,6 +302,7 @@ function hrefToKey(href: string, endpoint: URL, requestUrl: URL): string | null 
 
 /** 解析 PROPFIND 207 的 multistatus：返回相对 endpointUrl 的条目（含查询目录自身，key 可为 ''）。 */
 export function parseMultistatus(xml: string, options: ParseMultistatusOptions): WebdavEntry[] {
+  const limits = resolveXmlLimits(options.limits)
   const endpoint = normalizeEndpointUrl(options.endpointUrl)
   let requestUrl: URL = endpoint
   if (options.requestUrl !== undefined) {
@@ -259,11 +312,14 @@ export function parseMultistatus(xml: string, options: ParseMultistatusOptions):
       throw new RemoteError('bad-url', 'requestUrl is not valid')
     }
   }
-  const root = parseXmlTree(xml)
+  const root = parseXmlTree(xml, limits)
   if (root.name !== 'multistatus') throw new RemoteError('xml-parse', 'root element is not multistatus')
   const entries: WebdavEntry[] = []
+  let responseCount = 0
   for (const response of root.children) {
     if (response.name !== 'response') continue
+    responseCount += 1
+    if (responseCount > limits.maxResponses) throw new RemoteError('remote-too-large', 'XML exceeds maxResponses')
     const hrefNode = response.children.find((child) => child.name === 'href')
     if (!hrefNode) continue
     const href = hrefNode.text.trim()
@@ -369,6 +425,9 @@ export class WebdavStore implements RemoteStore {
   private readonly retryOptions: RetryOptions
   private readonly maxDepth: number
   private readonly maxObjects: number
+  private readonly xmlLimits: XmlLimits
+  private readonly maxListDirs: number
+  private readonly maxListRequests: number
   private readonly now: () => number
 
   constructor(options: WebdavStoreOptions) {
@@ -383,6 +442,9 @@ export class WebdavStore implements RemoteStore {
     this.maxDepth = typeof options.maxDepth === 'number' && options.maxDepth >= 0 ? Math.floor(options.maxDepth) : DEFAULT_MAX_DEPTH
     this.maxObjects =
       typeof options.maxObjects === 'number' && options.maxObjects > 0 ? Math.floor(options.maxObjects) : DEFAULT_MAX_OBJECTS
+    this.xmlLimits = resolveXmlLimits(options)
+    this.maxListDirs = clampLimit(options.maxListDirs, DEFAULT_MAX_LIST_DIRS)
+    this.maxListRequests = clampLimit(options.maxListRequests, DEFAULT_MAX_LIST_REQUESTS)
     this.now = options.now ?? (() => Date.now())
   }
 
@@ -419,8 +481,15 @@ export class WebdavStore implements RemoteStore {
     const cleanPrefix = validateListPrefix(prefix)
     const startDir = cleanPrefix.slice(0, cleanPrefix.lastIndexOf('/') + 1).replace(/\/+$/, '')
     const out = new Map<string, RemoteObjectMeta>()
+    let requests = 0
+    let visitedDirs = 0
+    let seenEntries = 0
     const walk = async (dirKey: string, depth: number): Promise<void> => {
-      if (depth > this.maxDepth) throw new RemoteError('bad-response', 'webdav listing exceeded maxDepth')
+      if (depth > this.maxDepth) throw new RemoteError('remote-too-large', 'webdav listing exceeded maxDepth')
+      requests += 1
+      if (requests > this.maxListRequests) throw new RemoteError('remote-too-large', 'webdav listing exceeded maxListRequests')
+      visitedDirs += 1
+      if (visitedDirs > this.maxListDirs) throw new RemoteError('remote-too-large', 'webdav listing exceeded maxListDirs')
       const url = this.collectionUrl(dirKey)
       const response = await this.request('PROPFIND', url, {
         allow404: true,
@@ -428,14 +497,24 @@ export class WebdavStore implements RemoteStore {
         body: PROPFIND_BODY,
       })
       if (!response) return
-      const entries = parseMultistatus(utf8Decode(response.bytes), { endpointUrl: this.endpoint.href, requestUrl: url })
+      if (response.bytes.length > this.xmlLimits.maxXmlBytes) {
+        throw new RemoteError('remote-too-large', 'PROPFIND response exceeds maxXmlBytes')
+      }
+      const entries = parseMultistatus(utf8Decode(response.bytes), {
+        endpointUrl: this.endpoint.href,
+        requestUrl: url,
+        limits: this.xmlLimits,
+      })
       for (const entry of entries) {
         if (entry.isCollection) {
           if (entry.key === dirKey) continue
+          seenEntries += 1
+          if (seenEntries > this.maxObjects) throw new RemoteError('remote-too-large', 'webdav listing exceeded maxObjects')
           const withSlash = `${entry.key}/`
           if (withSlash.startsWith(cleanPrefix) || cleanPrefix.startsWith(withSlash)) await walk(entry.key, depth + 1)
         } else if (entry.key.startsWith(cleanPrefix)) {
-          if (out.size >= this.maxObjects) throw new RemoteError('bad-response', 'webdav listing exceeded maxObjects')
+          seenEntries += 1
+          if (seenEntries > this.maxObjects) throw new RemoteError('remote-too-large', 'webdav listing exceeded maxObjects')
           const meta: RemoteObjectMeta = { key: entry.key, size: entry.size, mtime: entry.mtime }
           if (entry.etag !== undefined) meta.etag = entry.etag
           out.set(entry.key, meta)
@@ -453,7 +532,14 @@ export class WebdavStore implements RemoteStore {
       body: PROPFIND_BODY,
     })
     if (!response) return null
-    const entries = parseMultistatus(utf8Decode(response.bytes), { endpointUrl: this.endpoint.href, requestUrl: url })
+    if (response.bytes.length > this.xmlLimits.maxXmlBytes) {
+      throw new RemoteError('remote-too-large', 'PROPFIND response exceeds maxXmlBytes')
+    }
+    const entries = parseMultistatus(utf8Decode(response.bytes), {
+      endpointUrl: this.endpoint.href,
+      requestUrl: url,
+      limits: this.xmlLimits,
+    })
     const entry = entries.find((item) => item.key === key && !item.isCollection)
     if (!entry) return null
     const meta: RemoteObjectMeta = { key, size: entry.size, mtime: entry.mtime }

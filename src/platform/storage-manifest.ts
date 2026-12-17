@@ -24,7 +24,55 @@ import {
 export const MANIFEST_ENVELOPE_VERSION = 1
 export const MANIFEST_ALG = 'A256GCM'
 export const STORAGE_OBJECT_ROOT = 'bz-sync/v1'
-export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+/** manifest 外层信封字节上限（32 MiB）；解密载荷另受 maxPayloadBytes 限制 */
+export const MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+
+/** manifest 资源上限：外层字节 / 解密后 JSON 字节 / 总条目（files+data+dataDeleted+blobIds）/ files 条数 */
+export interface ManifestLimits {
+  maxBytes: number
+  maxPayloadBytes: number
+  maxEntries: number
+  maxFiles: number
+}
+
+export const DEFAULT_MANIFEST_LIMITS: ManifestLimits = {
+  maxBytes: MAX_MANIFEST_BYTES,
+  maxPayloadBytes: 16 * 1024 * 1024,
+  maxEntries: 200_000,
+  maxFiles: 100_000,
+}
+
+/** 只允许把上限调小（测试/更保守的调用方）；非法值回退默认，任何值都不会超过默认上限 */
+function resolveManifestLimits(partial?: Partial<ManifestLimits>): ManifestLimits {
+  const pick = (value: number | undefined, fallback: number): number => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback
+    return Math.min(Math.floor(value), fallback)
+  }
+  return {
+    maxBytes: pick(partial?.maxBytes, DEFAULT_MANIFEST_LIMITS.maxBytes),
+    maxPayloadBytes: pick(partial?.maxPayloadBytes, DEFAULT_MANIFEST_LIMITS.maxPayloadBytes),
+    maxEntries: pick(partial?.maxEntries, DEFAULT_MANIFEST_LIMITS.maxEntries),
+    maxFiles: pick(partial?.maxFiles, DEFAULT_MANIFEST_LIMITS.maxFiles),
+  }
+}
+
+function countManifestEntries(
+  files: Record<string, unknown>,
+  data: Record<string, unknown>,
+  dataDeleted: Record<string, unknown>,
+  blobIds: Record<string, unknown> | undefined,
+): { total: number; files: number } {
+  let total = Object.keys(files).length
+  const fileCount = total
+  for (const bucket of Object.values(data)) {
+    if (isPlainObject(bucket)) total += Object.keys(bucket).length
+  }
+  for (const bucket of Object.values(dataDeleted)) {
+    if (isPlainObject(bucket)) total += Object.keys(bucket).length
+  }
+  if (blobIds) total += Object.keys(blobIds).length
+  return { total, files: fileCount }
+}
 const MAX_REV = 999_999_999_999
 const GCM_TAG_BYTES = 16
 
@@ -346,7 +394,11 @@ function sanitizeBlobIds(raw: Record<string, unknown>): { blobIds: Record<string
 
 // ───────────────────────────── 发布 / 读取 ─────────────────────────────
 
-export async function sealManifest(input: SealManifestInput): Promise<{ name: string; bytes: Uint8Array; rev: number }> {
+export async function sealManifest(
+  input: SealManifestInput,
+  limitsPartial?: Partial<ManifestLimits>,
+): Promise<{ name: string; bytes: Uint8Array; rev: number }> {
+  const limits = resolveManifestLimits(limitsPartial)
   const { spaceKey, spaceId, storageDeviceId, manifest, prev } = input
   if (!isValidSpaceId(spaceId)) throw invalid('spaceId is invalid')
   if (!isStorageDeviceId(storageDeviceId)) throw invalid('storageDeviceId is invalid')
@@ -367,6 +419,15 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
   if (typeof publishedAt !== 'number' || !Number.isFinite(publishedAt)) throw invalid('publishedAt must be a finite number')
   if (!isPlainObject(manifest.files) || !isPlainObject(manifest.data) || !isPlainObject(manifest.dataDeleted)) {
     throw invalid('files/data/dataDeleted must be plain objects')
+  }
+  const rawCounts = countManifestEntries(
+    manifest.files,
+    manifest.data,
+    manifest.dataDeleted,
+    isPlainObject(input.blobIds) ? input.blobIds : undefined,
+  )
+  if (rawCounts.files > limits.maxFiles || rawCounts.total > limits.maxEntries) {
+    throw new ManifestError('manifest-too-large', `manifest has too many entries (files ${rawCounts.files}, total ${rawCounts.total})`)
   }
   const clean = sanitizeEntries(manifest.files, manifest.data, manifest.dataDeleted)
   if (clean.warnings.length > 0) {
@@ -402,6 +463,11 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
     ...(blobIds ? { blobIds } : {}),
   }
   const key = await hkdfSha256(spaceKey, decodeSpaceId(spaceId), utf8Encode('bz-sync/v1/manifest'))
+  const payloadJson = JSON.stringify(payload)
+  const payloadBytes = utf8Encode(payloadJson)
+  if (payloadBytes.length > limits.maxPayloadBytes) {
+    throw new ManifestError('manifest-too-large', `manifest payload is ${payloadBytes.length} bytes (limit ${limits.maxPayloadBytes})`)
+  }
   const subtle = subtleCrypto()
   const iv = randomBytes(12)
   const imported = await subtle.importKey('raw', toArrayBuffer(key), { name: 'AES-GCM' }, false, ['encrypt'])
@@ -413,7 +479,7 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
       tagLength: 128,
     },
     imported,
-    toArrayBuffer(utf8Encode(JSON.stringify(payload))),
+    toArrayBuffer(payloadBytes),
   )
   const envelope: ManifestEnvelope = {
     v: MANIFEST_ENVELOPE_VERSION,
@@ -423,10 +489,18 @@ export async function sealManifest(input: SealManifestInput): Promise<{ name: st
     n: toBase64(iv),
     d: toBase64(new Uint8Array(cipher)),
   }
-  return { name, bytes: utf8Encode(JSON.stringify(envelope)), rev: manifest.rev }
+  const envelopeBytes = utf8Encode(JSON.stringify(envelope))
+  if (envelopeBytes.length > limits.maxBytes) {
+    throw new ManifestError('manifest-too-large', `manifest envelope is ${envelopeBytes.length} bytes (limit ${limits.maxBytes})`)
+  }
+  return { name, bytes: envelopeBytes, rev: manifest.rev }
 }
 
-export async function openManifest(input: OpenManifestInput): Promise<DecodedManifest> {
+export async function openManifest(
+  input: OpenManifestInput,
+  limitsPartial?: Partial<ManifestLimits>,
+): Promise<DecodedManifest> {
+  const limits = resolveManifestLimits(limitsPartial)
   const { spaceKey, spaceId, storageDeviceId, name, bytes } = input
   const parsedName = parseManifestName(name)
   if (!parsedName) throw new ManifestError('manifest-name-invalid', 'manifest file name is invalid')
@@ -436,8 +510,8 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
     throw invalid('spaceKey must be 32 bytes')
   }
   if (!(bytes instanceof Uint8Array)) throw formatError('manifest bytes must be a Uint8Array')
-  if (bytes.length > MAX_MANIFEST_BYTES) {
-    throw new ManifestError('manifest-too-large', `manifest is ${bytes.length} bytes (limit ${MAX_MANIFEST_BYTES})`)
+  if (bytes.length > limits.maxBytes) {
+    throw new ManifestError('manifest-too-large', `manifest is ${bytes.length} bytes (limit ${limits.maxBytes})`)
   }
   let envelopeRaw: unknown
   try {
@@ -484,9 +558,13 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
     // 只吞 AES-GCM 的认证/解密失败（错 key / 错 space / 错 device / 错 rev / 错 prev / 密文被改）。
     throw new ManifestError('manifest-decrypt', 'manifest decryption failed')
   }
+  const plainBytes = new Uint8Array(plainBuffer)
+  if (plainBytes.length > limits.maxPayloadBytes) {
+    throw new ManifestError('manifest-too-large', `manifest payload is ${plainBytes.length} bytes (limit ${limits.maxPayloadBytes})`)
+  }
   let payloadRaw: unknown
   try {
-    payloadRaw = JSON.parse(utf8Decode(new Uint8Array(plainBuffer)))
+    payloadRaw = JSON.parse(utf8Decode(plainBytes))
   } catch {
     throw invalid('manifest payload is not valid JSON')
   }
@@ -504,6 +582,10 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
   if (typeof p.publishedAt !== 'number' || !Number.isFinite(p.publishedAt)) throw invalid('payload.publishedAt is invalid')
   if (!isPlainObject(p.files) || !isPlainObject(p.data) || !isPlainObject(p.dataDeleted)) {
     throw invalid('payload files/data/dataDeleted must be plain objects')
+  }
+  const rawCounts = countManifestEntries(p.files, p.data, p.dataDeleted, isPlainObject(p.blobIds) ? p.blobIds : undefined)
+  if (rawCounts.files > limits.maxFiles || rawCounts.total > limits.maxEntries) {
+    throw new ManifestError('manifest-too-large', `manifest has too many entries (files ${rawCounts.files}, total ${rawCounts.total})`)
   }
   const clean = sanitizeEntries(p.files, p.data, p.dataDeleted)
   let blobIds: Record<string, string> | undefined
@@ -538,7 +620,10 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
  * 比选中代更新的坏代 → `manifest-corrupt`（detail=底层码）；同一 rev 的其它合法候选载荷不同 → `manifest-fork`；
  * 更老的坏代不检查（历史）。被选中 manifest 的条目拒收告警附在末尾。
  */
-export async function selectManifest(input: SelectManifestInput): Promise<SelectManifestResult> {
+export async function selectManifest(
+  input: SelectManifestInput,
+  limitsPartial?: Partial<ManifestLimits>,
+): Promise<SelectManifestResult> {
   const warnings: ManifestWarning[] = []
   const parsed: Array<{ name: string; bytes: Uint8Array; rev: number }> = []
   for (const candidate of input.candidates) {
@@ -565,7 +650,7 @@ export async function selectManifest(input: SelectManifestInput): Promise<Select
         storageDeviceId: input.storageDeviceId,
         name: candidate.name,
         bytes: candidate.bytes,
-      })
+      }, limitsPartial)
       selectedIndex = i
       break
     } catch (error) {
@@ -589,7 +674,7 @@ export async function selectManifest(input: SelectManifestInput): Promise<Select
         storageDeviceId: input.storageDeviceId,
         name: candidate.name,
         bytes: candidate.bytes,
-      })
+      }, limitsPartial)
       if (JSON.stringify(other.payload) !== selectedJson) {
         warnings.push({ code: 'manifest-fork', name: candidate.name, detail: 'same-rev-different-payload' })
       }

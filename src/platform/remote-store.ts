@@ -52,6 +52,7 @@ export type RemoteErrorCode =
   | 'tls'
   | 'network'
   | 'xml-parse'
+  | 'remote-too-large'
   | `http-${number}`
 
 export interface RemoteErrorExtra {

@@ -9,6 +9,7 @@ import {
   normalizeEtag,
   parseMultistatus,
   WebdavStore,
+  type XmlLimits,
   type WebdavStoreOptions,
 } from '../src/platform/webdav-store'
 import { DAV_BASE_MTIME, MemoryDav } from './helpers/memory-dav'
@@ -530,5 +531,81 @@ describe('WebdavStore.testConnection', () => {
     dav2.corruptProbeGet = true
     await expect(makeStore(dav2).testConnection()).rejects.toMatchObject({ code: 'not-writable' })
     expect([...dav2.objects.keys()].some((key) => key.includes('.bz-sync-write-probe'))).toBe(false)
+  })
+})
+
+describe('WebDAV 资源上限（M1）', () => {
+  const head = '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">'
+  const tail = '</d:multistatus>'
+  const response = (name: string): string =>
+    `<d:response><d:href>/dav/${name}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+  function parseError(xml: string, limits?: Partial<XmlLimits>): RemoteError {
+    try {
+      parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/', ...(limits ? { limits } : {}) })
+    } catch (error) {
+      return error as RemoteError
+    }
+    throw new Error('expected parseMultistatus to throw')
+  }
+
+  it('XML 字节上限（解析器自身与 list 预检）', async () => {
+    const xml = `${head}${response('a.md')}${tail}`
+    expect(parseError(xml, { maxXmlBytes: 50 }).code).toBe('remote-too-large')
+    expect(parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/' })).toHaveLength(1)
+
+    const dav = new MemoryDav()
+    dav.seedFile('a.md', 'x')
+    await expect(makeStore(dav, { maxXmlBytes: 100 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+  })
+
+  it('XML 嵌套深度上限：超深 → remote-too-large；默认上限内正常', () => {
+    const xml = `${head}${'<d:x>'.repeat(20)}${'</d:x>'.repeat(20)}${tail}`
+    expect(parseError(xml, { maxXmlDepth: 10 }).code).toBe('remote-too-large')
+    expect(parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/' })).toEqual([])
+  })
+
+  it('XML 节点数上限：大量空元素洪泛 → remote-too-large', () => {
+    const xml = `${head}${'<d:x/>'.repeat(100)}${tail}`
+    expect(parseError(xml, { maxXmlNodes: 50 }).code).toBe('remote-too-large')
+    expect(parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/' })).toEqual([])
+  })
+
+  it('<response> 条目数上限：大量 response → remote-too-large', () => {
+    const xml = `${head}${Array.from({ length: 20 }, (_, index) => response(`f${index}.md`)).join('')}${tail}`
+    expect(parseError(xml, { maxResponses: 10 }).code).toBe('remote-too-large')
+    expect(parseMultistatus(xml, { endpointUrl: 'https://h.example/dav/' })).toHaveLength(20)
+  })
+
+  it('list：maxObjects 计入目录/collection（不只最终对象）；边界内可列完', async () => {
+    const dav = new MemoryDav()
+    dav.seedDir('a/b')
+    dav.seedFile('a/one.txt', '1')
+    dav.seedFile('a/b/two.txt', '2')
+    // 条目：目录 a、目录 a/b、文件 two.txt、文件 one.txt 共 4
+    await expect(makeStore(dav, { maxObjects: 2 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+    expect((await makeStore(dav, { maxObjects: 4 }).list('')).map((meta) => meta.key)).toEqual(['a/b/two.txt', 'a/one.txt'])
+  })
+
+  it('list：maxDepth / maxListRequests / maxListDirs 超限 → remote-too-large', async () => {
+    const seed = (): MemoryDav => {
+      const dav = new MemoryDav()
+      dav.seedDir('a/b/c')
+      dav.seedFile('a/b/c/deep.txt', 'd')
+      return dav
+    }
+    await expect(makeStore(seed(), { maxDepth: 1 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+    await expect(makeStore(seed(), { maxListRequests: 2 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+    await expect(makeStore(seed(), { maxListDirs: 2 }).list('')).rejects.toMatchObject({ code: 'remote-too-large' })
+    // 恰好够用（根 + a + a/b + a/b/c = 4 个目录/请求）
+    expect((await makeStore(seed(), { maxListRequests: 4, maxListDirs: 4, maxDepth: 3 }).list('')).map((meta) => meta.key)).toEqual([
+      'a/b/c/deep.txt',
+    ])
+  })
+
+  it('重复条目（空/collection 洪泛）按 response 计数，不因去重绕过上限', () => {
+    const repeated = Array.from({ length: 12 }, () => response('same.md')).join('')
+    expect(parseError(`${head}${repeated}${tail}`, { maxResponses: 10 }).code).toBe('remote-too-large')
+    const entries = parseMultistatus(`${head}${repeated}${tail}`, { endpointUrl: 'https://h.example/dav/' })
+    expect(entries).toHaveLength(12)
   })
 })

@@ -15,7 +15,6 @@ import type { Manifest, Platform } from '../core/types'
 import type { PluginStore } from './storage'
 import type { RemoteObjectMeta, RemoteStore } from './remote-store'
 import {
-  blobIdFor,
   isBlobId,
   isValidSpaceId,
   openBlob,
@@ -317,13 +316,13 @@ export class StorageSpace {
 
   /** 建 blobs 与 devices/<self>/manifests 目录（WebDAV 才有；缓存避免重复 MKCOL） */
   async ensureDirs(): Promise<void> {
-    const ensure = this.store.ensureCollection
+    const ensure = this.store.ensureCollection?.bind(this.store)
     if (!ensure) return
     const dirs = [`${this.root}/blobs`, `${this.root}/devices/${this.local.deviceId}/manifests`]
     let changed = false
     for (const dir of dirs) {
       if (this.local.dirsCreated.includes(dir)) continue
-      await ensure.call(this.store, dir)
+      await ensure(dir)
       this.local.dirsCreated.push(dir)
       changed = true
     }

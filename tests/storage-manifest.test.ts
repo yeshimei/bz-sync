@@ -10,6 +10,7 @@ import {
   isValidVaultPath,
   MANIFEST_ALG,
   MANIFEST_ENVELOPE_VERSION,
+  DEFAULT_MANIFEST_LIMITS,
   MAX_MANIFEST_BYTES,
   manifestAad,
   manifestDirKey,
@@ -502,7 +503,7 @@ describe('openManifest 的拒绝路径', () => {
     await expect(open(g.name, new Uint8Array(MAX_MANIFEST_BYTES + 1))).rejects.toMatchObject({
       code: 'manifest-too-large',
     })
-    expect(MAX_MANIFEST_BYTES).toBe(64 * 1024 * 1024)
+    expect(MAX_MANIFEST_BYTES).toBe(32 * 1024 * 1024)
   })
 
   it('解密成功但载荷字段与信封/期望不符 → manifest-invalid', async () => {
@@ -722,5 +723,74 @@ describe('selectManifest：按 rev 降序取第一个能解密校验的代，坏
     const entryWarnings: ManifestWarning[] = result.warnings.filter((w) => w.code === 'manifest-entry-rejected')
     expect(entryWarnings).toHaveLength(1)
     expect(entryWarnings[0]).toMatchObject({ target: 'files', key: '../bad.md' })
+  })
+})
+
+describe('manifest 资源上限（M2）', () => {
+  const blobMap = { [HASH_A]: 'd'.repeat(64) }
+
+  it('默认上限常量；seal 拒绝超条目/超文件/超载荷/超信封，边界内通过', async () => {
+    expect(DEFAULT_MANIFEST_LIMITS).toEqual({
+      maxBytes: MAX_MANIFEST_BYTES,
+      maxPayloadBytes: 16 * 1024 * 1024,
+      maxEntries: 200_000,
+      maxFiles: 100_000,
+    })
+    const input = { spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, manifest: baseManifest(), prev: '', publishedAt: 1700000009999 }
+    // baseManifest：2 files + 1 data + 1 dataDeleted = 4 条
+    await expect(sealManifest(input, { maxEntries: 3 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    await expect(sealManifest(input, { maxEntries: 4 })).resolves.toBeTruthy()
+    await expect(sealManifest(input, { maxFiles: 1 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    await expect(sealManifest(input, { maxFiles: 2 })).resolves.toBeTruthy()
+    await expect(sealManifest(input, { maxPayloadBytes: 100 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    await expect(sealManifest(input, { maxBytes: 100 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    // blobIds 也计入总条目：4 + 1 = 5
+    await expect(sealManifest({ ...input, blobIds: blobMap }, { maxEntries: 4 })).rejects.toMatchObject({
+      code: 'manifest-too-large',
+    })
+    await expect(sealManifest({ ...input, blobIds: blobMap }, { maxEntries: 5 })).resolves.toBeTruthy()
+    // 只允许把上限调小：传超大值仍被默认值约束（不因调用方传大值而放开）
+    await expect(sealManifest(input, { maxBytes: Number.MAX_SAFE_INTEGER })).resolves.toBeTruthy()
+  })
+
+  it('open 限制：条目/文件数/外层字节/解密载荷字节（JSON.parse 之前）', async () => {
+    const payload = nodePayload(baseManifest())
+    const sealed = nodeSeal({ payload, rev: 7, prev: '', suffix: '11111111' })
+    const open = (limits: Record<string, number>) =>
+      openManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: sealed.name, bytes: sealed.bytes }, limits)
+    await expect(open({ maxEntries: 3 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    await expect(open({ maxEntries: 4 })).resolves.toBeTruthy()
+    await expect(open({ maxFiles: 1 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+    await expect(open({ maxBytes: 10 })).rejects.toMatchObject({ code: 'manifest-too-large' })
+
+    const big = nodeSeal({ payload: nodePayload(baseManifest(), { deviceName: 'x'.repeat(2000) }), rev: 7, prev: '', suffix: '22222222' })
+    await expect(
+      openManifest(
+        { spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: big.name, bytes: big.bytes },
+        { maxPayloadBytes: 500 },
+      ),
+    ).rejects.toMatchObject({ code: 'manifest-too-large' })
+
+    // 默认 16MiB 载荷上限：17MiB 的 JSON 在 JSON.parse 之前按字节拒绝
+    const huge = nodeSeal({
+      payload: nodePayload(baseManifest(), { deviceName: 'x'.repeat(17 * 1024 * 1024) }),
+      rev: 7,
+      prev: '',
+      suffix: '33333333',
+    })
+    await expect(
+      openManifest({ spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, name: huge.name, bytes: huge.bytes }),
+    ).rejects.toMatchObject({ code: 'manifest-too-large' })
+  })
+
+  it('selectManifest 透传 limits：超限代按 manifest-corrupt(manifest-too-large) 回退', async () => {
+    const payload = nodePayload(baseManifest())
+    const sealed = nodeSeal({ payload, rev: 7, prev: '', suffix: '11111111' })
+    const result = await selectManifest(
+      { spaceKey: SPACE_KEY, spaceId: SPACE_ID, storageDeviceId: DEVICE_ID, candidates: [{ name: sealed.name, bytes: sealed.bytes }] },
+      { maxEntries: 1 },
+    )
+    expect(result.selected).toBeNull()
+    expect(result.warnings).toEqual([expect.objectContaining({ code: 'manifest-corrupt', detail: 'manifest-too-large' })])
   })
 })

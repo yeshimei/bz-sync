@@ -147,6 +147,7 @@ export async function hmacSha256(key: Uint8Array, ...parts: Uint8Array[]): Promi
 
 /**
  * 手写 HKDF-SHA256（RFC 5869）：`PRK = HMAC(salt, ikm)`；`T(i) = HMAC(PRK, T(i-1) || info || i)`。
+ * 空 salt 按 RFC 5869 视为 HashLen(32) 个零字节（不是"不传 key"，WebCrypto 不接受零长 HMAC key）。
  * 不用 `subtle.deriveKey('HKDF')`，避开各 WebView 支持差异。length 默认 32（本设计只用 32）。
  */
 export async function hkdfSha256(
@@ -158,7 +159,8 @@ export async function hkdfSha256(
   if (!Number.isInteger(length) || length <= 0 || length > 255 * 32) {
     throw new RangeError('hkdf length must be an integer in (0, 8160]')
   }
-  const prk = await hmacSha256(salt, ikm)
+  const effectiveSalt = salt.length === 0 ? new Uint8Array(32) : salt
+  const prk = await hmacSha256(effectiveSalt, ikm)
   const blocks: Uint8Array[] = []
   let previous: Uint8Array = new Uint8Array(0)
   let total = 0
