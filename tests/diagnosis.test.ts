@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
+import { createT } from '../src/i18n/strings'
+import { diagnosisText } from '../src/ui/common'
+
 import {
   classifyFailure,
   isValidAddress,
@@ -65,5 +68,15 @@ describe('diagnosis codes', () => {
     recordPeerDiagnosis(other, { ok: false, code: 'address-invalid', at: 5 })
     expect(peerConnectionState(other)).toBe('failed')
     expect(other.lastSuccessAt).toBeUndefined()
+  })
+
+  it('诊断文案不裸出内部错误码，HTTP 状态码带进用户文案', () => {
+    const t = createT('zh')
+    const unreachable = diagnosisText(t, classifyFailure(new Error('network')))
+    expect(unreachable).toContain('连不上')
+    expect(unreachable).not.toContain('network')
+    expect(diagnosisText(t, 'http-405')).toContain('405')
+    expect(diagnosisText(t, 'encryption-failed')).toContain('加密')
+    expect(diagnosisText(t, 'pair-code-expired')).toContain('过期')
   })
 })

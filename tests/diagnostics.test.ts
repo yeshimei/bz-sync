@@ -49,11 +49,12 @@ describe('diagnostics export', () => {
     expect(out.markdown).toContain('192.168.1.23')
     expect(out.markdown).toContain('vEthernet (WSL)')
     expect(out.markdown).toContain('我的手机')
+    expect(out.markdown).toContain('书房电脑')
     expect(out.markdown).toContain('timeout')
     const snapshot = JSON.parse(out.json) as {
       format: string
       generatedAt: number
-      plugin: { version: string; platform: string; os?: string }
+      plugin: { version: string; platform: string; os?: string; deviceName?: string }
       server: { port: number; serverRunning: boolean; encryption: boolean }
       addresses: Array<{ name: string; address: string; usable: boolean }>
       peers: Array<{ name: string; platform?: string; lastFailure?: { code: string; at: number } }>
@@ -61,7 +62,7 @@ describe('diagnostics export', () => {
     }
     expect(snapshot.format).toBe('bz-sync-diagnostics')
     expect(snapshot.generatedAt).toBe(sampleInput().generatedAt)
-    expect(snapshot.plugin).toMatchObject({ version: '0.1.0', platform: 'desktop', os: 'win32' })
+    expect(snapshot.plugin).toMatchObject({ version: '0.1.0', platform: 'desktop', os: 'win32', deviceName: '书房电脑' })
     expect(snapshot.server).toMatchObject({ port: 8747, serverRunning: true, encryption: true })
     expect(snapshot.addresses[0]).toMatchObject({ name: 'Wi-Fi', address: '192.168.1.23', usable: true })
     expect(snapshot.peers[0]).toMatchObject({ name: '我的手机', platform: 'mobile', lastFailure: { code: 'timeout', at: 1699999999000 } })
