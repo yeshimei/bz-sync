@@ -152,6 +152,32 @@ async function createVault(
   })
 }
 
+async function createInviteFor(
+  hub: RunningHub,
+  token: string,
+  body: Record<string, unknown> = {},
+): Promise<{ inviteId: string; secret: string; expiresAt: number }> {
+  const res = await call(hub, 'POST', '/bz/v1/invites', { token, body })
+  expect(res.status).toBe(201)
+  return {
+    inviteId: res.json.inviteId as string,
+    secret: res.json.secret as string,
+    expiresAt: res.json.expiresAt as number,
+  }
+}
+
+function enrollProofWithNode(
+  secret: string,
+  vaultId: string,
+  inviteId: string,
+  deviceId: string,
+): string {
+  const key = Buffer.from(secret, 'base64url')
+  return createHmac('sha256', key)
+    .update(`bz-sync/hub/enroll/v1|${vaultId}|${inviteId}|${deviceId}`)
+    .digest('base64url')
+}
+
 async function vaultFilePathOf(dataDir: string, vaultId: string): Promise<string> {
   return path.join(dataDir, 'vaults', vaultId, 'vault.json')
 }
@@ -699,3 +725,252 @@ describe('hub device invites', () => {
     expect(limitedC.json.error.code).toBe('rate-limited')
   })
 })
+
+describe('hub enrollment with invite proof', () => {
+  async function setup(h: FreshHub): Promise<{ vaultId: string; ownerToken: string }> {
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'owner' })
+    expect(created.status).toBe(201)
+    return { vaultId, ownerToken: created.json.deviceToken as string }
+  }
+
+  it('enrolls a new device with the H0 proof (and an independent Node HMAC control), consumes the invite and erases its secret', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const inv = await createInviteFor(h, ownerToken, { ttlSec: 120 })
+
+    const proof = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'phone-1')
+    const res = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'phone-1', platform: 'mobile', proof },
+    })
+    expect(res.status).toBe(201)
+    expect(res.json).toEqual({
+      ok: true,
+      deviceId: 'phone-1',
+      token: expect.any(String),
+    })
+    const token = res.json.token as string
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(token).not.toBe(ownerToken)
+
+    // The newly enrolled device can authenticate on a device route.
+    const inviteByNew = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(inviteByNew.status).toBe(201)
+
+    let vault = await readVault(h.dataDir, vaultId)
+    let invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv.inviteId]!.usedAt).toBe(h.clock.ref.t)
+    expect(invites[inv.inviteId]!.usedBy).toBe('phone-1')
+    expect(invites[inv.inviteId]!.secret).toBeUndefined()
+    expect(invites[inv.inviteId]!.secretHash).toBe(sha256hex(inv.secret))
+    const vaultText = await fsp.readFile(await vaultFilePathOf(h.dataDir, vaultId), 'utf8')
+    expect(vaultText).not.toContain(inv.secret)
+    const devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(devices['phone-1']).toMatchObject({
+      deviceId: 'phone-1',
+      platform: 'mobile',
+      cursor: 0,
+      tokenHash: sha256hex(token),
+      lastSeenAt: h.clock.ref.t,
+    })
+
+    // Independent control: compute the proof with node:crypto instead of the H0 helper.
+    const inv2 = await createInviteFor(h, ownerToken, { ttlSec: 30 })
+    const nodeProof = enrollProofWithNode(inv2.secret, vaultId, inv2.inviteId, 'tablet-2')
+    const res2 = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv2.inviteId, deviceId: 'tablet-2', platform: 'desktop', proof: nodeProof },
+    })
+    expect(res2.status).toBe(201)
+    vault = await readVault(h.dataDir, vaultId)
+    invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv2.inviteId]!.usedBy).toBe('tablet-2')
+
+    const status = await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect((status.json.devices as Array<{ deviceId: string }>).map((d) => d.deviceId)).toEqual(
+      expect.arrayContaining(['owner', 'phone-1', 'tablet-2']),
+    )
+  })
+
+  it('rejects wrong/malformed proofs with 403 invite-invalid without consuming the invite or leaking the expected proof', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const inv = await createInviteFor(h, ownerToken)
+    const good = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'dev-b')
+
+    const wrongForOtherDevice = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'dev-c')
+    for (const proof of [wrongForOtherDevice, 'A'.repeat(43), 'not-a-proof', `${good.slice(0, -1)}A`]) {
+      const res = await call(h, 'POST', '/bz/v1/enroll', {
+        body: { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+      })
+      expect(res.status).toBe(403)
+      expect(res.json).toEqual({ ok: false, error: { code: 'invite-invalid' } })
+      expect(res.text).not.toContain(good)
+      expect(res.text).not.toContain(inv.secret)
+    }
+    let vault = await readVault(h.dataDir, vaultId)
+    let invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv.inviteId]!.usedAt).toBeUndefined()
+    expect(invites[inv.inviteId]!.secret).toBe(inv.secret)
+
+    // A missing/non-string proof is a bad request, not an invite failure.
+    for (const proof of [undefined, 123, null]) {
+      const res = await call(h, 'POST', '/bz/v1/enroll', {
+        body: { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+      })
+      expect(res.status).toBe(400)
+      expect(res.json.error.code).toBe('bad-request')
+    }
+
+    const ok = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof: good },
+    })
+    expect(ok.status).toBe(201)
+    vault = await readVault(h.dataDir, vaultId)
+    invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv.inviteId]!.usedAt).toBe(h.clock.ref.t)
+  })
+
+  it('returns invite-invalid for unknown vault/invite or a wrong vault, and 400 for malformed fields', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const inv = await createInviteFor(h, ownerToken)
+    const proof = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'dev-b')
+    const otherVault = newVaultId()
+
+    const cases = [
+      { vaultId: otherVault, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+      { vaultId, inviteId: 'B'.repeat(22), deviceId: 'dev-b', platform: 'mobile', proof },
+      { vaultId: anotherVaultId(h), inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+    ]
+    for (const body of cases) {
+      const res = await call(h, 'POST', '/bz/v1/enroll', { body })
+      expect(res.status).toBe(403)
+      expect(res.json).toEqual({ ok: false, error: { code: 'invite-invalid' } })
+    }
+
+    for (const body of [
+      { vaultId: 'not-a-vault', inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+      { vaultId, inviteId: 'bad id', deviceId: 'dev-b', platform: 'mobile', proof },
+      { vaultId, inviteId: inv.inviteId, deviceId: 'bad id', platform: 'mobile', proof },
+      { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'web', proof },
+      { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', proof },
+      { vaultId, inviteId: inv.inviteId, platform: 'mobile', proof },
+    ]) {
+      const res = await call(h, 'POST', '/bz/v1/enroll', { body })
+      expect(res.status).toBe(400)
+      expect(res.json.error.code).toBe('bad-request')
+    }
+    // The valid invite is still unused and redeemable.
+    const ok = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
+    })
+    expect(ok.status).toBe(201)
+  })
+
+  it('rejects expired and used invites, erasing the expired secret in the process', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const exp = await createInviteFor(h, ownerToken, { ttlSec: 1 })
+    h.clock.advance(1_000) // now === expiresAt → expired
+    const proof = await hubEnrollProof(exp.secret, vaultId, exp.inviteId, 'late-1')
+    const expired = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: exp.inviteId, deviceId: 'late-1', platform: 'mobile', proof },
+    })
+    expect(expired.status).toBe(403)
+    expect(expired.json).toEqual({ ok: false, error: { code: 'invite-expired' } })
+    const vaultAfter = await readVault(h.dataDir, vaultId)
+    const invitesAfter = vaultAfter.invites as Record<string, Record<string, unknown>>
+    expect(invitesAfter[exp.inviteId]!.secret).toBeUndefined()
+    expect(invitesAfter[exp.inviteId]!.usedAt).toBeUndefined()
+    expect((vaultAfter.devices as Record<string, unknown>)['late-1']).toBeUndefined()
+
+    // Used invite → invite-used even for a different device.
+    const usedInv = await createInviteFor(h, ownerToken)
+    const p1 = await hubEnrollProof(usedInv.secret, vaultId, usedInv.inviteId, 'first-1')
+    expect(
+      (
+        await call(h, 'POST', '/bz/v1/enroll', {
+          body: { vaultId, inviteId: usedInv.inviteId, deviceId: 'first-1', platform: 'mobile', proof: p1 },
+        })
+      ).status,
+    ).toBe(201)
+    const p2 = await hubEnrollProof(usedInv.secret, vaultId, usedInv.inviteId, 'second-2')
+    const used = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: usedInv.inviteId, deviceId: 'second-2', platform: 'mobile', proof: p2 },
+    })
+    expect(used.status).toBe(403)
+    expect(used.json).toEqual({ ok: false, error: { code: 'invite-used' } })
+  })
+
+  it('returns 409 device-exists (including revoked devices) after a valid proof and leaves the invite usable', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const inv = await createInviteFor(h, ownerToken)
+    const proofExisting = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'owner')
+    const exists = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'owner', platform: 'desktop', proof: proofExisting },
+    })
+    expect(exists.status).toBe(409)
+    expect(exists.json).toEqual({ ok: false, error: { code: 'device-exists' } })
+    let vault = await readVault(h.dataDir, vaultId)
+    let invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inv.inviteId]!.usedAt).toBeUndefined()
+    expect(invites[inv.inviteId]!.secret).toBe(inv.secret)
+
+    // Wrong proof + existing device → invite-invalid (does not reveal device existence without the proof).
+    const wrong = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'someone-else')
+    const wrongRes = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'owner', platform: 'desktop', proof: wrong },
+    })
+    expect(wrongRes.status).toBe(403)
+    expect(wrongRes.json.error.code).toBe('invite-invalid')
+
+    // A different device can still use the same invite.
+    const proofNew = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'new-1')
+    const ok = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: proofNew },
+    })
+    expect(ok.status).toBe(201)
+
+    // A revoked device is still an existing device → device-exists.
+    await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/new-1/revoke`, { admin: true })
+    const inv2 = await createInviteFor(h, ownerToken)
+    const proofRevoked = await hubEnrollProof(inv2.secret, vaultId, inv2.inviteId, 'new-1')
+    const revokedExists = await call(h, 'POST', '/bz/v1/enroll', {
+      body: { vaultId, inviteId: inv2.inviteId, deviceId: 'new-1', platform: 'mobile', proof: proofRevoked },
+    })
+    expect(revokedExists.status).toBe(409)
+    expect(revokedExists.json.error.code).toBe('device-exists')
+  })
+
+  it('concurrent redemptions of one invite yield exactly one 201 and the other(s) invite-used', async () => {
+    const h = await freshHub()
+    const { vaultId, ownerToken } = await setup(h)
+    const inv = await createInviteFor(h, ownerToken)
+    const proofs = await Promise.all(
+      ['race-1', 'race-2', 'race-3'].map((id) => hubEnrollProof(inv.secret, vaultId, inv.inviteId, id)),
+    )
+    const results = await Promise.all(
+      ['race-1', 'race-2', 'race-3'].map((id, i) =>
+        call(h, 'POST', '/bz/v1/enroll', {
+          body: { vaultId, inviteId: inv.inviteId, deviceId: id, platform: 'mobile', proof: proofs[i] },
+        }),
+      ),
+    )
+    expect(results.map((r) => r.status).sort()).toEqual([201, 403, 403])
+    for (const loser of results.filter((r) => r.status !== 201)) {
+      expect(loser.json).toEqual({ ok: false, error: { code: 'invite-used' } })
+    }
+    const vault = await readVault(h.dataDir, vaultId)
+    const winnerIndex = results.findIndex((r) => r.status === 201)
+    const winnerId = ['race-1', 'race-2', 'race-3'][winnerIndex]!
+    const devices = vault.devices as Record<string, unknown>
+    expect(Object.keys(devices).sort()).toEqual(['owner', winnerId].sort())
+    expect((vault.invites as Record<string, Record<string, unknown>>)[inv.inviteId]!.usedBy).toBe(winnerId)
+  })
+})
+
+/** A syntactically valid vaultId that this hub does not know. */
+function anotherVaultId(_h: RunningHub): string {
+  return newVaultId()
+}

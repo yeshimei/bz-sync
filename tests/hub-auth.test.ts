@@ -9,6 +9,7 @@ import {
   isPlatform,
   sha256Hex,
   timingSafeHexEqual,
+  timingSafeUtf8Equal,
 } from '../hub/src/auth'
 
 describe('hub auth primitives', () => {
@@ -38,6 +39,15 @@ describe('hub auth primitives', () => {
     expect(timingSafeHexEqual(h, h.toUpperCase())).toBe(false)
     expect(timingSafeHexEqual(h, 'zz')).toBe(false)
     expect(timingSafeHexEqual('', '')).toBe(false)
+  })
+
+  it('constant-time UTF-8 equality handles different lengths and non-ASCII', () => {
+    expect(timingSafeUtf8Equal('abc', 'abc')).toBe(true)
+    expect(timingSafeUtf8Equal('abc', 'abd')).toBe(false)
+    expect(timingSafeUtf8Equal('abc', 'abcd')).toBe(false)
+    expect(timingSafeUtf8Equal('', '')).toBe(true)
+    expect(timingSafeUtf8Equal('包仔', '包仔')).toBe(true)
+    expect(timingSafeUtf8Equal('包仔', '包仔x')).toBe(false)
   })
 
   it('validates admin tokens (>= 32 chars, no control chars) and device ids', () => {

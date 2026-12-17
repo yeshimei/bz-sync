@@ -29,6 +29,13 @@ export function timingSafeHexEqual(a: string, b: string): boolean {
   return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
 }
 
+/** 恒定时比较两个 UTF-8 字符串（长度不同直接 false；邀请 proof 用）。 */
+export function timingSafeUtf8Equal(a: string, b: string): boolean {
+  const left = Buffer.from(a, 'utf8')
+  const right = Buffer.from(b, 'utf8')
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
 export function isValidAdminToken(token: unknown): token is string {
   return (
     typeof token === 'string' &&

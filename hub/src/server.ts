@@ -9,7 +9,13 @@
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
-import { HUB_PROTOCOL, isHubVaultId, type HubErrorCode } from '../../src/core/hub-protocol'
+import { hubEnrollProof } from '../../src/core/hub-crypto'
+import {
+  HUB_PROTOCOL,
+  isHubInviteId,
+  isHubVaultId,
+  type HubErrorCode,
+} from '../../src/core/hub-protocol'
 import type { Platform } from '../../src/core/types'
 import {
   FixedWindowRateLimiter,
@@ -18,6 +24,7 @@ import {
   isPlatform,
   isValidDeviceId,
   sha256Hex,
+  timingSafeUtf8Equal,
 } from './auth'
 import {
   DEFAULT_INVITE_TTL_SEC,
@@ -244,6 +251,10 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     options.inviteRateLimit?.limit ?? DEFAULT_INVITE_RATE_LIMIT.limit,
     options.inviteRateLimit?.windowMs ?? DEFAULT_INVITE_RATE_LIMIT.windowMs,
   )
+  const enrollLimiter = new FixedWindowRateLimiter(
+    options.enrollRateLimit?.limit ?? DEFAULT_ENROLL_RATE_LIMIT.limit,
+    options.enrollRateLimit?.windowMs ?? DEFAULT_ENROLL_RATE_LIMIT.windowMs,
+  )
 
   const remoteOf = (req: IncomingMessage): string | undefined => {
     if (trustProxy) {
@@ -467,6 +478,78 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  const enrollHandler: Handler = async ({ req }) => {
+    // IP 限速最先做：所有入网尝试（含畸形 body / 错 proof）都计数。
+    const ip = remoteOf(req) ?? 'unknown'
+    const limited = enrollLimiter.consume(ip, now())
+    if (!limited.allowed) {
+      throw new HttpError(429, 'rate-limited', 'too many enrollment attempts', limited.retryAfterSec)
+    }
+    const body = await readJsonBody(req, maxBodyBytes)
+    const { vaultId, inviteId, deviceId, platform, proof } = body
+    if (typeof vaultId !== 'string' || !isHubVaultId(vaultId)) {
+      throw new HttpError(400, 'bad-request', 'invalid vaultId')
+    }
+    if (typeof inviteId !== 'string' || !isHubInviteId(inviteId)) {
+      throw new HttpError(400, 'bad-request', 'invalid inviteId')
+    }
+    if (!isValidDeviceId(deviceId) || !isPlatform(platform)) {
+      throw new HttpError(400, 'bad-request', 'invalid deviceId or platform')
+    }
+    if (typeof proof !== 'string') {
+      throw new HttpError(400, 'bad-request', 'invalid proof')
+    }
+    const at = now()
+    type EnrollOutcome =
+      | { kind: 'ok'; token: string }
+      | { kind: 'error'; status: number; code: HubErrorCode }
+    let outcome: EnrollOutcome
+    try {
+      outcome = await store.mutateVault(vaultId, async (draft): Promise<EnrollOutcome> => {
+        maintainSecrets(draft, at)
+        const invite = draft.invites[inviteId]
+        // 不存在 invite / 错 vault → 统一 invite-invalid，避免 vault/invite 枚举 oracle。
+        if (!invite) return { kind: 'error', status: 403, code: 'invite-invalid' }
+        if (invite.usedAt !== undefined) return { kind: 'error', status: 403, code: 'invite-used' }
+        if (at >= invite.expiresAt) return { kind: 'error', status: 403, code: 'invite-expired' }
+        if (invite.secret === undefined) return { kind: 'error', status: 403, code: 'invite-invalid' }
+        if (!/^[A-Za-z0-9_-]{43}$/.test(proof)) {
+          return { kind: 'error', status: 403, code: 'invite-invalid' }
+        }
+        // 期望值用 H0 hubEnrollProof（HMAC key = 存储的原始 inviteSecret 32B）重新计算，并恒定时间比较。
+        const expected = await hubEnrollProof(invite.secret, vaultId, inviteId, deviceId)
+        if (!timingSafeUtf8Equal(expected, proof)) {
+          return { kind: 'error', status: 403, code: 'invite-invalid' }
+        }
+        // 只有出示正确证明后才透露 device 已存在（避免无证明枚举设备 id）。
+        if (draft.devices[deviceId]) return { kind: 'error', status: 409, code: 'device-exists' }
+        const deviceToken = generateToken()
+        invite.usedAt = at
+        invite.usedBy = deviceId
+        delete invite.secret
+        draft.devices[deviceId] = newDeviceRecord(
+          deviceId,
+          platform,
+          hashToken(deviceToken),
+          at,
+        )
+        return { kind: 'ok', token: deviceToken }
+      })
+    } catch (err) {
+      if (err instanceof HubStoreError && err.code === 'vault-not-found') {
+        throw new HttpError(403, 'invite-invalid')
+      }
+      throw err
+    }
+    if (outcome.kind === 'error') throw new HttpError(outcome.status, outcome.code)
+    return {
+      status: 201,
+      body: { ok: true, deviceId, token: outcome.token },
+      vaultId,
+      deviceId,
+    }
+  }
+
   const routes: RouteDef[] = [
     route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
     route('POST', 'POST /bz/v1/admin/vaults', ['bz', 'v1', 'admin', 'vaults'], createVaultHandler),
@@ -489,6 +572,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
       vaultStatusHandler,
     ),
     route('POST', 'POST /bz/v1/invites', ['bz', 'v1', 'invites'], createInviteHandler),
+    route('POST', 'POST /bz/v1/enroll', ['bz', 'v1', 'enroll'], enrollHandler),
   ]
 
   function maintainSecrets(vault: VaultRecord, at: number): void {
