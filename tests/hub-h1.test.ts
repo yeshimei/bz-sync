@@ -798,7 +798,7 @@ describe('hub enrollment with invite proof', () => {
     const good = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'dev-b')
 
     const wrongForOtherDevice = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'dev-c')
-    for (const proof of [wrongForOtherDevice, 'A'.repeat(43), 'not-a-proof', `${good.slice(0, -1)}A`]) {
+    for (const proof of [wrongForOtherDevice, 'A'.repeat(43), 'not-a-proof', `${good.slice(0, -1)}${good.endsWith('A') ? 'B' : 'A'}`]) {
       const res = await call(h, 'POST', '/bz/v1/enroll', {
         body: { vaultId, inviteId: inv.inviteId, deviceId: 'dev-b', platform: 'mobile', proof },
       })
@@ -983,7 +983,7 @@ describe('hub enrollment rate limiting', () => {
     const ownerToken = created.json.deviceToken as string
     const inv = await createInviteFor(h, ownerToken)
     const good = await hubEnrollProof(inv.secret, vaultId, inv.inviteId, 'new-1')
-    const bad = `${good.slice(0, -1)}A`
+    const bad = `${good.slice(0, -1)}${good.endsWith('A') ? 'B' : 'A'}`
     for (let i = 0; i < 10; i += 1) {
       const res = await call(h, 'POST', '/bz/v1/enroll', {
         body: { vaultId, inviteId: inv.inviteId, deviceId: 'new-1', platform: 'mobile', proof: bad },
