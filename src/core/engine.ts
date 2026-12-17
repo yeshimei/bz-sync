@@ -47,7 +47,7 @@ import { utf8Decode, utf8Encode } from './bytes'
 import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
 import { ReaderAdapter } from './adapters/bz-reader'
-import { BlobStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore } from '../platform/storage'
+import { BlobStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore, type UndoEntry } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
 import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../platform/client'
@@ -199,6 +199,8 @@ export class SyncEngine {
     for (const bucket of Object.values(this.deps.state.data)) {
       for (const hash of Object.values(bucket)) if (hash) keep.add(hash)
     }
+    // L3：GC 前显式等待版本索引裁剪落盘，避免按新 hashes 删 blob 后磁盘旧索引复活 version-missing 条目
+    await this.versions.flush()
     for (const hash of this.versions.hashes()) keep.add(hash)
     try {
       await this.blobs.gc(keep)
@@ -1301,7 +1303,7 @@ export class SyncEngine {
   }
 
   private newVersionBatch(prefix: string): string {
-    return `${prefix}-${Date.now().toString(36)}-${randomHex(4)}`
+    return `${prefix}-${this.clock.now().toString(36)}-${randomHex(4)}`
   }
 
   private peerVersionMeta(peerId: string | undefined, fallbackName?: string): { peerId?: string; peerName?: string } {
@@ -1315,21 +1317,23 @@ export class SyncEngine {
     path: string,
     bytes: Uint8Array | null,
     source: VersionEntry['source'],
-    meta: { peerId?: string; peerName?: string; batchId?: string } = {},
+    meta: { peerId?: string; peerName?: string; batchId?: string; role?: VersionEntry['role'] } = {},
   ): Promise<void> {
     if (!bytes || bytes.length === 0) return
     const hash = sha256(bytes)
+    const now = this.clock.now()
     await this.blobs.put(hash, bytes)
     await this.versions.record({
       path,
       hash,
       size: bytes.length,
-      mtime: Date.now(),
-      at: Date.now(),
+      mtime: now,
+      at: now,
       source,
       ...(meta.peerId ? { peerId: meta.peerId } : {}),
       ...(meta.peerName ? { peerName: meta.peerName } : {}),
       ...(meta.batchId ? { batchId: meta.batchId } : {}),
+      ...(meta.role ? { role: meta.role } : {}),
     })
   }
 
@@ -1394,10 +1398,10 @@ export class SyncEngine {
     try {
       if (item.action === 'pull') {
         const bytes = await client.download(item.path, item.remoteHash)
-        const current = await this.deps.port.read(item.path).catch(() => null)
-        await this.snapshotFile(item.path, current, 'pull', meta)
+        const current = await this.readIfExists(item.path)
+        await this.snapshotFile(item.path, current ?? null, 'pull', { ...meta, role: 'before' })
         await atomicWriteFile(this.deps.port, item.path, bytes)
-        await this.snapshotFile(item.path, bytes, 'pull', meta)
+        await this.snapshotFile(item.path, bytes, 'pull', { ...meta, role: 'after' })
         setLocalFile(state, item.path, { hash: item.remoteHash, size: bytes.length, mtime: Date.now() })
         await this.rememberText(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'pull', item.path, 'ok', bytes.length))
@@ -1416,7 +1420,7 @@ export class SyncEngine {
           setLocalFile(state, item.path, { hash, size: bytes.length, mtime: Date.now() })
           return {}
         }
-        await this.snapshotFile(item.path, bytes, 'push', meta)
+        await this.snapshotFile(item.path, bytes, 'push', { ...meta, role: 'after' })
         await client.putFile(item.path, bytes)
         await this.ledger.append(this.entry(peer, 'push', item.path, 'ok', bytes.length))
         return { hash: item.localHash, counted: 'push' }
@@ -1463,9 +1467,9 @@ export class SyncEngine {
     if (result.clean) {
       const out = utf8Encode(result.text)
       await this.undo.push({ path: item.path, label: 'auto-merge', before: localBytes, after: out })
-      await this.snapshotFile(item.path, localBytes, 'merge', meta)
+      await this.snapshotFile(item.path, localBytes, 'merge', { ...meta, role: 'before' })
       await atomicWriteFile(this.deps.port, item.path, out)
-      await this.snapshotFile(item.path, out, 'merge', meta)
+      await this.snapshotFile(item.path, out, 'merge', { ...meta, role: 'after' })
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
       await this.rememberText(item.path, out)
       await client.putFile(item.path, out)
@@ -1617,6 +1621,7 @@ export class SyncEngine {
       ...(peer.peerId ? { peerId: peer.peerId } : {}),
       ...(resolvedName ? { peerName: resolvedName } : {}),
       batchId: batchId ?? this.newVersionBatch('delete'),
+      role: 'before',
     })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     await this.deps.store.writeBinary(`trash/${stamp}/${path}`, bytes)
@@ -1938,11 +1943,11 @@ export class SyncEngine {
       out = merged ?? null
     }
     if (out) {
-      await this.undo.push({ path: item.path, label: 'resolve', before, after: out })
+      await this.undo.push({ path: item.path, label: 'resolve', before, after: out, beforeExisted: localBytes !== undefined })
       await atomicWriteFile(this.deps.port, item.path, out)
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
     } else {
-      await this.undo.push({ path: item.path, label: 'resolve', before })
+      await this.undo.push({ path: item.path, label: 'resolve', before, beforeExisted: localBytes !== undefined })
       await this.trashFile(
         item.path,
         { ...(item.peerId ? { peerId: item.peerId } : {}), ...(item.peerName ? { peerName: item.peerName } : {}) },
@@ -2260,25 +2265,62 @@ export class SyncEngine {
     })
   }
 
+  private newUndoGroup(): string {
+    return `undo-${this.clock.now().toString(36)}-${randomHex(4)}`
+  }
+
+  /** 应用一条撤销记录（不保存/不广播，由调用方统一收尾）：不存在路径回滚为删除并传播删除，存在路径写回 before（含空文件）。 */
+  private async applyUndoEntry(entry: UndoEntry): Promise<void> {
+    const before = this.undo.beforeBytes(entry)
+    if (entry.beforeExisted === false) {
+      if (await this.deps.port.exists(entry.path)) await this.deps.port.remove(entry.path)
+      setLocalFile(this.deps.state, entry.path, null)
+    } else {
+      await atomicWriteFile(this.deps.port, entry.path, before)
+      setLocalFile(this.deps.state, entry.path, {
+        hash: sha256(before),
+        size: before.length,
+        mtime: Date.now(),
+      })
+    }
+    for (const peer of this.deps.settings().peers) {
+      const exists = this.deps.state.pendingPush.some(
+        (item) => item.peerId === peer.id && item.kind === 'file' && item.path === entry.path,
+      )
+      if (!exists) this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path: entry.path })
+    }
+    await this.deps.store.remove(`undo/${entry.id}.json`)
+  }
+
   async undoEntry(id: string): Promise<boolean> {
     return this.runLocalWrite(async () => {
-    const entry = await this.undo.get(id)
-    if (!entry) return false
-    const before = this.undo.beforeBytes(entry)
-    await atomicWriteFile(this.deps.port, entry.path, before)
-    setLocalFile(this.deps.state, entry.path, {
-      hash: sha256(before),
-      size: before.length,
-      mtime: Date.now(),
+      const entry = await this.undo.get(id)
+      if (!entry) return false
+      await this.applyUndoEntry(entry)
+      await this.deps.saveState()
+      this.deps.onStatus()
+      void this.syncAll(false)
+      return true
     })
-    for (const peer of this.deps.settings().peers) {
-      this.deps.state.pendingPush.push({ peerId: peer.id, kind: 'file', path: entry.path })
-    }
-    await this.deps.store.remove(`undo/${id}.json`)
-    await this.deps.saveState()
-    this.deps.onStatus()
-    void this.syncAll(false)
-    return true
+  }
+
+  /** 撤销最近一次恢复组（同 groupId 的全部项）；旧条目无 groupId 时按单条独立回滚。统一一次保存/同步。 */
+  async undoLatest(): Promise<{ ok: boolean; count: number; paths: string[] }> {
+    return this.runLocalWrite(async () => {
+      const entries = await this.undo.list()
+      const first = entries[0]
+      if (!first) return { ok: false, count: 0, paths: [] }
+      const key = first.groupId ?? first.id
+      const group = entries.filter((entry) => (entry.groupId ?? entry.id) === key)
+      const paths: string[] = []
+      for (const entry of group) {
+        await this.applyUndoEntry(entry)
+        if (!paths.includes(entry.path)) paths.push(entry.path)
+      }
+      await this.deps.saveState()
+      this.deps.onStatus()
+      void this.syncAll(false)
+      return { ok: true, count: group.length, paths }
     })
   }
 
@@ -2304,70 +2346,134 @@ export class SyncEngine {
     return previewVersionContent(bytes)
   }
 
-  /**
-   * 从历史版本恢复：先给当前内容留一份快照，再写回；写回后进入所有 peer 的 pendingPush 并触发同步；
-   * 同时写 UndoStore，让「撤销上次同步改动」可回滚最近一次恢复。blob 缺失报 version-missing 不删当前。
-   */
+  /** 恢复单项（不保存/不广播）：读当前内容区分不存在与读失败，先留 before 快照，写入结果标 after，并记录 Undo。 */
+  private async restoreOne(path: string, hash: string, batchId: string, undoGroupId: string): Promise<string> {
+    const clean = normalizeVaultPath(path)
+    if (!clean) throw new Error('bad-path')
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      throw new Error('path-not-syncable')
+    }
+    const bytes = await this.blobs.get(hash)
+    if (!bytes) throw new Error('version-missing')
+    // L1：readIfExists 区分不存在与读失败；读失败在写目标/建 Undo 之前抛出
+    const current = await this.readIfExists(clean)
+    const currentExisted = current !== undefined
+    if (current && current.length > 0) {
+      await this.snapshotFile(clean, current, 'snapshot', { batchId, role: 'before' })
+    }
+    await atomicWriteFile(this.deps.port, clean, bytes)
+    await this.blobs.put(hash, bytes)
+    const now = this.clock.now()
+    await this.versions.record({
+      path: clean,
+      hash,
+      size: bytes.length,
+      mtime: now,
+      at: now,
+      source: 'snapshot',
+      batchId,
+      role: 'after',
+    })
+    setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: now })
+    this.queuePushForAllPeers(clean)
+    await this.undo.push({
+      path: clean,
+      label: 'restore-version',
+      before: current ?? new Uint8Array(),
+      after: bytes,
+      beforeExisted: currentExisted,
+      groupId: undoGroupId,
+      at: now,
+    })
+    this.noteChange('modify', clean)
+    return clean
+  }
+
+  /** 去重恢复目标：同一路径重复出现时按版本元数据（after 优先/at 新/同 at 后记录）选最终态，绝不旧覆盖新。 */
+  private dedupeRestoreItems(items: Array<{ path: string; hash: string }>): Array<{ path: string; hash: string }> {
+    const rank = (item: { path: string; hash: string }, inputIndex: number): { at: number; after: boolean; order: number } => {
+      const clean = normalizeVaultPath(item.path)
+      const versions = clean ? this.versions.list(clean) : []
+      let best: { at: number; after: boolean; order: number } | undefined
+      versions.forEach((version, index) => {
+        if (version.hash !== item.hash) return
+        const candidate = { at: version.at, after: version.role === 'after', order: index }
+        if (
+          !best ||
+          (candidate.after !== best.after
+            ? candidate.after
+            : candidate.at !== best.at
+              ? candidate.at > best.at
+              : candidate.order > best.order)
+        ) {
+          best = candidate
+        }
+      })
+      return best ?? { at: Number.NEGATIVE_INFINITY, after: false, order: inputIndex }
+    }
+    const chosen = new Map<string, { index: number; rank: { at: number; after: boolean; order: number } }>()
+    items.forEach((item, index) => {
+      const candidate = rank(item, index)
+      const previous = chosen.get(item.path)
+      if (
+        !previous ||
+        (candidate.after !== previous.rank.after
+          ? candidate.after
+          : candidate.at !== previous.rank.at
+            ? candidate.at > previous.rank.at
+            : candidate.order > previous.rank.order)
+      ) {
+        chosen.set(item.path, { index, rank: candidate })
+      }
+    })
+    const chosenIndexes = new Set([...chosen.values()].map((item) => item.index))
+    return items.filter((_, index) => chosenIndexes.has(index))
+  }
+
+  /** 从历史版本恢复：单项恢复后统一保存/刷新/同步一次；blob 缺失报 version-missing 不删当前。 */
   async restoreVersion(path: string, hash: string, batchId?: string): Promise<void> {
     return this.runLocalWrite(async () => {
-      const clean = normalizeVaultPath(path)
-      if (!clean) throw new Error('bad-path')
-      if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
-        throw new Error('path-not-syncable')
-      }
-      const bytes = await this.blobs.get(hash)
-      if (!bytes) throw new Error('version-missing')
-      const restoreBatchId = batchId ?? this.newVersionBatch('restore')
-      const current = await this.deps.port.read(clean).catch(() => null)
-      if (current && current.length > 0) {
-        await this.snapshotFile(clean, current, 'snapshot', { batchId: restoreBatchId })
-      }
-      await atomicWriteFile(this.deps.port, clean, bytes)
-      await this.blobs.put(hash, bytes)
-      await this.versions.record({
-        path: clean,
-        hash,
-        size: bytes.length,
-        mtime: Date.now(),
-        at: Date.now(),
-        source: 'snapshot',
-        batchId: restoreBatchId,
-      })
-      setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
-      this.queuePushForAllPeers(clean)
-      await this.undo.push({
-        path: clean,
-        label: 'restore-version',
-        before: current ?? new Uint8Array(),
-        after: bytes,
-      })
-      this.noteChange('modify', clean)
+      await this.restoreOne(path, hash, batchId ?? this.newVersionBatch('restore'), this.newUndoGroup())
       await this.deps.saveState()
       this.deps.onStatus()
       void this.syncAll(false)
     })
   }
 
-  /** 同批「全部恢复」：逐项执行/报告，一项失败不中止其余；同批共享 batchId。 */
+  /** 同批「全部恢复」：按路径去重结果态、逐项报告，全部完成后统一保存/刷新/只触发一次同步。 */
   async restoreVersions(
     items: Array<{ path: string; hash: string }>,
   ): Promise<Array<{ path: string; hash: string; ok: boolean; error?: string }>> {
-    const batchId = items.length > 1 ? this.newVersionBatch('restore-batch') : undefined
-    const reports: Array<{ path: string; hash: string; ok: boolean; error?: string }> = []
-    for (const item of items) {
-      try {
-        await this.restoreVersion(item.path, item.hash, batchId)
-        reports.push({ path: item.path, hash: item.hash, ok: true })
-      } catch (error) {
-        reports.push({
-          path: item.path,
-          hash: item.hash,
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        })
+    if (items.length === 0) return []
+    return this.runLocalWrite(async () => {
+      await this.versions.load()
+      const planned = this.dedupeRestoreItems(items)
+      if (planned.length === 0) return []
+      const batchId = planned.length > 1 ? this.newVersionBatch('restore-batch') : undefined
+      const undoGroupId = this.newUndoGroup()
+      const reports: Array<{ path: string; hash: string; ok: boolean; error?: string }> = []
+      let succeeded = 0
+      for (const item of planned) {
+        try {
+          const clean = await this.restoreOne(item.path, item.hash, batchId ?? this.newVersionBatch('restore'), undoGroupId)
+          reports.push({ path: clean, hash: item.hash, ok: true })
+          succeeded += 1
+        } catch (error) {
+          reports.push({
+            path: item.path,
+            hash: item.hash,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
       }
-    }
-    return reports
+      if (succeeded > 0) {
+        await this.deps.saveState()
+        this.deps.onStatus()
+        void this.syncAll(false)
+      }
+      return reports
+    })
   }
 
   private async runInboundWrite<T>(work: () => Promise<T>): Promise<T> {
@@ -2390,16 +2496,16 @@ export class SyncEngine {
       throw new Error('path-not-syncable')
     }
     const meta = { ...this.peerVersionMeta(peerId), batchId: this.newVersionBatch('incoming') }
-    const old = await this.deps.port.read(clean).catch(() => null)
+    const old = await this.readIfExists(clean)
     if (old && old.length > 0) {
       const oldHash = sha256(old)
       await this.blobs.put(oldHash, old)
-      await this.snapshotFile(clean, old, 'pull', meta)
+      await this.snapshotFile(clean, old, 'pull', { ...meta, role: 'before' })
     }
     await atomicWriteFile(this.deps.port, clean, bytes)
     const hash = sha256(bytes)
     await this.blobs.put(hash, bytes)
-    await this.snapshotFile(clean, bytes, 'pull', meta)
+    await this.snapshotFile(clean, bytes, 'pull', { ...meta, role: 'after' })
     setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
     await this.rememberText(clean, bytes)
     await this.deps.saveState()
@@ -2497,23 +2603,27 @@ export class SyncEngine {
       const path = normalizeVaultPath(rest.slice(slash + 1))
       if (!path) return null
       const restoreBatchId = this.newVersionBatch('restore-trash')
-      const current = await this.deps.port.read(path).catch(() => null)
+      const current = await this.readIfExists(path)
+      const currentExisted = current !== undefined
+      const now = this.clock.now()
       if (current && current.length > 0) {
-        await this.snapshotFile(path, current, 'snapshot', { batchId: restoreBatchId })
+        await this.snapshotFile(path, current, 'snapshot', { batchId: restoreBatchId, role: 'before' })
       }
       await this.deps.port.mkdir(parentDir(path))
       await atomicWriteFile(this.deps.port, path, bytes)
-      await this.blobs.put(sha256(bytes), bytes)
+      const hash = sha256(bytes)
+      await this.blobs.put(hash, bytes)
       await this.versions.record({
         path,
-        hash: sha256(bytes),
+        hash,
         size: bytes.length,
-        mtime: Date.now(),
-        at: Date.now(),
+        mtime: now,
+        at: now,
         source: 'snapshot',
         batchId: restoreBatchId,
+        role: 'after',
       })
-      setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
+      setLocalFile(this.deps.state, path, { hash, size: bytes.length, mtime: now })
       await this.rememberText(path, bytes)
       this.queuePushForAllPeers(path)
       await this.undo.push({
@@ -2521,6 +2631,9 @@ export class SyncEngine {
         label: 'restore-trash',
         before: current ?? new Uint8Array(),
         after: bytes,
+        beforeExisted: currentExisted,
+        groupId: this.newUndoGroup(),
+        at: now,
       })
       await this.deps.saveState()
       await this.deps.store.remove(name)

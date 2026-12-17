@@ -88,6 +88,8 @@ export interface VersionEntry {
   peerName?: string
   /** 同一次同步/恢复/删除批次的操作共享同一个 batchId；旧索引缺失时按单条兜底分组 */
   batchId?: string
+  /** 同一批同路径的前后态：before=操作前/旧内容快照，after=写入后的结果内容；旧索引可缺省 */
+  role?: 'before' | 'after'
 }
 
 export interface PeerConfig {

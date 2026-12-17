@@ -496,6 +496,23 @@ export interface UndoEntry {
   label: string
   before: string
   after?: string
+  /** false=操作前该路径不存在（撤销应删除/墓碑传播删除，而非写空文件）；旧条目缺省视为 true */
+  beforeExisted?: boolean
+  /** 同一次批量恢复共享 groupId；旧条目无该字段时各自独立 */
+  groupId?: string
+}
+
+function compareUndoEntries(a: UndoEntry, b: UndoEntry): number {
+  return (
+    b.at - a.at ||
+    a.path.localeCompare(b.path) ||
+    a.before.localeCompare(b.before) ||
+    (a.after ?? '').localeCompare(b.after ?? '') ||
+    String(a.beforeExisted ?? true).localeCompare(String(b.beforeExisted ?? true)) ||
+    a.label.localeCompare(b.label) ||
+    (a.groupId ?? '').localeCompare(b.groupId ?? '') ||
+    a.id.localeCompare(b.id)
+  )
 }
 
 export class UndoStore {
@@ -505,21 +522,37 @@ export class UndoStore {
     this.store = store
   }
 
-  async push(entry: { path: string; label: string; before: Uint8Array; after?: Uint8Array }): Promise<string> {
-    const id = `${Date.now().toString(36)}-${randomHex(3)}`
+  async push(entry: {
+    path: string
+    label: string
+    before: Uint8Array
+    after?: Uint8Array
+    beforeExisted?: boolean
+    groupId?: string
+    at?: number
+  }): Promise<string> {
+    const stamp = entry.at ?? Date.now()
+    const id = `${stamp.toString(36)}-${randomHex(3)}`
     const item: UndoEntry = {
       id,
-      at: Date.now(),
+      at: stamp,
       path: entry.path,
       label: entry.label,
       before: toBase64(entry.before),
       after: entry.after ? toBase64(entry.after) : undefined,
+      ...(entry.beforeExisted === undefined ? {} : { beforeExisted: entry.beforeExisted }),
+      ...(entry.groupId ? { groupId: entry.groupId } : {}),
     }
     await this.store.writeJson(`undo/${id}.json`, item)
-    const names = (await this.store.list('undo')).sort()
-    while (names.length > 20) {
-      const oldest = names.shift()
-      if (oldest) await this.store.remove(oldest)
+    const entries: UndoEntry[] = []
+    for (const name of await this.store.list('undo')) {
+      const existing = await this.store.readJson<UndoEntry | null>(name, null)
+      if (existing) entries.push(existing)
+    }
+    entries.sort(compareUndoEntries)
+    while (entries.length > 20) {
+      const oldest = entries.pop()
+      if (oldest) await this.store.remove(`undo/${oldest.id}.json`)
     }
     return id
   }
@@ -527,11 +560,12 @@ export class UndoStore {
   async list(): Promise<UndoEntry[]> {
     const names = await this.store.list('undo')
     const out: UndoEntry[] = []
-    for (const name of names.sort().reverse()) {
+    for (const name of names) {
       const item = await this.store.readJson<UndoEntry | null>(name, null)
       if (item) out.push(item)
     }
-    return out
+    // 确定性排序（M4）：最新 at 优先；同毫秒按路径/内容/label 明确 tie-break，不依赖随机文件名后缀
+    return out.sort(compareUndoEntries)
   }
 
   async get(id: string): Promise<UndoEntry | null> {
@@ -574,6 +608,7 @@ function sanitizeVersionEntry(raw: unknown, keyPath: string, fallbackAt: number)
   if (peerId) entry.peerId = peerId
   if (peerName) entry.peerName = peerName
   if (batchId) entry.batchId = batchId
+  if (value.role === 'before' || value.role === 'after') entry.role = value.role
   return entry
 }
 
@@ -586,6 +621,7 @@ export class VersionStore {
   private readonly maxBytes: number
   private readonly retentionDays: number | (() => number)
   private readonly nowFn: () => number
+  private persistPromise: Promise<void> | null = null
 
   constructor(
     store: PluginStore,
@@ -651,6 +687,7 @@ export class VersionStore {
             optionalFieldDiffers(original.peerId, clean.peerId) ||
             optionalFieldDiffers(original.peerName, clean.peerName) ||
             optionalFieldDiffers(original.batchId, clean.batchId) ||
+            optionalFieldDiffers(original.role, clean.role) ||
             typeof original.size !== 'number' ||
             typeof original.at !== 'number' ||
             typeof original.mtime !== 'number' ||
@@ -672,8 +709,27 @@ export class VersionStore {
     if (changed || pruned) await this.store.writeJsonAtomic('versions/index.json', this.index)
   }
 
+  /** 读路径裁剪后异步落盘；flush() 供 GC/维护显式等待，避免 GC 删 blob 后磁盘索引复活。 */
+  private schedulePersist(): void {
+    if (this.persistPromise) return
+    this.persistPromise = Promise.resolve()
+      .then(() => this.store.writeJsonAtomic('versions/index.json', this.index))
+      .catch(() => undefined)
+      .finally(() => {
+        this.persistPromise = null
+      })
+  }
+
+  /** 显式裁剪并按需落盘；GC 删除 blob 前必须 await，保证 hashes 与磁盘索引一致。 */
+  async flush(): Promise<void> {
+    await this.load()
+    const changed = this.pruneExpired(this.nowFn())
+    if (changed) await this.store.writeJsonAtomic('versions/index.json', this.index)
+    if (this.persistPromise) await this.persistPromise
+  }
+
   list(path?: string): VersionEntry[] {
-    this.pruneExpired(this.nowFn())
+    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
     if (path) return [...(this.index[path] ?? [])].sort((a, b) => b.at - a.at)
     return Object.values(this.index)
       .flat()
@@ -702,26 +758,34 @@ export class VersionStore {
 
   private enforceQuota(): void {
     let total = 0
+    let count = 0
     for (const items of Object.values(this.index)) {
-      for (const item of items) total += item.size
+      for (const item of items) {
+        total += item.size
+        count += 1
+      }
     }
-    while (total > this.maxBytes) {
+    while (total > this.maxBytes && count > 0) {
       let oldestPath = ''
+      let oldestIndex = -1
       let oldestAt = Number.POSITIVE_INFINITY
       for (const [path, items] of Object.entries(this.index)) {
-        for (const item of items) {
+        for (let index = 0; index < items.length; index += 1) {
+          const item = items[index]!
           if (item.at < oldestAt) {
             oldestAt = item.at
             oldestPath = path
+            oldestIndex = index
           }
         }
       }
       const items = this.index[oldestPath]
-      if (!items?.length) break
-      // 单个文件本身就超过总配额时保留最新一条，避免历史为空
-      if (items.length <= 1 && (items[0]?.size ?? 0) > this.maxBytes) break
-      const removed = items.shift()
+      if (!items || oldestIndex < 0) break
+      // M1：只有「全局只剩这一条且它自身超配额」才保护；若还有别的条目，淘汰这个超配额旧条目继续循环
+      if (count <= 1 && (items[oldestIndex]?.size ?? 0) > this.maxBytes) break
+      const removed = items.splice(oldestIndex, 1)[0]
       total -= removed?.size ?? 0
+      count -= 1
       if (!items.length) delete this.index[oldestPath]
     }
   }
@@ -735,7 +799,7 @@ export class VersionStore {
 
   /** 版本占用概览（数量 + 字节；按当前保留策略统计）。 */
   usage(): { count: number; bytes: number } {
-    this.pruneExpired(this.nowFn())
+    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
     let count = 0
     let bytes = 0
     for (const items of Object.values(this.index)) {
@@ -749,7 +813,7 @@ export class VersionStore {
 
   /** 版本内容也要进 blob gc 的保留集，否则重启后被清掉。 */
   hashes(): string[] {
-    this.pruneExpired(this.nowFn())
+    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
     const out: string[] = []
     for (const items of Object.values(this.index)) {
       for (const item of items) out.push(item.hash)
