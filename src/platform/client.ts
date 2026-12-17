@@ -409,7 +409,7 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
       let code = 'unauthorized'
       try {
         const parsed = JSON.parse(res.text) as { error?: unknown }
-        if (parsed.error === 'bad-envelope') code = 'bad-envelope'
+        if (parsed.error === 'bad-envelope' || parsed.error === 'encryption-mismatch') code = parsed.error
       } catch {
         /* 非 JSON 就按令牌失效 */
       }
