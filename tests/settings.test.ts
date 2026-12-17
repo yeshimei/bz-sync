@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { peerAddressCandidates } from '../src/core/peer-address'
 import { connectionSignature, defaultSettings, normalizeSettings } from '../src/core/settings'
 import type { Settings } from '../src/core/types'
 
@@ -40,6 +41,11 @@ describe('settings peer diagnostics', () => {
       lastDiscoveredAddress: '192.168.1.9:8747',
     })
     expect(again.peers[2]).toMatchObject({ address: '', lastGoodAddress: undefined, lastDiscoveredAddress: undefined })
+    expect(peerAddressCandidates(again.peers[1]!)).toEqual([
+      { address: '192.168.1.5:8747', source: 'current' },
+      { address: '192.168.1.8:8747', source: 'last-good' },
+      { address: '192.168.1.9:8747', source: 'discovered' },
+    ])
   })
 
   it('重载后 encryption-failed 分类不降级成 unknown，仍按加密失败提示', () => {
