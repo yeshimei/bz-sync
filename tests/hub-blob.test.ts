@@ -11,6 +11,7 @@ import {
   type HubServer,
   type HubServerOptions,
 } from '../hub/src/server'
+import { HubStore } from '../hub/src/store'
 
 const ADMIN = 'H2-admin-token-0123456789-abcdefghijklmnop'
 const b64url = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64url')
@@ -620,5 +621,292 @@ describe('hub blob failure paths', () => {
     expect(done.status).toBe(400)
     expect(done.json.error.code).toBe('blob-mismatch')
     expect((await api(h, 'HEAD', blobPath(blobId), { token })).status).toBe(404)
+  })
+})
+
+describe('hub blob quota and upload rate limiting', () => {
+  it('enforces quota with finalized bytes + full reservations of active uploads', async () => {
+    const h = await freshHub({ defaultQuotaBytes: 100 })
+    const { vaultId, token } = await createVault(h)
+    const d1 = randomBytes(60)
+    const id1 = blobIdOf(d1)
+    const b1 = await postUpload(h, token, id1, 60)
+    expect(b1.status).toBe(201)
+
+    // 60 reserved by the active upload + 50 > 100 → rejected before creating a session.
+    const d2 = randomBytes(40)
+    const id2 = blobIdOf(d2)
+    const rejected = await postUpload(h, token, id2, 50)
+    expect(rejected.status).toBe(413)
+    expect(rejected.json.error.code).toBe('quota-exceeded')
+    const uploadsDir = path.join(h.dataDir, 'vaults', vaultId, 'uploads')
+    expect((await fsp.readdir(uploadsDir)).filter((n) => n.endsWith('.json'))).toHaveLength(1)
+
+    // Completing the first blob releases its reservation and makes it finalized bytes.
+    expect((await patchUpload(h, token, id1, b1.json.uploadId as string, 0, d1, true)).status).toBe(200)
+    let status = await api(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.json.bytes).toBe(60)
+
+    // 60 used + 41 > 100 → still rejected; 60 used + 40 = 100 → allowed (boundary).
+    const tooMuch = await postUpload(h, token, id2, 41)
+    expect(tooMuch.status).toBe(413)
+    expect(tooMuch.json.error.code).toBe('quota-exceeded')
+    const ok2 = await postUpload(h, token, id2, 40)
+    expect(ok2.status).toBe(201)
+    expect((await patchUpload(h, token, id2, ok2.json.uploadId as string, 0, d2, true)).status).toBe(200)
+    status = await api(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.json.bytes).toBe(100)
+
+    // Existing blob still reports exists even when quota is full (no new bytes).
+    expect((await postUpload(h, token, id1, 60)).json).toEqual({ ok: true, exists: true, blobId: id1 })
+    // Any new upload is now over quota.
+    const d3 = randomBytes(1)
+    const over = await postUpload(h, token, blobIdOf(d3), 1)
+    expect(over.status).toBe(413)
+    expect(over.json.error.code).toBe('quota-exceeded')
+  })
+
+  it('rate-limits PATCH upload bytes per device, keeps offset, and resets with Retry-After clock', async () => {
+    const h = await freshHub({ uploadRateLimit: { bytes: 600_000, windowMs: 60_000 } })
+    const { vaultId, token } = await createVault(h)
+    const data = randomBytes(900_000)
+    const blobId = blobIdOf(data)
+    const begin = await postUpload(h, token, blobId, data.length)
+    const uploadId = begin.json.uploadId as string
+
+    expect((await patchUpload(h, token, blobId, uploadId, 0, data.subarray(0, 300_000))).status).toBe(200)
+    expect((await patchUpload(h, token, blobId, uploadId, 300_000, data.subarray(300_000, 600_000))).status).toBe(200)
+
+    const other = await createVault(h, 'other-device')
+    const tiny = Uint8Array.from([7])
+    const otherBegin = await postUpload(h, other.token, blobIdOf(tiny), 1)
+    expect(otherBegin.status).toBe(201)
+
+    const limited = await patchUpload(h, token, blobId, uploadId, 600_000, data.subarray(600_000))
+    expect(limited.status).toBe(429)
+    expect(limited.json.error).toMatchObject({ code: 'rate-limited', retryAfterSec: 60 })
+    expect(limited.headers.get('retry-after')).toBe('60')
+    // Nothing was appended and no rate budget consumed by the rejected attempt.
+    const mid = await api(h, 'HEAD', uploadPath(blobId, uploadId), { token })
+    expect(mid.headers.get('upload-offset')).toBe('600000')
+
+    // A different device has its own byte bucket.
+    expect((await patchUpload(h, other.token, blobIdOf(tiny), otherBegin.json.uploadId as string, 0, tiny, true)).status).toBe(200)
+
+    h.clock.advance(59_000)
+    const almost = await patchUpload(h, token, blobId, uploadId, 600_000, data.subarray(600_000))
+    expect(almost.status).toBe(429)
+    expect(almost.json.error.retryAfterSec).toBe(1)
+    expect(almost.headers.get('retry-after')).toBe('1')
+    h.clock.advance(1_000)
+    const done = await patchUpload(h, token, blobId, uploadId, 600_000, data.subarray(600_000), true)
+    expect(done.status).toBe(200)
+    expect(done.json).toEqual({ ok: true, complete: true, blobId })
+    expect(Buffer.from((await api(h, 'GET', blobPath(blobId), { token })).bytes).equals(Buffer.from(data))).toBe(true)
+  })
+})
+
+describe('hub blob session cleanup and GC', () => {
+  const uploadsDirOf = (h: FreshHub, vaultId: string): string =>
+    path.join(h.dataDir, 'vaults', vaultId, 'uploads')
+
+  it('cleans idle upload sessions after 1h (json + part) and lets POST start a fresh session', async () => {
+    const h = await freshHub({ uploadRateLimit: { bytes: 10 * 1024 * 1024, windowMs: 60_000 } })
+    const { vaultId, token } = await createVault(h)
+    const data = randomBytes(100)
+    const blobId = blobIdOf(data)
+    const begin = await postUpload(h, token, blobId, data.length)
+    const uploadId = begin.json.uploadId as string
+    expect((await patchUpload(h, token, blobId, uploadId, 0, data.subarray(0, 10))).status).toBe(200)
+    const dir = uploadsDirOf(h, vaultId)
+    expect((await fsp.readdir(dir)).sort()).toEqual([`${uploadId}.json`, `${uploadId}.part`].sort())
+
+    h.clock.advance(60 * 60 * 1000 - 1)
+    await h.hub.sweepStorage()
+    expect((await api(h, 'HEAD', uploadPath(blobId, uploadId), { token })).status).toBe(200)
+
+    h.clock.advance(1)
+    await h.hub.sweepStorage()
+    expect((await api(h, 'HEAD', uploadPath(blobId, uploadId), { token })).status).toBe(404)
+    expect(await fsp.readdir(dir)).toEqual([])
+    // Same device+size POST starts a brand-new upload (no stale session/bytes).
+    const again = await postUpload(h, token, blobId, data.length)
+    expect(again.status).toBe(201)
+    expect(again.json.uploadId).not.toBe(uploadId)
+    expect(again.json.offset).toBe(0)
+  })
+
+  it('enforces the 24h total TTL even when the session was touched recently', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await createVault(h)
+    const data = randomBytes(50)
+    const blobId = blobIdOf(data)
+    const begin = await postUpload(h, token, blobId, data.length)
+    const uploadId = begin.json.uploadId as string
+    // Keep it alive with a zero-byte touch every 59m so idle never reaches 1h; createdAt still caps it at 24h.
+    for (let i = 0; i < 24; i++) {
+      h.clock.advance(59 * 60 * 1000)
+      const touch = await patchUpload(h, token, blobId, uploadId, 0, new Uint8Array(0))
+      expect(touch.status).toBe(200)
+    }
+    // t = 23h36m; one more touch at 23h58m (still inside total TTL and idle 22m).
+    h.clock.advance(22 * 60 * 1000)
+    expect((await patchUpload(h, token, blobId, uploadId, 0, new Uint8Array(0))).status).toBe(200)
+    // Now exactly 24h since creation, only 2m since last touch → total TTL must delete it.
+    h.clock.advance(2 * 60 * 1000)
+    await h.hub.sweepStorage()
+    expect((await api(h, 'HEAD', uploadPath(blobId, uploadId), { token })).status).toBe(404)
+    expect(await fsp.readdir(uploadsDirOf(h, vaultId))).toEqual([])
+  })
+
+  it('GC keeps unreferenced blobs during the 24h grace, honors persistent/external refs, and protects active upload sessions', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await createVault(h)
+    const a = randomBytes(100)
+    const idA = await uploadBlob(h, token, a)
+    h.clock.advance(1000)
+    const b = randomBytes(120)
+    const idB = await uploadBlob(h, token, b)
+    const t0 = h.clock.ref.t - 1000
+    await h.hub.store.setBlobRefs(vaultId, idB, ['head:test'])
+
+    // Not yet 24h for A → grace keeps it.
+    let result = await h.hub.store.gcBlobs(vaultId, { now: t0 + 24 * 3600 * 1000 - 1 })
+    expect(result.deleted).toEqual([])
+    expect((await api(h, 'HEAD', blobPath(idA), { token })).status).toBe(200)
+
+    // Later: A is unreferenced & past grace → deleted; B has a persistent ref → kept.
+    h.clock.advance(24 * 3600 * 1000 + 2000 - 1000)
+    const sweep = await h.hub.sweepStorage()
+    expect(sweep.deletedBlobs).toBe(1)
+    expect(sweep.keptBlobs).toBe(1)
+    expect((await api(h, 'HEAD', blobPath(idA), { token })).status).toBe(404)
+    expect((await api(h, 'HEAD', blobPath(idB), { token })).status).toBe(200)
+    const status = await api(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.json.bytes).toBe(120)
+
+    // External referencedBlobIds argument protects a blob without a persistent ref; clearing refs then deletes.
+    const c = randomBytes(80)
+    const idC = await uploadBlob(h, token, c)
+    const nowC = h.clock.ref.t
+    expect((await h.hub.store.gcBlobs(vaultId, { now: nowC + 24 * 3600 * 1000 - 1 })).deleted).toEqual([])
+    expect(
+      (await h.hub.store.gcBlobs(vaultId, { now: nowC + 24 * 3600 * 1000 + 1, referencedBlobIds: [idC] })).deleted,
+    ).toEqual([])
+    expect((await api(h, 'HEAD', blobPath(idC), { token })).status).toBe(200)
+    expect((await h.hub.store.gcBlobs(vaultId, { now: nowC + 24 * 3600 * 1000 + 1 })).deleted).toEqual([idC])
+    expect((await api(h, 'HEAD', blobPath(idC), { token })).status).toBe(404)
+    await h.hub.store.setBlobRefs(vaultId, idC, [])
+
+    // Active upload session referencing an already-finalized blob protects it from GC (store-level: simulated on disk).
+    const d = randomBytes(90)
+    const idD = await uploadBlob(h, token, d)
+    const tD = h.clock.ref.t
+    await h.hub.close()
+    const fakeUploadId = 'U'.repeat(22)
+    const dir = uploadsDirOf(h, vaultId)
+    await fsp.mkdir(dir, { recursive: true })
+    const fakeSession = {
+      uploadId: fakeUploadId,
+      vaultId,
+      blobId: idD,
+      deviceId: 'owner',
+      size: d.length,
+      chunkSize: 1024 * 1024,
+      createdAt: tD + 2 * 3600 * 1000,
+      updatedAt: tD + 25 * 3600 * 1000,
+    }
+    await fsp.writeFile(path.join(dir, `${fakeUploadId}.json`), JSON.stringify(fakeSession), 'utf8')
+    await fsp.writeFile(path.join(dir, `${fakeUploadId}.part`), d.subarray(0, 10))
+    const store2 = await HubStore.open({ dataDir: h.dataDir, adminToken: ADMIN, now: h.clock.now })
+    const gc = await store2.gcBlobs(vaultId, { now: tD + 25 * 3600 * 1000 })
+    expect(gc.deleted).toEqual([])
+    expect(await fsp.stat(path.join(h.dataDir, 'vaults', vaultId, 'blobs', idD.slice(0, 2), idD)).then(() => true)).toBe(true)
+    // Active upload's .part is never touched by blob GC.
+    expect((await fsp.stat(path.join(dir, `${fakeUploadId}.part`))).size).toBe(10)
+  })
+})
+
+describe('hub blob restart and corrupt session recovery', () => {
+  it('resumes an upload across restart and serves completed blobs/status after further restarts', async () => {
+    const dataDir = await tempDataDir()
+    const clock = makeClock()
+    const first = await startAt(dataDir, clock)
+    const { vaultId, token } = await createVault(first)
+    const data = randomBytes(1_048_576 + 10)
+    const blobId = blobIdOf(data)
+    const begin = await postUpload(first, token, blobId, data.length)
+    const uploadId = begin.json.uploadId as string
+    expect((await patchUpload(first, token, blobId, uploadId, 0, data.subarray(0, 1_048_576))).status).toBe(200)
+    await first.hub.close()
+
+    const second = await startAt(dataDir, clock)
+    const head = await api(second, 'HEAD', uploadPath(blobId, uploadId), { token })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('upload-offset')).toBe('1048576')
+    expect(head.headers.get('upload-size')).toBe(String(data.length))
+    // Resuming POST returns the same session & offset after restart.
+    const resume = await postUpload(second, token, blobId, data.length)
+    expect(resume.status).toBe(201)
+    expect(resume.json.uploadId).toBe(uploadId)
+    expect(resume.json.offset).toBe(1048576)
+    const done = await patchUpload(second, token, blobId, uploadId, 1_048_576, data.subarray(1_048_576), true)
+    expect(done.status).toBe(200)
+    await second.hub.close()
+
+    const third = await startAt(dataDir, clock)
+    const got = await api(third, 'GET', blobPath(blobId), { token })
+    expect(got.status).toBe(200)
+    expect(Buffer.from(got.bytes).equals(Buffer.from(data))).toBe(true)
+    const headBlob = await api(third, 'HEAD', blobPath(blobId), { token })
+    expect(headBlob.status).toBe(200)
+    expect(headBlob.headers.get('content-length')).toBe(String(data.length))
+    const status = await api(third, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.json.bytes).toBe(data.length)
+    const exists = await postUpload(third, token, blobId, data.length)
+    expect(exists.status).toBe(200)
+    expect(exists.json.exists).toBe(true)
+  })
+
+  it('discards corrupt/oversized session files and orphan parts at startup without touching blobs', async () => {
+    const dataDir = await tempDataDir()
+    const clock = makeClock()
+    const started = await startAt(dataDir, clock)
+    const { vaultId, token } = await createVault(started)
+    const data = randomBytes(70)
+    const blobId = await uploadBlob(started, token, data)
+    await started.hub.close()
+
+    const dir = path.join(dataDir, 'vaults', vaultId, 'uploads')
+    await fsp.mkdir(dir, { recursive: true })
+    const badJson = 'C'.repeat(22)
+    const orphanPart = 'D'.repeat(22)
+    const overPart = 'E'.repeat(22)
+    await fsp.writeFile(path.join(dir, `${badJson}.json`), '{not json', 'utf8')
+    await fsp.writeFile(path.join(dir, `${badJson}.part`), randomBytes(5))
+    await fsp.writeFile(path.join(dir, `${orphanPart}.part`), randomBytes(3))
+    await fsp.writeFile(
+      path.join(dir, `${overPart}.json`),
+      JSON.stringify({
+        uploadId: overPart,
+        vaultId,
+        blobId: blobIdOf(randomBytes(4)),
+        deviceId: 'owner',
+        size: 2,
+        chunkSize: 1024 * 1024,
+        createdAt: clock.ref.t,
+        updatedAt: clock.ref.t,
+      }),
+      'utf8',
+    )
+    await fsp.writeFile(path.join(dir, `${overPart}.part`), randomBytes(10)) // part longer than declared size
+
+    // Reopen directly through the store: startup must succeed, discard bad sessions/parts, and keep the blob.
+    const store = await HubStore.open({ dataDir, adminToken: ADMIN, now: clock.now })
+    expect(await fsp.readdir(dir)).toEqual([])
+    expect(store.getVault(vaultId)?.blobs?.[blobId]?.ctSize).toBe(70)
+    expect(store.usedBlobBytes(vaultId)).toBe(70)
+    // The completed blob file is still present and readable only through a running server; store metadata survived.
+    expect(await fsp.stat(path.join(dataDir, 'vaults', vaultId, 'blobs', blobId.slice(0, 2), blobId))).toBeTruthy()
   })
 })
