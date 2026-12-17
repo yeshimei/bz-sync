@@ -24,4 +24,5 @@ export interface RawHttpResponse {
   bytes: Uint8Array
 }
 
+/** 返回最终响应（跟随重定向由底层处理，如 Obsidian requestUrl 的默认行为）；传输失败用 reject 表达 */
 export type RawHttpFn = (request: RawHttpRequest) => Promise<RawHttpResponse>

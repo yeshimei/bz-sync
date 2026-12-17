@@ -48,7 +48,7 @@ export interface SpaceCredentials {
 
 function webCrypto(): Crypto | undefined {
   if (typeof window !== 'undefined' && window.crypto) return window.crypto
-  return (globalThis as unknown as { crypto?: Crypto }).crypto
+  return undefined
 }
 
 function requireSubtle(): SubtleCrypto {

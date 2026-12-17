@@ -99,8 +99,8 @@ export interface TimeoutTimers {
 }
 
 const DEFAULT_TIMERS: TimeoutTimers = {
-  setTimer: (callback, ms) => globalThis.setTimeout(callback, ms),
-  clearTimer: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setTimer: (callback, ms) => window.setTimeout(callback, ms),
+  clearTimer: (handle) => window.clearTimeout(handle as number),
 }
 
 function finiteOr(value: number | undefined, fallback: number): number {
@@ -114,7 +114,12 @@ function clamp01(value: number): number {
 /** 一次失败后要等多久（毫秒）。attempt 为第几次失败（从 1 开始）。 */
 export function remoteRetryDelay(error: unknown, attempt: number, opts: RetryOptions = {}): number {
   const attemptNo = Number.isFinite(attempt) ? Math.max(1, Math.floor(attempt)) : 1
-  if (error instanceof RemoteError && error.code === 'rate-limited' && typeof error.retryAfterMs === 'number') {
+  if (
+    error instanceof RemoteError &&
+    error.code === 'rate-limited' &&
+    typeof error.retryAfterMs === 'number' &&
+    Number.isFinite(error.retryAfterMs)
+  ) {
     // 429 的 Retry-After 优先于基础退避；最多等 60s，超过就按 60s 算（有限等待）。
     return Math.min(REMOTE_RETRY_AFTER_MAX_MS, Math.max(0, Math.round(finiteOr(error.retryAfterMs, 0))))
   }
@@ -144,7 +149,7 @@ export async function withRetry<T>(
     opts.sleep ??
     ((ms: number) =>
       new Promise<void>((resolve) => {
-        globalThis.setTimeout(resolve, ms)
+        window.setTimeout(resolve, ms)
       }))
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -186,7 +191,7 @@ export function withTimeout<T>(
         if (settled) return
         settled = true
         timers.clearTimer(handle)
-        reject(error)
+        reject(error instanceof Error ? error : new Error(typeof error === 'string' ? error : 'non-error rejection'))
       },
     )
   })

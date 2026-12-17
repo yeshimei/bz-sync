@@ -147,6 +147,8 @@ describe('remoteRetryDelay', () => {
     const huge = new RemoteError('rate-limited', 'http-429', { status: 429, retryAfterMs: 120_000 })
     expect(remoteRetryDelay(huge, 1, opts())).toBe(60_000)
     expect(remoteRetryDelay(new RemoteError('rate-limited'), 2, opts())).toBe(1000)
+    const bogus = new RemoteError('rate-limited', 'http-429', { status: 429, retryAfterMs: Number.NaN })
+    expect(remoteRetryDelay(bogus, 2, opts())).toBe(1000)
   })
 })
 

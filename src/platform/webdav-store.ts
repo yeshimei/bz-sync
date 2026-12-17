@@ -279,7 +279,8 @@ export function parseMultistatus(xml: string, options: ParseMultistatusOptions):
       if (prop) break
     }
     if (!prop) continue
-    const field = (name: string): XmlNode | undefined => prop!.children.find((child) => child.name === name)
+    const chosenProp: XmlNode = prop
+    const field = (name: string): XmlNode | undefined => chosenProp.children.find((child) => child.name === name)
     const isCollection = Boolean(field('resourcetype')?.children.some((child) => child.name === 'collection'))
     const lengthText = field('getcontentlength')?.text.trim() ?? ''
     const parsedLength = /^\d+$/.test(lengthText) ? Number(lengthText) : 0
@@ -334,11 +335,6 @@ function validateListPrefix(prefix: string): string {
   const body = prefix.replace(/\/+$/, '')
   if (body !== '') checkSegments(body)
   return prefix.endsWith('/') && body !== '' ? `${body}/` : body
-}
-
-function parentOf(key: string): string {
-  const idx = key.lastIndexOf('/')
-  return idx < 0 ? '' : key.slice(0, idx)
 }
 
 function metaFromHeaders(key: string, headers: Record<string, string>, sizeOverride?: number): RemoteObjectMeta {

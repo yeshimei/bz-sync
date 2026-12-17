@@ -11,7 +11,7 @@
  */
 import { fromBase64, toBase64, utf8Decode, utf8Encode } from '../core/bytes'
 import { randomBytes, randomHex } from '../core/crypto'
-import { MAX_FILE_BYTES, type FileMeta, type Manifest, type Platform } from '../core/types'
+import { MAX_FILE_BYTES, type FileMeta, type Manifest } from '../core/types'
 import {
   decodeSpaceId,
   hkdfSha256,
@@ -147,7 +147,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 function subtleCrypto(): SubtleCrypto {
-  const c = typeof window !== 'undefined' && window.crypto ? window.crypto : (globalThis as unknown as { crypto?: Crypto }).crypto
+  const c = typeof window !== 'undefined' && window.crypto ? window.crypto : undefined
   const subtle = c?.subtle
   if (!subtle) throw new StorageCryptoError('crypto-unavailable', 'WebCrypto subtle is unavailable')
   return subtle
@@ -478,7 +478,7 @@ export async function openManifest(input: OpenManifestInput): Promise<DecodedMan
     protocol: 1,
     deviceId: storageDeviceId,
     deviceName: p.deviceName,
-    platform: p.platform as Platform,
+    platform: p.platform,
     hasServer: p.hasServer,
     rev: envRev,
     files: clean.files,
