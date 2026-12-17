@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { VersionEntry } from '../src/core/types'
-import { groupVersionEntries, planGroupRestore, versionPeerKey } from '../src/core/version-groups'
+import { groupPeerSource, groupVersionEntries, planGroupRestore, versionPeerKey } from '../src/core/version-groups'
 
 function version(overrides: Partial<VersionEntry> & { hash: string }): VersionEntry {
   return {
@@ -84,5 +84,18 @@ describe('S8 restore center grouping', () => {
     expect(versionPeerKey('merge')).toBe('versions.peer.sync')
     expect(versionPeerKey('delete')).toBe('versions.peer.triggered')
     expect(versionPeerKey('snapshot')).toBe('versions.peer.from')
+    // R3：组内 source 唯一沿用方向文案，混合来源（push+pull 同一批）返回 null 供组头用中性文案
+    const mixed = groupVersionEntries([
+      version({ path: 'a.md', hash: 'a', at: 2, peerId: 'phone', peerName: 'Phone', batchId: 'sync-mixed', source: 'push' }),
+      version({ path: 'b.md', hash: 'b', at: 1, peerId: 'phone', peerName: 'Phone', batchId: 'sync-mixed', source: 'pull' }),
+    ])
+    expect(mixed[0]!.entries.map((entry) => entry.version.source)).toEqual(['push', 'pull'])
+    expect(groupPeerSource(mixed[0]!.entries)).toBeNull()
+    const unique = groupVersionEntries([
+      version({ path: 'c.md', hash: 'c1', at: 2, peerId: 'phone', peerName: 'Phone', batchId: 'sync-unique', source: 'pull' }),
+      version({ path: 'd.md', hash: 'd1', at: 1, peerId: 'phone', peerName: 'Phone', batchId: 'sync-unique', source: 'pull' }),
+    ])
+    expect(groupPeerSource(unique[0]!.entries)).toBe('pull')
+    expect(groupPeerSource([])).toBeNull()
   })
 })
