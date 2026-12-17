@@ -11,6 +11,7 @@ import type { SyncHost } from './host'
 
 export class SyncSettingTab extends PluginSettingTab {
   private host: SyncHost
+  private testing = new Set<string>()
 
   constructor(host: SyncHost, plugin: Plugin) {
     super(host.app, plugin)
@@ -202,9 +203,25 @@ export class SyncSettingTab extends PluginSettingTab {
       }
       const actions = row.createDiv('bz-sync-actions')
       if (peer.address) {
-        makeButton(actions, t('center.testConnection'), () => {
-          void this.host.testPeer(peer.id).then(() => this.display())
+        const testing = this.testing.has(peer.id)
+        const testBtn = makeButton(actions, testing ? t('center.testing') : t('center.testConnection'), () => {
+          if (this.testing.has(peer.id)) return
+          this.testing.add(peer.id)
+          testBtn.setText(t('center.testing'))
+          testBtn.disabled = true
+          void this.host
+            .testPeer(peer.id)
+            .catch(() => {
+              /* 宿主已提示失败，保留上次持久化结果 */
+            })
+            .finally(() => {
+              this.testing.delete(peer.id)
+              testBtn.setText(t('center.testConnection'))
+              testBtn.disabled = false
+              this.display()
+            })
         }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+        testBtn.disabled = testing
       }
       if (peer.hasServer) {
         makeButton(actions, t('settings.peers.sync'), () => void this.host.syncPeer(peer.id), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
