@@ -1258,3 +1258,409 @@ describe('S4 transfer resume and atomic writes', () => {
     }
   })
 })
+
+function manifestFor(deviceId = 'device-a', files: Manifest['files'] = {}): Manifest {
+  return {
+    protocol: 1,
+    deviceId,
+    deviceName: deviceId,
+    platform: 'desktop',
+    hasServer: true,
+    rev: 1,
+    files,
+    data: {},
+    dataDeleted: {},
+  }
+}
+
+function transportFrom(overrides: Partial<PeerTransport>): PeerTransport {
+  return {
+    state: async () => manifestFor(),
+    ping: async () => {},
+    lock: async () => true,
+    unlock: async () => {},
+    getFile: async () => {
+      throw new SyncHttpError('unexpected')
+    },
+    download: async () => {
+      throw new SyncHttpError('unexpected')
+    },
+    putFile: async () => {},
+    deleteFile: async () => {},
+    getData: async () => ({}),
+    putData: async () => {},
+    commit: async () => {},
+    close: () => {},
+    ...overrides,
+  }
+}
+
+describe('S3 review response R1-R5', () => {
+  function retryOf(node: Node, peerId = 'device-a') {
+    return node.engine.status().peers.find((item) => item.peer.id === peerId)?.retry
+  }
+
+  it('R1: encryption off never sends token to lastGood/discovered candidates or switches address', async () => {
+    const dead1 = await closedPort()
+    const dead2 = await closedPort()
+    const dead3 = await closedPort()
+    const { http: counted, hosts } = countingHttp()
+    const clock = new ManualClock()
+    const w = new Node('device-b', {}, { clock, http: counted })
+    try {
+      await w.init()
+      w.settings.encryption = false
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: `127.0.0.1:${dead1}`,
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = `127.0.0.1:${dead2}`
+      peer.lastDiscoveredAddress = `127.0.0.1:${dead3}`
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(hosts).toEqual([`127.0.0.1:${dead1}`])
+      expect(peer.address).toBe(`127.0.0.1:${dead1}`)
+      expect(peer.lastGoodAddress).toBe(`127.0.0.1:${dead2}`)
+      expect(peer.lastDiscoveredAddress).toBe(`127.0.0.1:${dead3}`)
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R2: in-flight success after settingsChanged does not overwrite the user changed address/lastGood', async () => {
+    let release: () => void = () => {}
+    let startedResolve: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let gated = false
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            if (!gated) {
+              gated = true
+              startedResolve()
+              await gate
+            }
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = '127.0.0.1:9999'
+      const syncing = w.engine.syncPeer('device-a', true)
+      await started
+      w.engine.settingsChanged()
+      peer.address = '127.0.0.1:10000'
+      release()
+      const report = await syncing
+      expect(report.ok).toBe(true)
+      expect(peer.address).toBe('127.0.0.1:10000')
+      expect(peer.lastGoodAddress).toBe('127.0.0.1:9999')
+      expect(peer.lastSuccessAt).toBeTypeOf('number')
+      expect(retryOf(w)?.failures ?? 0).toBe(0)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R3: remote manifest from another deviceId is rejected before any write or commit', async () => {
+    let putCalls = 0
+    let commitCalls = 0
+    const w = new Node('device-b', { 'notes/a.md': 'local' }, {
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => manifestFor('device-evil'),
+          putFile: async () => {
+            putCalls += 1
+          },
+          commit: async () => {
+            commitCalls += 1
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('device-mismatch')
+      expect(putCalls).toBe(0)
+      expect(commitCalls).toBe(0)
+      expect(w.port.text('notes/a.md')).toBe('local')
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: true })
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R4a: delete-guard neither refreshes address/lastGood nor probes candidates, and resets retry as reachable', async () => {
+    const seed: Record<string, string> = {}
+    for (let i = 1; i <= 6; i += 1) seed[`notes/f${i}.md`] = `file ${i}`
+    let stateCalls = 0
+    const createdAt: string[] = []
+    const w = new Node('device-b', seed, {
+      clock: new ManualClock(),
+      createWsClient: (opts) => {
+        createdAt.push(opts.address)
+        return transportFrom({
+          state: async () => {
+            stateCalls += 1
+            if (stateCalls === 1) throw new SyncHttpError('http-502', 502)
+            return manifestFor('device-a', {})
+          },
+        })
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = '127.0.0.1:9902'
+      peer.lastDiscoveredAddress = '127.0.0.1:9903'
+      const base: Record<string, string> = {}
+      for (let i = 1; i <= 6; i += 1) base[`notes/f${i}.md`] = sha256(new TextEncoder().encode(`file ${i}`))
+      w.state.peers['device-a'] = { name: 'A', files: base, data: {}, dataDeleted: {} }
+
+      const first = await w.engine.syncPeer('device-a', false)
+      expect(first.ok).toBe(false)
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+      const second = await w.engine.syncPeer('device-a', false)
+      expect(second.ok).toBe(false)
+      expect(second.error).toBe('delete-guard')
+      expect(peer.address).toBe('127.0.0.1:9901')
+      expect(peer.lastGoodAddress).toBe('127.0.0.1:9902')
+      expect(peer.lastDiscoveredAddress).toBe('127.0.0.1:9903')
+      expect(createdAt).toEqual(['127.0.0.1:9901', '127.0.0.1:9901'])
+      expect(retryOf(w)).toMatchObject({ failures: 0, stopped: false })
+      expect(w.port.files.has('notes/f1.md')).toBe(true)
+      // timer cleared after reset
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry?.nextAt).toBeUndefined()
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R4b: a candidate whose probe succeeds but full sync fails does not change address or lastGood', async () => {
+    const dead = await closedPort()
+    const a = new Node('device-a', { 'notes/a.md': 'from a' })
+    await a.init()
+    await a.startServer()
+    const live = `127.0.0.1:${a.server!.port}`
+    a.addPeer({ id: 'device-b', name: 'B', address: live, token: 'shared-token', platform: 'desktop', hasServer: false })
+    const createdAt: string[] = []
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      createWsClient: (opts) => {
+        createdAt.push(opts.address)
+        return transportFrom({
+          lock: async () => {
+            throw new SyncHttpError('http-502', 502)
+          },
+        })
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: `127.0.0.1:${dead}`,
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = live
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('http-502')
+      expect(peer.address).toBe(`127.0.0.1:${dead}`)
+      expect(peer.lastGoodAddress).toBe(live)
+      expect(createdAt).toEqual([`127.0.0.1:${dead}`, live])
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+    } finally {
+      w.engine.dispose()
+      a.engine.dispose()
+      a.server?.close()
+    }
+  })
+
+  it('R4c: healthy current-address sync makes no candidate probe requests', async () => {
+    let httpCalls = 0
+    const createdAt: string[] = []
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      http: async () => {
+        httpCalls += 1
+        throw new Error('should-not-be-called')
+      },
+      createWsClient: (opts) => {
+        createdAt.push(opts.address)
+        return transportFrom({})
+      },
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = '127.0.0.1:9902'
+      peer.lastDiscoveredAddress = '127.0.0.1:9903'
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(httpCalls).toBe(0)
+      expect(createdAt).toEqual(['127.0.0.1:9901'])
+      expect(peer.lastGoodAddress).toBe('127.0.0.1:9901')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R5a: hidden automatic demand arriving during an in-flight syncAll is flushed after its finally', async () => {
+    let foreground = true
+    let release: () => void = () => {}
+    let startedResolve: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let stateCalls = 0
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      isForeground: () => foreground,
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            stateCalls += 1
+            if (stateCalls === 1) {
+              startedResolve()
+              await gate
+            }
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const first = w.engine.syncAll(false)
+      await started
+      foreground = false
+      expect(await w.engine.syncAll(false)).toEqual([])
+      foreground = true
+      release()
+      const reports = await first
+      expect(reports[0]?.ok).toBe(true)
+      await waitFor(() => stateCalls === 2, 1500)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(stateCalls).toBe(2)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R5b: foreground flush skips a peer that just succeeded in the same resume retry round', async () => {
+    let foreground = true
+    let stateCalls = 0
+    let failFirst = true
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      isForeground: () => foreground,
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            stateCalls += 1
+            if (failFirst) {
+              failFirst = false
+              throw new SyncHttpError('http-502', 502)
+            }
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:9901',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const failed = await w.engine.syncPeer('device-a', false)
+      expect(failed.ok).toBe(false)
+      expect(retryOf(w)).toMatchObject({ failures: 1, stopped: false })
+      foreground = false
+      expect(await w.engine.syncAll(false)).toEqual([])
+      foreground = true
+      w.engine.resumeRetries()
+      await waitFor(() => typeof peer.lastSuccessAt === 'number', 1500)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(stateCalls).toBe(2)
+      expect(retryOf(w)?.failures ?? 0).toBe(0)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+})

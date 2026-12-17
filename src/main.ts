@@ -20,7 +20,7 @@ import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
-import { markPeerAddressGood, peerAddressCandidates, recordPeerDiscovery } from './core/peer-address'
+import { markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
@@ -370,8 +370,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async testPeer(id: string): Promise<Diagnosis> {
     const peer = this.settings.peers.find((item) => item.id === id)
     if (!peer) return { ok: false, code: 'unknown', at: Date.now() }
+    const launchAddress = peer.address
     const outcome = await testPeerCandidates({
-      candidates: peerAddressCandidates(peer).map((item) => item.address),
+      // R1：明文模式不探测候补（hello.deviceId 未鉴权）；显式修改地址走 changePeerAddress 单独测试
+      candidates: selectPeerCandidateAddresses(peer, this.settings.encryption),
       http: (req) => this.httpPost(req),
       token: peer.token,
       deviceId: this.state.deviceId,
@@ -383,10 +385,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       now: () => Date.now(),
     })
     const result = outcome.result
-    if (result.ok && outcome.address) markPeerAddressGood(peer, outcome.address)
-    recordPeerDiagnosis(peer, result)
-    await this.saveSettings({ internal: true })
-    this.engine.noteManualTest(id, result)
+    // R2：在飞期间用户改了地址/重配/删了 peer：旧测试结果只回到调用方与外层提示，不 mark/不保存/不动重试
+    const current = this.settings.peers.find((item) => item.id === id)
+    if (current && current.address === launchAddress) {
+      if (result.ok && outcome.address) markPeerAddressGood(current, outcome.address)
+      recordPeerDiagnosis(current, result)
+      await this.saveSettings({ internal: true })
+      this.engine.noteManualTest(id, result)
+    }
     const message = result.ok
       ? this.t('center.testOk', {
           name: result.deviceName || peer.name,

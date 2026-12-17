@@ -539,7 +539,7 @@ export class SyncEngine {
     this.deps.onStatus()
   }
 
-  async drainRetryQueue(): Promise<void> {
+  async drainRetryQueue(succeeded?: Set<string>): Promise<void> {
     const settings = this.deps.settings()
     if (!settings.autoSync) {
       this.clearRetryTriggers()
@@ -561,10 +561,12 @@ export class SyncEngine {
         if (this.syncingPeers.has(peerId)) continue
         const peer = this.deps.settings().peers.find((item) => item.id === peerId)
         if (!peer || !peer.autoSync || !this.shouldInitiate(peer)) continue
-        await this.syncPeer(peerId, false)
+        const report = await this.syncPeer(peerId, false)
+        if (report.ok) succeeded?.add(peerId)
       }
     } finally {
       this.drainingRetries = false
+      this.flushPendingForegroundSync(succeeded)
     }
   }
 
@@ -589,23 +591,25 @@ export class SyncEngine {
       this.retryQueue.add(peer.id)
       queued = true
     }
+    const succeeded = new Set<string>()
     if (queued) {
-      void this.drainRetryQueue().finally(() => this.flushPendingForegroundSync())
+      void this.drainRetryQueue(succeeded).finally(() => this.flushPendingForegroundSync(succeeded))
     } else {
       this.flushPendingForegroundSync()
     }
   }
 
   /** 回前台补一次隐藏期间被吞掉的自动同步需求（健康 peer 也要同步；退避/停止/全局关闭仍受 S2 守卫）。 */
-  private flushPendingForegroundSync(): void {
+  private flushPendingForegroundSync(skipPeerIds?: ReadonlySet<string>): void {
     if (!this.pendingForegroundSync || this.disposed || !this.foreground()) return
     if (!this.deps.settings().autoSync) {
       this.pendingForegroundSync = false
       return
     }
-    if (this.syncingAll) return
+    // 正在全量同步/重试队列时保留需求，由它们的收尾再补（防递归、防同一轮重复同步）
+    if (this.syncingAll || this.drainingRetries) return
     this.pendingForegroundSync = false
-    void this.syncAll(false)
+    void this.syncAll(false, skipPeerIds)
   }
 
   /** 手动「测试连接」结果：不改失败计数；成功归零并解除停止，失败按分类决定是否停止。 */
@@ -635,14 +639,14 @@ export class SyncEngine {
 
   // ───────────────────────────── 同步 ─────────────────────────────
 
-  async syncAll(manual: boolean): Promise<SyncReport[]> {
-    if (this.syncingAll) return []
+  async syncAll(manual: boolean, skipPeerIds?: ReadonlySet<string>): Promise<SyncReport[]> {
     // 隐藏期间不发起自动同步（定时 tick、note 去抖、恢复事件都走这里或受前台守卫）；
-    // 记住被吞掉的自动同步需求，回前台由 resumeRetries 补一次（健康 peer 也要同步）。
+    // 即使此刻已有 syncAll 在跑，也先记住被吞的需求，由收尾再补（健康 peer 也要同步）。
     if (!manual && !this.foreground()) {
       this.pendingForegroundSync = true
       return []
     }
+    if (this.syncingAll) return []
     this.pendingForegroundSync = false
     this.syncingAll = true
     if (manual) this.clearRetryTriggers()
@@ -652,6 +656,7 @@ export class SyncEngine {
       const settings = this.deps.settings()
       for (const peer of settings.peers) {
         if (!peer.autoSync && !manual) continue
+        if (!manual && skipPeerIds?.has(peer.id)) continue
         if (!this.shouldInitiate(peer)) continue
         if (!manual && this.autoRetryDeferred(peer.id)) continue
         reports.push(await this.syncPeer(peer.id, manual))
@@ -660,6 +665,8 @@ export class SyncEngine {
       this.syncingAll = false
       this.deps.onStatus()
       void this.drainRetryQueue()
+      // R5：若在跑本轮期间又来了被吞的自动同步需求（pending 仍为 true），此时补一次；pending 已清则防递归
+      this.flushPendingForegroundSync()
     }
     return reports
   }
@@ -701,7 +708,12 @@ export class SyncEngine {
     this.deps.onStatus()
     try {
       await this.scanAll()
-      const candidates = peerAddressCandidates(peer)
+      const allCandidates = peerAddressCandidates(peer)
+      // 安全（S3 review R1）：明文模式（encryption=false）下 hello.deviceId 未鉴权，
+      // 绝不能自动把明文 token 发往 lastGood/discovered 候补；只用用户配置的当前地址。
+      const candidates = settings.encryption
+        ? allCandidates
+        : allCandidates.filter((candidate) => candidate.source === 'current')
       if (!peer.token || candidates.length === 0) throw new Error('peer-not-paired')
       let finalError: Error | null = null
       let finished = false
@@ -740,9 +752,12 @@ export class SyncEngine {
           continue
         }
         if (report.ok) {
-          // 整体同步成功才切换地址并记住上次可用；候补此前已通过身份 + 鉴权预检
-          markPeerAddressGood(peer, candidate.address)
-          await this.deps.saveSettings()
+          // 整体同步成功才切换地址并记住上次可用；候补此前已通过身份 + 鉴权预检。
+          // R2：在飞期间用户改了设置/地址（epoch 变）时只保留 S1 诊断/台账，不覆盖用户的新地址/lastGood。
+          if (this.settingsEpoch === epoch) {
+            markPeerAddressGood(peer, candidate.address)
+            await this.deps.saveSettings()
+          }
           finalError = null
           finished = true
           break
@@ -836,6 +851,8 @@ export class SyncEngine {
       await this.flushPending(client, peer)
       const remote = await client.state()
       if (remote.protocol !== 1) throw new Error('protocol-mismatch')
+      // 纵深防御（S3 review R3）：预检与完整同步之间地址可能被他人接管；写任何文件/commit 前再核对设备身份
+      if (remote.deviceId !== peer.id) throw new Error('device-mismatch')
 
       const base = this.deps.state.peers[peer.id]?.files ?? {}
       const plans = planFiles(this.deps.state.files, remote.files, base)
