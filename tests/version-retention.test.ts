@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { PluginStore, VersionStore } from '../src/platform/storage'
+import { PluginStore, UndoStore, VersionStore } from '../src/platform/storage'
 import { MemoryPort } from './helpers/memory-port'
 
 const dir = '.obsidian/plugins/bz-sync/.store'
@@ -145,6 +145,68 @@ describe('S8 VersionStore metadata and retention', () => {
     await single.record(entry('huge.md', 'huge', 1, 100))
     expect(single.hashes()).toEqual(['huge'])
     expect(single.usage()).toEqual({ count: 1, bytes: 100 })
+
+    // M1：超配额旧条目最旧 + 新小版本 → 淘汰旧大条目只留新小版本
+    const hugeOld = new VersionStore(new PluginStore(new MemoryPort(), dir), 20, 8, 0)
+    await hugeOld.record(entry('a.md', 'huge-old', 1, 100))
+    await hugeOld.record(entry('b.md', 'small-new', 2, 4))
+    expect(hugeOld.hashes()).toEqual(['small-new'])
+    expect(hugeOld.usage()).toEqual({ count: 1, bytes: 4 })
+    // 对称方向：小旧 + 大新 → 只留最新大条目（单条超配额保护）
+    const hugeNew = new VersionStore(new PluginStore(new MemoryPort(), dir), 20, 8, 0)
+    await hugeNew.record(entry('a.md', 'small-old', 1, 4))
+    await hugeNew.record(entry('b.md', 'huge-new', 2, 100))
+    expect(hugeNew.hashes()).toEqual(['huge-new'])
+    // 多条超配额：依次淘汰直到只剩最后一条
+    const manyHuge = new VersionStore(new PluginStore(new MemoryPort(), dir), 20, 8, 0)
+    await manyHuge.record(entry('a.md', 'huge-1', 1, 100))
+    await manyHuge.record(entry('b.md', 'huge-2', 2, 100))
+    await manyHuge.record(entry('c.md', 'small-last', 3, 4))
+    expect(manyHuge.hashes()).toEqual(['small-last'])
+  })
+
+  it('L3 pruned read path persists disk index before GC/reload so expired entries cannot revive', async () => {
+    let now = 100 * DAY
+    let days = 0
+    const port = new MemoryPort()
+    const store = new PluginStore(port, dir)
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, () => days, () => now)
+    await versions.record({ ...entry('a.md', 'expired-hash', now - 40 * DAY), role: 'before' })
+    days = 30
+    // 读路径触发内存裁剪并异步落盘；flush 显式等待写入完成后才允许 GC 删除 blob
+    expect(versions.hashes()).toEqual([])
+    await versions.flush()
+    // 之后即使改回 retention=0/时钟回拨，重新 load 也不复活已过期条目
+    days = 0
+    const reloaded = new VersionStore(new PluginStore(port, dir), 20, 100 * 1024 * 1024, () => days, () => now)
+    await reloaded.load()
+    expect(reloaded.list('a.md')).toEqual([])
+    expect(await store.readJson('versions/index.json', null)).toEqual({})
+  })
+
+  it('H1/M4 sanitize keeps optional role and UndoStore persists beforeExisted/groupId with deterministic order', async () => {
+    const port = new MemoryPort({
+      [`${dir}/versions/index.json`]: JSON.stringify({
+        'a.md': [{ hash: 'h', path: 'a.md', size: 1, mtime: 1, at: 1, source: 'pull', role: 'after' }],
+        'b.md': [{ hash: 'h2', path: 'b.md', size: 1, mtime: 1, at: 1, source: 'pull', role: 'weird' }],
+      }),
+    })
+    const store = new PluginStore(port, dir)
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, 0)
+    await versions.load()
+    expect(versions.list('a.md')[0]?.role).toBe('after')
+    expect(versions.list('b.md')[0]?.role).toBeUndefined()
+
+    const undo = new UndoStore(store)
+    await undo.push({ path: 'b.md', label: 'restore-version', before: new Uint8Array(), at: 100, groupId: 'g1', beforeExisted: false })
+    await undo.push({ path: 'a.md', label: 'restore-version', before: new Uint8Array([1]), at: 100, groupId: 'g1', beforeExisted: true })
+    await undo.push({ path: 'z.md', label: 'restore-version', before: new Uint8Array([2]), at: 100, groupId: 'g2' })
+    const list = await undo.list()
+    expect(list.map((item) => `${item.groupId}:${item.path}:${String(item.beforeExisted)}`)).toEqual([
+      'g1:a.md:true',
+      'g1:b.md:false',
+      'g2:z.md:undefined',
+    ])
   })
 
   it('usage counts only retained entries and follows settings changes via retention getter', async () => {
