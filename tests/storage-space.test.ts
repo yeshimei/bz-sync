@@ -623,4 +623,51 @@ describe('接受自身回滚（M1）与本地状态原型安全（M2）', () => 
     expect(state.deviceId).toBe('0123456789abcdef')
     expect(state.spaceId).toBe(parsed.spaceId)
   })
+
+  it('M3：待重发态（lastHead=""）下远端同 id 的 rev 已超前 → 仍按克隆换新身份 rev1，不覆盖克隆实例的新代', async () => {
+    const dav = new MemoryDav()
+    const h = await makeSpace(dav)
+    await h.space.ensureDirs()
+    const r1 = await h.space.publishOwn(makeManifest(h.local.deviceId, { 'a.md': 'v1' }), sourcesFor(['v1']))
+    const r2 = await h.space.publishOwn(makeManifest(h.local.deviceId, { 'a.md': 'v2-clone' }), sourcesFor(['v2-clone']))
+    expect(r1.rev).toBe(1)
+    expect(r2.rev).toBe(2)
+    const oldId = h.local.deviceId
+    // 另一个同 id 实例，本地处于"待重发"态：lastRev=1（落后于远端 rev2）、lastHead=''、lastContentHash=''
+    const pending = newStorageDeviceState(h.parsed.spaceId)
+    pending.deviceId = oldId
+    pending.lastRev = 1
+    pending.lastHead = ''
+    pending.lastContentHash = ''
+    const clone = await makeSpace(dav, { spaceCode: h.spaceCode, local: pending })
+    const result = await clone.space.publishOwn(makeManifest(clone.local.deviceId, { 'a.md': 'clone-local' }), sourcesFor(['clone-local']))
+    // 克隆检测优先：换新身份、rev1，而不是用 rev3 覆盖旧命名空间
+    expect(clone.local.deviceId).not.toBe(oldId)
+    expect(result.published).toBe(true)
+    expect(result.rev).toBe(1)
+    expect(manifestObjects(dav, clone.local.deviceId)).toHaveLength(1)
+    // 旧命名空间里的克隆实例新代（rev2）未被覆盖：仍是 v2-clone，且 rev1/rev2 都在
+    const oldObjects = manifestObjects(dav, oldId)
+    expect(oldObjects.some((key) => key.includes('m-000000000002-'))).toBe(true)
+    const listing = await clone.space.listDeviceManifests()
+    const oldHead = listing.devices.find((device) => device.deviceId === oldId)!
+    expect(oldHead.rev).toBe(2)
+    expect(oldHead.manifest.files['a.md']!.hash).toBe(sha256(utf8('v2-clone')))
+    // 反向确认：maxRev<=lastRev 的待重发仍同 id（M1 行为）——lastRev=2、远端只到 rev1 → 同 id rev3
+    const dav2 = new MemoryDav()
+    const h2 = await makeSpace(dav2)
+    await h2.space.ensureDirs()
+    const h2Id = h2.local.deviceId
+    const a1 = await h2.space.publishOwn(makeManifest(h2.local.deviceId, { 'a.md': 'v1' }), sourcesFor(['v1']))
+    const a2 = await h2.space.publishOwn(makeManifest(h2.local.deviceId, { 'a.md': 'v2' }), sourcesFor(['v2']))
+    expect(a1.rev).toBe(1)
+    expect(a2.rev).toBe(2)
+    dav2.objects.delete(h2.space.manifestKey(h2.local.deviceId, a2.name))
+    h2.local.lastHead = ''
+    h2.local.lastContentHash = ''
+    const sameId = await h2.space.publishOwn(makeManifest(h2.local.deviceId, { 'a.md': 'v2' }), sourcesFor(['v2']))
+    expect(sameId.rev).toBe(3)
+    expect(h2.local.deviceId).toBe(h2Id)
+    expect(h2.local.lastRev).toBe(3)
+  })
 })

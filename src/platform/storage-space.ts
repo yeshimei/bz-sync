@@ -533,10 +533,13 @@ export class StorageSpace {
     let rotated = false
     if (this.local.lastRev === 0) {
       if (ownNames.length > 0) rotated = true
-    } else if (this.local.lastHead === '') {
-      // 明确要求重新发布（例如接受自身回滚后）：不换身份，用 rev=max(lastRev,maxRev)+1 覆盖本地当前内容
     } else if (maxRev > this.local.lastRev) {
+      // 前缀 rev 已超过本地记录（克隆实例/同 id 被别的实例继续发布）：换新身份，绝不覆盖对方的新代。
+      // 该判断必须先于"待重发（lastHead===''）"分支：待重发只允许在 maxRev<=lastRev 时同 id 重发。
       rotated = true
+    } else if (this.local.lastHead === '') {
+      // 明确要求重新发布（例如接受自身回滚后，远端只到 rev1、本地 lastRev=2）且前缀没有超前：
+      // 不换身份，用 rev=max(lastRev,maxRev)+1 覆盖本地当前内容
     } else if (maxRev === this.local.lastRev && !ownNames.includes(this.local.lastHead)) {
       rotated = true
     }
