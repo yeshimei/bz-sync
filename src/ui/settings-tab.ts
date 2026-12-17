@@ -338,6 +338,7 @@ export class SyncSettingTab extends PluginSettingTab {
     makeButton(maint, t('settings.maint.rescan'), () => void this.host.rescan(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.conflicts'), () => this.host.openConflicts(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.logs'), () => this.host.openLogs(), 'bz-sync-btn bz-sync-btn-ghost')
+    makeButton(maint, t('settings.maint.exportDiagnostics'), () => void this.host.exportDiagnostics(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.cleanConflicts'), () => void this.host.cleanResolved(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.trash'), () => new TrashModal(this.host).open(), 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(maint, t('settings.maint.gc'), () => void this.host.gc(), 'bz-sync-btn bz-sync-btn-ghost')
