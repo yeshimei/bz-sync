@@ -5,6 +5,8 @@ import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
 import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
 import type { DiscoveredPeer } from '../platform/discovery'
+import type { LanPairHooks } from '../platform/lan-pair-client'
+import type { LanPairPendingView } from '../platform/lan-pairing'
 import type { LanAddressView } from '../platform/lan-address'
 import type { T } from './common'
 
@@ -27,6 +29,11 @@ export interface SyncHost {
   pairLink(address?: string): string
   showPairQr(): void
   discoveredPeers(): DiscoveredPeer[]
+  /** S7 发现一键配对（hello 核对 deviceId → 确认码等待 → 允许后落 peer 默认 WS 并触发首次同步） */
+  pairDiscovered(peer: DiscoveredPeer, hooks?: LanPairHooks): Promise<void>
+  /** 对端桌面待确认的发现配对请求（仅在内存，含 UI 展示的一次性确认码） */
+  pendingPairRequests(): LanPairPendingView[]
+  respondPairRequest(id: string, allow: boolean): Promise<{ ok: boolean; error?: string }>
   addPeer(peer: PeerConfig): Promise<void>
   removePeer(id: string): Promise<void>
   syncPeer(id: string): Promise<void>

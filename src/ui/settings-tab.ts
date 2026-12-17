@@ -4,18 +4,64 @@ import { PluginSettingTab, Setting, type Plugin } from 'obsidian'
 import { hasWebCrypto } from '../core/crypto'
 import { peerConnectionState } from '../core/diagnosis'
 import { hostOfAddress, isPrivateLanIPv4 } from '../platform/lan-address'
-import { addressReasonText, diagnosisText, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText } from './common'
+import { addressReasonText, diagnosisText, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText, platformLabel } from './common'
 import { ConfirmModal, PairModal, PeerAddressModal } from './center'
+import { LanPairModal } from './lan-pair'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
 
 export class SyncSettingTab extends PluginSettingTab {
   private host: SyncHost
   private testing = new Set<string>()
+  private nearbyTimer: number | null = null
+  private nearbyBox: HTMLElement | null = null
 
   constructor(host: SyncHost, plugin: Plugin) {
     super(host.app, plugin)
     this.host = host
+  }
+
+  override hide(): void {
+    if (this.nearbyTimer !== null) {
+      window.clearInterval(this.nearbyTimer)
+      this.nearbyTimer = null
+    }
+    this.nearbyBox = null
+    super.hide()
+  }
+
+  private startNearbyTimer(): void {
+    if (this.nearbyTimer !== null) return
+    this.nearbyTimer = window.setInterval(() => {
+      if (!this.nearbyBox?.isConnected) return
+      this.renderNearby()
+    }, 2_000)
+  }
+
+  private renderNearby(): void {
+    const box = this.nearbyBox
+    if (!box || this.host.isMobile) return
+    const t = this.host.t
+    box.empty()
+    box.createDiv({ text: t('settings.discovered.heading'), cls: 'bz-sync-section-title' })
+    box.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })
+    const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
+    const nearby = this.host
+      .discoveredPeers()
+      .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
+    if (nearby.length === 0) {
+      box.createDiv({ text: t('settings.discovered.empty'), cls: 'bz-sync-muted' })
+      return
+    }
+    for (const found of nearby) {
+      const row = makeCard(box, 'bz-sync-peer-setting')
+      const main = row.createDiv('bz-sync-peer-main')
+      main.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
+      main.createDiv({ text: `${found.address} · ${platformLabel(t, found.platform)}`, cls: 'bz-sync-mono bz-sync-muted' })
+      makeButton(row, t('settings.discovered.pair'), () => {
+        new LanPairModal(this.host, found).open()
+      }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+    }
   }
 
   override display(): void {
@@ -153,22 +199,12 @@ export class SyncSettingTab extends PluginSettingTab {
     if (this.host.settings.peers.length === 0) {
       el.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-muted bz-sync-note' })
     }
-    const pairedIds = new Set(this.host.settings.peers.map((peer) => peer.id))
-    const nearby = this.host
-      .discoveredPeers()
-      .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
-    if (!this.host.isMobile && nearby.length > 0) {
-      new Setting(el).setName(t('settings.discovered.heading')).setHeading()
-      el.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })
-      for (const found of nearby) {
-        const row = makeCard(el, 'bz-sync-peer-setting')
-        const main = row.createDiv('bz-sync-peer-main')
-        main.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
-        main.createDiv({ text: found.address, cls: 'bz-sync-mono bz-sync-muted' })
-        makeButton(row, t('settings.discovered.pair'), () => {
-          new PairModal(this.host, found.address).open()
-        }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
-      }
+    if (!this.host.isMobile) {
+      this.nearbyBox = el.createDiv('bz-sync-nearby')
+      this.renderNearby()
+      this.startNearbyTimer()
+    } else {
+      this.nearbyBox = null
     }
     const engineStatus = this.host.engine.status()
     for (const peer of this.host.settings.peers) {
