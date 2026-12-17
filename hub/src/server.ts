@@ -31,6 +31,7 @@ import {
   HubStore,
   HubStoreError,
   MAX_INVITE_TTL_SEC,
+  purgeInviteSecrets,
   type DeviceRecord,
   type HubStoreOptions,
   type VaultRecord,
@@ -134,9 +135,6 @@ function pathPattern(parts: string[]): { pattern: RegExp; keys: string[] } {
 function route(method: string, template: string, parts: string[], handler: Handler): RouteDef {
   return { method, template, ...pathPattern(parts), handler }
 }
-
-const V1 = '/bz/v1'
-void V1
 
 /** 从 Authorization: Bearer <token> 取 token（不记 header）。 */
 function bearerToken(req: IncomingMessage): string | undefined {
@@ -328,7 +326,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     const tokenHash = hashToken(deviceToken)
     const at = now()
     await store.mutateVault(vaultId, (draft) => {
-      maintainSecrets(draft, at)
+      purgeInviteSecrets(draft, at)
       const existing = draft.devices[deviceId]
       if (existing) {
         // 管理员强制再入网/恢复：旧 token 立即作废，清吊销，cursor 归零（保守的 GC 语义）。
@@ -352,7 +350,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     if (!isValidDeviceId(deviceId)) throw new HttpError(400, 'bad-request', 'invalid deviceId')
     const at = now()
     await store.mutateVault(vaultId, (draft) => {
-      maintainSecrets(draft, at)
+      purgeInviteSecrets(draft, at)
       const device = draft.devices[deviceId]
       if (!device) throw new HttpError(404, 'not-found', 'device not found')
       // 幂等：已吊销保留原 revokedAt。
@@ -367,7 +365,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     assertVaultId(vaultId)
     const at = now()
     const snapshot = await store.mutateVault(vaultId, (draft) => {
-      maintainSecrets(draft, at)
+      purgeInviteSecrets(draft, at)
       return structuredClone(draft)
     })
     const devices = Object.values(snapshot.devices)
@@ -406,7 +404,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     const at = now()
     try {
       return await store.mutateVault(vaultIdHint, (draft) => {
-        maintainSecrets(draft, at)
+        purgeInviteSecrets(draft, at)
         let device: DeviceRecord | undefined
         for (const d of Object.values(draft.devices)) {
           if (d.tokenHash === tokenHash) {
@@ -455,7 +453,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     const at = now()
     const expiresAt = at + ttlSec * 1000
     await store.mutateVault(attempt.vaultId, (draft) => {
-      maintainSecrets(draft, at)
+      purgeInviteSecrets(draft, at)
       const device = Object.values(draft.devices).find((d) => d.tokenHash === attempt.tokenHash)
       if (!device) throw new HttpError(401, 'unauthorized')
       if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
@@ -506,7 +504,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     let outcome: EnrollOutcome
     try {
       outcome = await store.mutateVault(vaultId, async (draft): Promise<EnrollOutcome> => {
-        maintainSecrets(draft, at)
+        purgeInviteSecrets(draft, at)
         const invite = draft.invites[inviteId]
         // 不存在 invite / 错 vault → 统一 invite-invalid，避免 vault/invite 枚举 oracle。
         if (!invite) return { kind: 'error', status: 403, code: 'invite-invalid' }
@@ -574,17 +572,6 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     route('POST', 'POST /bz/v1/invites', ['bz', 'v1', 'invites'], createInviteHandler),
     route('POST', 'POST /bz/v1/enroll', ['bz', 'v1', 'enroll'], enrollHandler),
   ]
-
-  function maintainSecrets(vault: VaultRecord, at: number): void {
-    for (const invite of Object.values(vault.invites)) {
-      if (invite.secret !== undefined && (invite.usedAt !== undefined || invite.expiresAt <= at)) {
-        delete invite.secret
-      }
-    }
-  }
-  void maintainSecrets
-  void DEFAULT_INVITE_TTL_SEC
-  void MAX_INVITE_TTL_SEC
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const started = process.hrtime.bigint()

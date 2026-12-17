@@ -13,7 +13,6 @@
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { HubStoreError } from './store'
 import { startHubServer, type HubServer } from './server'
 import { HUB_SERVER_VERSION } from './version'
 
@@ -203,6 +202,8 @@ export async function runCli(
       adminToken: serve.adminToken,
       defaultQuotaBytes: serve.defaultQuotaBytes,
       trustProxy: serve.trustProxy,
+      // 结构化单行日志：仅方法/路由模板/状态/耗时/remote/前 8 位前缀；不含 header/body/query/token/secret。
+      logger: (entry) => io.stdout(`${JSON.stringify(entry)}\n`),
     })
     io.stdout(`bz-sync-hub ${HUB_SERVER_VERSION} listening on ${hub.baseUrl}\n`)
     if (hub.store.generatedAdminToken) {
