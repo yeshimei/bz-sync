@@ -4,7 +4,7 @@ import { Modal, Setting } from 'obsidian'
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
 import type { PeerConfig } from '../core/types'
-import { dot, formatRelative, makeButton, makeCard } from './common'
+import { dot, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
 import type { SyncHost } from './host'
 
 export class SyncCenterModal extends Modal {
@@ -45,7 +45,12 @@ export class SyncCenterModal extends Modal {
     })
     const meta = device.createDiv('bz-sync-muted')
     if (this.host.server) {
-      meta.setText(`${t('center.port', { p: this.host.server.port })} · ${this.host.addresses().join('  ')}`)
+      const port = this.host.server.port
+      const usable = this.host.addressViews().filter((view) => view.usable)
+      const addressText = usable.length > 0
+        ? usable.map((view) => formatLanAddress(view, port)).join('  ')
+        : t('settings.server.noAddresses')
+      meta.setText(`${t('center.port', { p: port })} · ${addressText}`)
     } else if (this.host.isMobile) {
       meta.setText(t('settings.server.desktopOnly'))
     } else if (this.host.serverError) {
@@ -151,7 +156,14 @@ export class PairModal extends Modal {
         this.render()
       }, 'bz-sync-btn bz-sync-btn-ghost')
       makeButton(codeRow, t('pair.qrButton'), () => this.host.showPairQr(), 'bz-sync-btn bz-sync-btn-primary')
-      box.createDiv({ text: this.host.addresses().join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
+      const port = this.host.server?.port ?? this.host.settings.port
+      const usable = this.host.addressViews().filter((view) => view.usable)
+      box.createDiv({
+        text: usable.length > 0
+          ? usable.map((view) => formatLanAddress(view, port)).join('  ·  ')
+          : t('settings.server.noAddresses'),
+        cls: 'bz-sync-mono bz-sync-muted',
+      })
       box.createDiv({ text: t('settings.server.codeDesc'), cls: 'bz-sync-muted' })
     } else {
       el.createDiv({ text: t('pair.serverOff'), cls: 'bz-sync-muted bz-sync-note' })

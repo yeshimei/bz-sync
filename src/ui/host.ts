@@ -4,6 +4,7 @@ import type { App } from 'obsidian'
 import type { SyncEngine } from '../core/engine'
 import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
 import type { DiscoveredPeer } from '../platform/discovery'
+import type { LanAddressView } from '../platform/lan-address'
 import type { T } from './common'
 
 export interface SyncHost {
@@ -20,6 +21,8 @@ export interface SyncHost {
   ensurePairCode(): { code: string; expiresAt: number; secret?: string }
   refreshPairCode(): { code: string; expiresAt: number; secret?: string }
   addresses(): string[]
+  /** 全部网卡地址（含被排除的）及原因，供「查看全部地址」使用 */
+  addressViews(): LanAddressView[]
   pairLink(address?: string): string
   showPairQr(): void
   discoveredPeers(): DiscoveredPeer[]

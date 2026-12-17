@@ -536,6 +536,24 @@
   margin: 6px 0;
 }
 
+.bz-sync-all-addresses {
+  margin: 6px 0;
+  font-size: var(--font-ui-smaller);
+}
+
+.bz-sync-all-addresses summary {
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.bz-sync-address-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0;
+  word-break: break-all;
+}
+
 .bz-sync-peer-setting {
   display: flex;
   align-items: center;

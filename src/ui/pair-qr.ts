@@ -2,7 +2,7 @@
 import { Modal, Setting } from 'obsidian'
 
 import { qrElement } from '../platform/qr-code'
-import { makeButton, makeCard } from './common'
+import { formatLanAddress, makeButton, makeCard } from './common'
 import type { SyncHost } from './host'
 
 export class PairQrModal extends Modal {
@@ -32,14 +32,24 @@ export class PairQrModal extends Modal {
     el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
     el.createDiv({ text: t('pair.qrDesc'), cls: 'bz-sync-muted bz-sync-note' })
 
-    const addresses = this.host.addresses()
+    const port = this.host.server?.port ?? this.host.settings.port
+    const usable = this.host.addressViews().filter((view) => view.usable)
+    const addresses = usable.map((view) => `${view.address}:${port}`)
     if (!this.address || !addresses.includes(this.address)) this.address = addresses[0] ?? ''
+    if (addresses.length === 0) {
+      el.createDiv({ text: t('settings.server.noAddresses'), cls: 'bz-sync-muted bz-sync-note' })
+      const footer = el.createDiv('bz-sync-footer')
+      makeButton(footer, t('pair.qrDone'), () => this.close(), 'bz-sync-btn bz-sync-btn-primary')
+      return
+    }
     if (addresses.length > 1) {
       new Setting(el)
         .setName(t('pair.qrAddress'))
         .setDesc(t('pair.qrAddressDesc'))
         .addDropdown((dropdown) => {
-          for (const address of addresses) dropdown.addOption(address, address)
+          for (const view of usable) {
+            dropdown.addOption(`${view.address}:${port}`, formatLanAddress(view, port))
+          }
           dropdown.setValue(this.address)
           dropdown.onChange((value) => {
             this.address = value
@@ -61,7 +71,11 @@ export class PairQrModal extends Modal {
       this.render()
     }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
 
-    card.createDiv({ text: this.address || addresses.join('  ·  '), cls: 'bz-sync-mono bz-sync-muted' })
+    const current = usable.find((view) => `${view.address}:${port}` === this.address)
+    card.createDiv({
+      text: current ? formatLanAddress(current, port) : this.address,
+      cls: 'bz-sync-mono bz-sync-muted',
+    })
     card.createDiv({ text: t('pair.qrHint'), cls: 'bz-sync-muted' })
 
     const footer = el.createDiv('bz-sync-footer')

@@ -236,20 +236,6 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   })
 }
 
-/** 服务器地址列表（给设置页显示；手机连电脑就填 局域网IP:端口） */
-export function lanAddresses(networkInterfaces: () => Record<string, Array<{ family: string; address: string; internal: boolean }> | undefined>): string[] {
-  const out: string[] = []
-  const nets = networkInterfaces() ?? {}
-  for (const entries of Object.values(nets)) {
-    for (const net of entries ?? []) {
-      if (net.internal) continue
-      if (net.family !== 'IPv4' && net.family !== '4') continue
-      out.push(net.address)
-    }
-  }
-  return out
-}
-
 /** 服务器回包里的密钥指纹：sha256(token) 前 16 hex */
 export function keyIdOf(token: string): string {
   return sha256(utf8Encode(token)).slice(0, 16)

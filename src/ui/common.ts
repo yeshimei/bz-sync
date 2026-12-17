@@ -1,7 +1,25 @@
 /** UI 公共小件：按钮、卡片、时间格式。 */
 import type { I18nKey } from '../i18n/strings'
+import type { LanAddressReason, LanAddressView } from '../platform/lan-address'
 
 export type T = (key: I18nKey, vars?: Record<string, string | number>) => string
+
+const ADDRESS_REASON_KEYS: Record<LanAddressReason, I18nKey> = {
+  loopback: 'address.reason.loopback',
+  'link-local': 'address.reason.link-local',
+  'not-private': 'address.reason.not-private',
+  virtual: 'address.reason.virtual',
+  'not-ipv4': 'address.reason.not-ipv4',
+}
+
+/** 「网卡名 · 地址:端口」：地址列表和二维码下拉共用。 */
+export function formatLanAddress(view: LanAddressView, port: number): string {
+  return `${view.name} · ${view.address}:${port}`
+}
+
+export function addressReasonText(t: T, reason: LanAddressReason): string {
+  return t(ADDRESS_REASON_KEYS[reason])
+}
 
 export function makeButton(
   parent: HTMLElement,
