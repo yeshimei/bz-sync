@@ -305,3 +305,218 @@ describe('hub HTTP healthz and admin vault creation', () => {
     expect((await fsp.readdir(h.dataDir)).sort()).toEqual(['hub.json', 'tmp', 'vaults'])
   })
 })
+
+describe('hub admin device register / revoke / status', () => {
+  it('registers a new device and rotates the token of an existing device', async () => {
+    const h = await freshHub()
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'dev-a' })
+    const oldToken = created.json.deviceToken as string
+
+    const reg = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-b', platform: 'mobile' },
+    })
+    expect(reg.status).toBe(200)
+    expect(reg.json).toEqual({ ok: true, deviceToken: expect.any(String) })
+    const tokenB = reg.json.deviceToken as string
+    expect(tokenB).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(tokenB).not.toBe(oldToken)
+
+    let vault = await readVault(h.dataDir, vaultId)
+    let devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(devices['dev-b']).toMatchObject({
+      deviceId: 'dev-b',
+      platform: 'mobile',
+      cursor: 0,
+      tokenHash: sha256hex(tokenB),
+    })
+    expect(devices['dev-a']!.tokenHash).toBe(sha256hex(oldToken))
+
+    // Re-register dev-a: new token hash replaces the old one.
+    const regA = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-a', platform: 'desktop' },
+    })
+    expect(regA.status).toBe(200)
+    const newTokenA = regA.json.deviceToken as string
+    expect(newTokenA).not.toBe(oldToken)
+    vault = await readVault(h.dataDir, vaultId)
+    devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(devices['dev-a']!.tokenHash).toBe(sha256hex(newTokenA))
+    expect(devices['dev-a']!.tokenHash).not.toBe(sha256hex(oldToken))
+    expect(JSON.stringify(vault)).not.toContain(newTokenA)
+
+    // Unknown vault → 404; malformed vaultId / body / path traversal → 400.
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/${newVaultId()}/devices`, {
+          admin: true,
+          body: { deviceId: 'x', platform: 'desktop' },
+        })
+      ).status,
+    ).toBe(404)
+    for (const bad of [
+      { deviceId: '', platform: 'desktop' },
+      { deviceId: 'a|b', platform: 'desktop' },
+      { deviceId: 'dev', platform: 'web' },
+      { deviceId: 'dev' },
+    ]) {
+      const res = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+        admin: true,
+        body: bad,
+      })
+      expect(res.status).toBe(400)
+      expect(res.json.error.code).toBe('bad-request')
+    }
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/not-a-vault/devices`, {
+          admin: true,
+          body: { deviceId: 'x', platform: 'desktop' },
+        })
+      ).status,
+    ).toBe(400)
+    const traversal = await call(
+      h,
+      'POST',
+      '/bz/v1/admin/vaults/..%2F..%2Fhub/devices',
+      { admin: true, body: { deviceId: 'x', platform: 'desktop' } },
+    )
+    expect(traversal.status).toBe(400)
+    expect(await fsp.readdir(path.join(h.dataDir, 'vaults'))).toEqual([vaultId])
+    // Admin auth is required.
+    const noAuth = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      body: { deviceId: 'x', platform: 'desktop' },
+    })
+    expect(noAuth.status).toBe(401)
+    expect(noAuth.json).toEqual({ ok: false, error: { code: 'unauthorized' } })
+  })
+
+  it('revokes idempotently, keeps other devices, and re-register clears revoked + resets cursor', async () => {
+    const h = await freshHub()
+    const vaultId = newVaultId()
+    await createVault(h, { vaultId, deviceId: 'dev-a' })
+    const regB = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-b', platform: 'mobile' },
+    })
+    expect(regB.status).toBe(200)
+    const tokenB = regB.json.deviceToken as string
+
+    const revoke = await call(
+      h,
+      'POST',
+      `/bz/v1/admin/vaults/${vaultId}/devices/dev-a/revoke`,
+      { admin: true },
+    )
+    expect(revoke.status).toBe(200)
+    expect(revoke.json).toEqual({ ok: true })
+    let vault = await readVault(h.dataDir, vaultId)
+    let devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(typeof devices['dev-a']!.revokedAt).toBe('number')
+    expect(devices['dev-b']!.revokedAt).toBeUndefined()
+
+    // Idempotent revoke keeps the original timestamp.
+    const firstRevokedAt = devices['dev-a']!.revokedAt
+    h.clock.advance(5_000)
+    const again = await call(
+      h,
+      'POST',
+      `/bz/v1/admin/vaults/${vaultId}/devices/dev-a/revoke`,
+      { admin: true },
+    )
+    expect(again.status).toBe(200)
+    expect(again.json).toEqual({ ok: true })
+    vault = await readVault(h.dataDir, vaultId)
+    devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(devices['dev-a']!.revokedAt).toBe(firstRevokedAt)
+
+    // Unknown device / unknown vault → 404; malformed path params → 400.
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/ghost/revoke`, {
+          admin: true,
+        })
+      ).status,
+    ).toBe(404)
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/${newVaultId()}/devices/dev-a/revoke`, {
+          admin: true,
+        })
+      ).status,
+    ).toBe(404)
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/bad%7Cid/revoke`, {
+          admin: true,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/dev-a/revoke`, {
+          token: tokenB,
+        })
+      ).status,
+    ).toBe(401)
+
+    // Re-registering a revoked device restores it with a fresh token, clears revokedAt and resets cursor.
+    const rereg = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-a', platform: 'mobile' },
+    })
+    expect(rereg.status).toBe(200)
+    vault = await readVault(h.dataDir, vaultId)
+    devices = vault.devices as Record<string, Record<string, unknown>>
+    expect(devices['dev-a']!.revokedAt).toBeUndefined()
+    expect(devices['dev-a']!.cursor).toBe(0)
+    expect(devices['dev-a']!.platform).toBe('mobile')
+    expect(devices['dev-a']!.tokenHash).toBe(sha256hex(rereg.json.deviceToken as string))
+
+    const status = await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.status).toBe(200)
+    const listed = status.json.devices as Array<Record<string, unknown>>
+    const a = listed.find((d) => d.deviceId === 'dev-a')!
+    expect(a.revoked).toBe(false)
+    expect(Object.keys(a).sort()).toEqual(['cursor', 'deviceId', 'lastSeenAt', 'revoked'])
+  })
+
+  it('returns the admin status shape with device list, bytes=0 and quota', async () => {
+    const h = await freshHub({ defaultQuotaBytes: 9_999 })
+    const vaultId = newVaultId()
+    await createVault(h, { vaultId, deviceId: 'zeta' })
+    h.clock.advance(1000)
+    await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'alpha', platform: 'mobile' },
+    })
+    h.clock.advance(1000)
+    const status = await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(status.status).toBe(200)
+    expect(status.json).toEqual({
+      ok: true,
+      seq: 0,
+      devices: [
+        { deviceId: 'zeta', cursor: 0, lastSeenAt: 1_800_000_000_000, revoked: false },
+        { deviceId: 'alpha', cursor: 0, lastSeenAt: 1_800_000_001_000, revoked: false },
+      ],
+      bytes: 0,
+      quota: 9_999,
+    })
+    expect(status.text).not.toContain(sha256hex('x'))
+
+    expect(
+      (await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`)).status,
+    ).toBe(401)
+    expect(
+      (
+        await call(h, 'GET', `/bz/v1/admin/vaults/${newVaultId()}/status`, { admin: true })
+      ).status,
+    ).toBe(404)
+    expect(
+      (await call(h, 'GET', '/bz/v1/admin/vaults/..%2F..%2Fhub/status', { admin: true })).status,
+    ).toBe(400)
+  })
+})

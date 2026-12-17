@@ -103,8 +103,9 @@ interface RouteDef {
 
 function pathPattern(parts: string[]): { pattern: RegExp; keys: string[] } {
   const keys: string[] = []
-  let source = '^'
+  let source = ''
   for (const part of parts) {
+    source += '/'
     if (part.startsWith(':')) {
       keys.push(part.slice(1))
       source += '([^/]+)'
@@ -112,7 +113,7 @@ function pathPattern(parts: string[]): { pattern: RegExp; keys: string[] } {
       source += part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     }
   }
-  return { pattern: new RegExp(`${source}$`), keys }
+  return { pattern: new RegExp(`^${source || '/'}$`), keys }
 }
 
 function route(method: string, template: string, parts: string[], handler: Handler): RouteDef {
@@ -289,9 +290,105 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  const requireAdmin = (req: IncomingMessage): void => {
+    const token = bearerToken(req)
+    if (!token || !store.verifyAdminToken(token)) throw new HttpError(401, 'unauthorized')
+  }
+
+  const registerDeviceHandler: Handler = async ({ req, params }) => {
+    requireAdmin(req)
+    const vaultId = params.vaultId ?? ''
+    assertVaultId(vaultId)
+    const body = await readJsonBody(req, maxBodyBytes)
+    const { deviceId, platform } = assertDeviceInput(body)
+    const deviceToken = generateToken()
+    const tokenHash = hashToken(deviceToken)
+    const at = now()
+    await store.mutateVault(vaultId, (draft) => {
+      maintainSecrets(draft, at)
+      const existing = draft.devices[deviceId]
+      if (existing) {
+        // 管理员强制再入网/恢复：旧 token 立即作废，清吊销，cursor 归零（保守的 GC 语义）。
+        existing.tokenHash = tokenHash
+        existing.platform = platform
+        delete existing.revokedAt
+        existing.cursor = 0
+        existing.lastSeenAt = at
+      } else {
+        draft.devices[deviceId] = newDeviceRecord(deviceId, platform, tokenHash, at)
+      }
+    })
+    return { status: 200, body: { ok: true, deviceToken }, vaultId, deviceId }
+  }
+
+  const revokeDeviceHandler: Handler = async ({ req, params }) => {
+    requireAdmin(req)
+    const vaultId = params.vaultId ?? ''
+    const deviceId = params.deviceId ?? ''
+    assertVaultId(vaultId)
+    if (!isValidDeviceId(deviceId)) throw new HttpError(400, 'bad-request', 'invalid deviceId')
+    const at = now()
+    await store.mutateVault(vaultId, (draft) => {
+      maintainSecrets(draft, at)
+      const device = draft.devices[deviceId]
+      if (!device) throw new HttpError(404, 'not-found', 'device not found')
+      // 幂等：已吊销保留原 revokedAt。
+      if (device.revokedAt === undefined) device.revokedAt = at
+    })
+    return { status: 200, body: { ok: true }, vaultId, deviceId }
+  }
+
+  const vaultStatusHandler: Handler = async ({ req, params }) => {
+    requireAdmin(req)
+    const vaultId = params.vaultId ?? ''
+    assertVaultId(vaultId)
+    const at = now()
+    const snapshot = await store.mutateVault(vaultId, (draft) => {
+      maintainSecrets(draft, at)
+      return structuredClone(draft)
+    })
+    const devices = Object.values(snapshot.devices)
+      .sort((a, b) => a.createdAt - b.createdAt || a.deviceId.localeCompare(b.deviceId))
+      .map((d) => ({
+        deviceId: d.deviceId,
+        cursor: d.cursor,
+        lastSeenAt: d.lastSeenAt,
+        revoked: d.revokedAt !== undefined,
+      }))
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        seq: snapshot.seq,
+        devices,
+        bytes: 0,
+        quota: snapshot.quotaBytes,
+      },
+      vaultId,
+    }
+  }
+
   const routes: RouteDef[] = [
-    route('GET', 'GET /bz/v1/healthz', ['/bz/v1/healthz'], healthz),
-    route('POST', 'POST /bz/v1/admin/vaults', ['/bz/v1/admin/vaults'], createVaultHandler),
+    route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
+    route('POST', 'POST /bz/v1/admin/vaults', ['bz', 'v1', 'admin', 'vaults'], createVaultHandler),
+    route(
+      'POST',
+      'POST /bz/v1/admin/vaults/:id/devices',
+      ['bz', 'v1', 'admin', 'vaults', ':vaultId', 'devices'],
+      registerDeviceHandler,
+    ),
+    route(
+      'POST',
+      'POST /bz/v1/admin/vaults/:id/devices/:deviceId/revoke',
+      ['bz', 'v1', 'admin', 'vaults', ':vaultId', 'devices', ':deviceId', 'revoke'],
+      revokeDeviceHandler,
+    ),
+    route(
+      'GET',
+      'GET /bz/v1/admin/vaults/:id/status',
+      ['bz', 'v1', 'admin', 'vaults', ':vaultId', 'status'],
+      vaultStatusHandler,
+    ),
   ]
 
   function maintainSecrets(vault: VaultRecord, at: number): void {
