@@ -531,7 +531,19 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
       }
       throw new SyncHttpError(code, 429)
     }
-    if (res.status !== 200) throw new SyncHttpError(`http-${res.status}`, res.status)
+    if (res.status !== 200) {
+      // 5xx 服务端未捕获错误体是明文 {error}（apply/写盘等数据面失败）；保留原码，区别于连接失败
+      let code = `http-${res.status}`
+      if (res.status >= 500) {
+        try {
+          const parsed = JSON.parse(res.text) as { error?: unknown }
+          if (typeof parsed.error === 'string' && parsed.error.trim()) code = parsed.error.trim()
+        } catch {
+          /* 代理/网关的非 JSON 5xx 仍按 HTTP 状态归类 */
+        }
+      }
+      throw new SyncHttpError(code, res.status)
+    }
     const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
     if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error', res.status, parsed)
     return parsed as T

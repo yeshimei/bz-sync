@@ -1,5 +1,5 @@
 /** UI 公共小件：按钮、卡片、时间格式。 */
-import type { DiagnosisCode, PeerConnectionState } from '../core/diagnosis'
+import { normalizeErrorCode, type DiagnosisCode, type PeerConnectionState } from '../core/diagnosis'
 import type { I18nKey } from '../i18n/strings'
 import type { LanAddressReason, LanAddressView } from '../platform/lan-address'
 
@@ -42,6 +42,13 @@ const DIAGNOSIS_KEYS: Record<string, I18nKey> = {
 export function diagnosisText(t: T, code: DiagnosisCode): string {
   if (code.startsWith('http-')) return t('diag.code.http', { status: code.slice(5) })
   return t(DIAGNOSIS_KEYS[code] ?? 'diag.code.unknown')
+}
+
+/** 同步失败原始码 → 文案：锁忙用独立「另一场同步正在进行」，其余沿用诊断分类。 */
+export function syncErrorReason(t: T, raw: string): string {
+  const code = raw.trim()
+  if (code === 'busy' || code === 'peer-busy') return t('center.busy')
+  return diagnosisText(t, normalizeErrorCode(code))
 }
 
 export function peerStateText(t: T, state: PeerConnectionState): string {
