@@ -4,6 +4,27 @@ import { connectionSignature, defaultSettings, normalizeSettings } from '../src/
 import type { Settings } from '../src/core/types'
 
 describe('settings peer diagnostics', () => {
+  it('重载后 encryption-failed 分类不降级成 unknown，仍按加密失败提示', () => {
+    const settings = normalizeSettings({
+      peers: [
+        {
+          id: 'a',
+          name: 'A',
+          address: '192.168.1.2:8747',
+          token: 't',
+          platform: 'desktop',
+          hasServer: true,
+          lastFailure: { code: 'encryption-failed', at: 111 },
+        },
+      ],
+    })
+    expect(settings.peers[0]?.lastFailure).toEqual({ code: 'encryption-failed', at: 111 })
+    expect(normalizeSettings({ peers: settings.peers }).peers[0]?.lastFailure).toEqual({
+      code: 'encryption-failed',
+      at: 111,
+    })
+  })
+
   it('重载后保留每台设备的上次失败分类与时间、上次成功时间', () => {
     const settings = normalizeSettings({
       peers: [

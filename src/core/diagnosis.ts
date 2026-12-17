@@ -88,9 +88,11 @@ const CODE_MAP: Record<string, DiagnosisCode> = {
   'token-invalid': 'unauthorized',
   'bad-envelope': 'encryption-failed',
   'encryption-mismatch': 'encryption-failed',
+  'encryption-failed': 'encryption-failed',
   'decrypt-failed': 'encryption-failed',
   'crypto-failed': 'encryption-failed',
   'address-invalid': 'address-invalid',
+  unknown: 'unknown',
 }
 
 /** 任何错误对象/字符串 → 有限分类码；不把原始错误文本当分类返回。 */
