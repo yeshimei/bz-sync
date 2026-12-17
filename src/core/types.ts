@@ -80,6 +80,10 @@ export interface PeerConfig {
   lastFailure?: { code: DiagnosisCode; at: number }
   /** 上次连接测试或同步成功的时间；失败不会覆盖它 */
   lastSuccessAt?: number
+  /** 上次验证可用的 host:port；同步/测试连接成功才刷新，旧配置从 address 迁移 */
+  lastGoodAddress?: string
+  /** 最近一次 UDP 发现且 deviceId 匹配的 host:port；只作候补，绝不直接当当前地址 */
+  lastDiscoveredAddress?: string
 }
 
 export interface Settings {
