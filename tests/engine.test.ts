@@ -4298,3 +4298,55 @@ describe('S7 review response M2 retry classification', () => {
     expect(auth.retry?.stopped).toBe(true)
   })
 })
+
+describe('S8 review-2 R2: gcBlobs never deletes blobs when version index flush fails', () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const enc = (value: string) => new TextEncoder().encode(value)
+  it('first index flush failure keeps expired blob; retry flush succeeds then GC deletes it', async () => {
+    class FailingIndexWritePort extends MemoryPort {
+      failRemaining = 0
+      override async write(path: string, data: Uint8Array): Promise<void> {
+        if (this.failRemaining > 0 && path.includes('versions/index.json.tmp-')) {
+          this.failRemaining -= 1
+          throw new Error('disk full')
+        }
+        return await super.write(path, data)
+      }
+    }
+    const clock = new ManualClock(100 * DAY)
+    const port = new FailingIndexWritePort()
+    const w = new Node('device-b', {}, {
+      port,
+      clock,
+      createWsClient: () => transportFrom({ lock: async () => false }),
+    })
+    try {
+      await w.init()
+      w.addPeer({ id: 'peer-1', name: 'Phone', address: '127.0.0.1:9901', token: 'shared-token', platform: 'desktop', hasServer: true, transport: 'ws' })
+      const expired = enc('expired-blob')
+      await w.engine.blobs.put('expired-hash', expired)
+      w.settings.versionRetentionDays = 0
+      await w.engine.versions.record({
+        path: 'notes/a.md', hash: 'expired-hash', size: expired.length, mtime: 1,
+        at: clock.time - 40 * DAY, source: 'pull', batchId: 'old',
+      })
+      w.settings.versionRetentionDays = 30
+      port.failRemaining = 1
+      // flush 失败：gcBlobs 必须跳过 blob GC（不抛未处理 rejection），过期 blob 仍在
+      await w.engine.gcBlobs()
+      expect(await w.engine.blobs.has('expired-hash')).toBe(true)
+      expect(w.engine.versions.hashes()).toEqual([])
+      // 磁盘失败恢复后 flush 重试成功：磁盘索引干净，再 GC 才删除 blob
+      await w.engine.versions.flush()
+      expect(await w.engine.deps.store.readJson('versions/index.json', null)).toEqual({})
+      await w.engine.gcBlobs()
+      expect(await w.engine.blobs.has('expired-hash')).toBe(false)
+      // retention=0 重新加载也不复活已过期条目
+      w.settings.versionRetentionDays = 0
+      await w.engine.versions.load()
+      expect(w.engine.fileVersions('notes/a.md')).toEqual([])
+    } finally {
+      w.engine.dispose()
+    }
+  })
+})

@@ -621,7 +621,12 @@ export class VersionStore {
   private readonly maxBytes: number
   private readonly retentionDays: number | (() => number)
   private readonly nowFn: () => number
-  private persistPromise: Promise<void> | null = null
+  private readonly log: (message: string) => void
+  /** 所有 versions/index.json 写入共用串行尾；每个任务轮到执行时才取当前索引快照。 */
+  private writeTail: Promise<void> = Promise.resolve()
+  private dirty = false
+  private revision = 0
+  private backgroundScheduled = false
 
   constructor(
     store: PluginStore,
@@ -629,12 +634,14 @@ export class VersionStore {
     maxBytes = 100 * 1024 * 1024,
     retentionDays: number | (() => number) = 30,
     nowFn: () => number = () => Date.now(),
+    log: (message: string) => void = () => undefined,
   ) {
     this.store = store
     this.perPath = perPath
     this.maxBytes = maxBytes
     this.retentionDays = retentionDays
     this.nowFn = nowFn
+    this.log = log
   }
 
   private retentionMs(): number {
@@ -658,6 +665,43 @@ export class VersionStore {
       }
     }
     return changed
+  }
+
+  private markDirty(): void {
+    this.revision += 1
+    this.dirty = true
+  }
+
+  private persistErrorCode(error: unknown): string {
+    if (error && typeof error === 'object') {
+      const code = (error as { code?: unknown }).code
+      if (typeof code === 'string' && code) return code
+      if (error instanceof Error && error.name) return error.name
+    }
+    return 'unknown'
+  }
+
+  /**
+   * 入队一次索引写入：轮到该任务执行时才序列化当前索引（深拷贝），写失败保留 dirty 并记录错误摘要，向上抛错。
+   * 串行队列保证旧裁剪快照绝不会晚到覆盖 record/removePath 的新索引。
+   */
+  private enqueuePersist(): Promise<void> {
+    const run = this.writeTail.then(async () => {
+      if (!this.dirty) return
+      const targetRevision = this.revision
+      const snapshot = JSON.parse(JSON.stringify(this.index)) as Record<string, VersionEntry[]>
+      try {
+        await this.store.writeJsonAtomic('versions/index.json', snapshot)
+      } catch (error) {
+        this.dirty = true
+        this.log(`version index persist failed (${this.persistErrorCode(error)})`)
+        throw error
+      }
+      if (this.revision === targetRevision) this.dirty = false
+    })
+    // 队列本身永远不保持 rejected，避免后续写入被一次失败卡死；调用方仍收到本次 run 的拒绝。
+    this.writeTail = run.then(() => undefined, () => undefined)
+    return run
   }
 
   async load(): Promise<void> {
@@ -706,30 +750,43 @@ export class VersionStore {
     this.index = sanitized
     this.loaded = true
     const pruned = this.pruneExpired(this.nowFn())
-    if (changed || pruned) await this.store.writeJsonAtomic('versions/index.json', this.index)
+    if (changed || pruned) {
+      this.markDirty()
+      await this.enqueuePersist()
+    }
   }
 
-  /** 读路径裁剪后异步落盘；flush() 供 GC/维护显式等待，避免 GC 删 blob 后磁盘索引复活。 */
+  /** 读路径裁剪后异步入队落盘；失败保留 dirty 并记摘要，flush() 重试。 */
   private schedulePersist(): void {
-    if (this.persistPromise) return
-    this.persistPromise = Promise.resolve()
-      .then(() => this.store.writeJsonAtomic('versions/index.json', this.index))
-      .catch(() => undefined)
-      .finally(() => {
-        this.persistPromise = null
-      })
+    if (!this.dirty || this.backgroundScheduled) return
+    this.backgroundScheduled = true
+    const run = this.enqueuePersist()
+    void run.then(
+      () => {
+        this.backgroundScheduled = false
+      },
+      () => {
+        this.backgroundScheduled = false
+      },
+    )
   }
 
-  /** 显式裁剪并按需落盘；GC 删除 blob 前必须 await，保证 hashes 与磁盘索引一致。 */
+  /** 显式裁剪并按需落盘；若有 dirty（含后台写失败）必须重试，仍失败则向上抛错。GC 删除 blob 前必须 await。 */
   async flush(): Promise<void> {
     await this.load()
-    const changed = this.pruneExpired(this.nowFn())
-    if (changed) await this.store.writeJsonAtomic('versions/index.json', this.index)
-    if (this.persistPromise) await this.persistPromise
+    if (this.pruneExpired(this.nowFn())) this.markDirty()
+    if (!this.dirty) {
+      await this.writeTail
+      if (!this.dirty) return
+    }
+    while (this.dirty) await this.enqueuePersist()
   }
 
   list(path?: string): VersionEntry[] {
-    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
+    if (this.pruneExpired(this.nowFn())) {
+      this.markDirty()
+      this.schedulePersist()
+    }
     if (path) return [...(this.index[path] ?? [])].sort((a, b) => b.at - a.at)
     return Object.values(this.index)
       .flat()
@@ -739,13 +796,16 @@ export class VersionStore {
   async record(entry: VersionEntry): Promise<void> {
     await this.load()
     const now = this.nowFn()
-    const pruned = this.pruneExpired(now)
+    if (this.pruneExpired(now)) this.markDirty()
     const clean = sanitizeVersionEntry(entry, entry.path, now)
-    if (!clean) return
+    if (!clean) {
+      if (this.dirty) await this.enqueuePersist()
+      return
+    }
     const keyPath = clean.path
     const items = this.index[keyPath] ?? []
     if (items.length > 0 && items[items.length - 1]!.hash === clean.hash && clean.source !== 'delete') {
-      if (pruned) await this.store.writeJsonAtomic('versions/index.json', this.index)
+      if (this.dirty) await this.enqueuePersist()
       return
     }
     items.push(clean)
@@ -753,7 +813,8 @@ export class VersionStore {
     this.index[keyPath] = items
     this.pruneExpired(now)
     this.enforceQuota()
-    await this.store.writeJsonAtomic('versions/index.json', this.index)
+    this.markDirty()
+    await this.enqueuePersist()
   }
 
   private enforceQuota(): void {
@@ -794,12 +855,16 @@ export class VersionStore {
     await this.load()
     if (!this.index[path]) return
     delete this.index[path]
-    await this.store.writeJsonAtomic('versions/index.json', this.index)
+    this.markDirty()
+    await this.enqueuePersist()
   }
 
   /** 版本占用概览（数量 + 字节；按当前保留策略统计）。 */
   usage(): { count: number; bytes: number } {
-    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
+    if (this.pruneExpired(this.nowFn())) {
+      this.markDirty()
+      this.schedulePersist()
+    }
     let count = 0
     let bytes = 0
     for (const items of Object.values(this.index)) {
@@ -813,7 +878,10 @@ export class VersionStore {
 
   /** 版本内容也要进 blob gc 的保留集，否则重启后被清掉。 */
   hashes(): string[] {
-    if (this.pruneExpired(this.nowFn())) this.schedulePersist()
+    if (this.pruneExpired(this.nowFn())) {
+      this.markDirty()
+      this.schedulePersist()
+    }
     const out: string[] = []
     for (const items of Object.values(this.index)) {
       for (const item of items) out.push(item.hash)
