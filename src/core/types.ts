@@ -1,4 +1,5 @@
 /** 同步的公共类型：文件清单、设备基线、冲突、台账、设置。 */
+import type { DiagnosisCode } from './diagnosis'
 
 export type Platform = 'desktop' | 'mobile'
 
@@ -75,6 +76,10 @@ export interface PeerConfig {
   transport?: TransportKind
   lastSyncAt?: number
   lastSeenAt?: number
+  /** 上次连接失败：分类码 + 时间；成功不会清掉它（与上次成功时间互不覆盖） */
+  lastFailure?: { code: DiagnosisCode; at: number }
+  /** 上次连接测试或同步成功的时间；失败不会覆盖它 */
+  lastSuccessAt?: number
 }
 
 export interface Settings {

@@ -1,5 +1,5 @@
 /** UI 公共小件：按钮、卡片、时间格式。 */
-import type { DiagnosisCode } from '../core/diagnosis'
+import type { DiagnosisCode, PeerConnectionState } from '../core/diagnosis'
 import type { I18nKey } from '../i18n/strings'
 import type { LanAddressReason, LanAddressView } from '../platform/lan-address'
 
@@ -42,6 +42,17 @@ const DIAGNOSIS_KEYS: Record<string, I18nKey> = {
 export function diagnosisText(t: T, code: DiagnosisCode): string {
   if (code.startsWith('http-')) return t('diag.code.http', { status: code.slice(5) })
   return t(DIAGNOSIS_KEYS[code] ?? 'diag.code.unknown')
+}
+
+export function peerStateText(t: T, state: PeerConnectionState): string {
+  if (state === 'syncing') return t('center.state.syncing')
+  if (state === 'failed') return t('center.state.failed')
+  if (state === 'ok') return t('center.state.ok')
+  return t('center.state.never')
+}
+
+export function platformLabel(t: T, platform: string | undefined): string {
+  return t(platform === 'mobile' ? 'platform.mobile' : 'platform.desktop')
 }
 
 export function makeButton(

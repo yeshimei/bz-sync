@@ -3,14 +3,25 @@ import { Modal, Setting } from 'obsidian'
 
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
-import { classifyFailure, normalizeAddress } from '../core/diagnosis'
+import { classifyFailure, normalizeAddress, peerConnectionState, type Diagnosis } from '../core/diagnosis'
 import type { PeerConfig } from '../core/types'
-import { diagnosisText, dot, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
+import {
+  diagnosisText,
+  dot,
+  formatLanAddress,
+  formatRelative,
+  makeButton,
+  makeCard,
+  peerStateText,
+  platformLabel,
+} from './common'
 import type { SyncHost } from './host'
 
 export class SyncCenterModal extends Modal {
   private host: SyncHost
   private timer: number | null = null
+  private testing = new Set<string>()
+  private results = new Map<string, Diagnosis>()
 
   constructor(host: SyncHost) {
     super(host.app)
@@ -69,25 +80,72 @@ export class SyncCenterModal extends Modal {
     for (const peer of this.host.settings.peers) {
       const row = makeCard(peersBox, 'bz-sync-peer-row')
       const left = row.createDiv('bz-sync-peer-main')
+      const syncing = Boolean(status.peers.find((p) => p.peer.id === peer.id)?.syncing)
+      const state = peerConnectionState(peer, syncing)
       const nameRow = left.createDiv('bz-sync-peer-name')
-      dot(nameRow, status.peers.find((p) => p.peer.id === peer.id)?.syncing ? 'busy' : 'on')
+      dot(nameRow, state === 'failed' ? 'warn' : state === 'syncing' ? 'busy' : state === 'ok' ? 'on' : 'off')
       nameRow.createSpan({ text: peer.name })
+      nameRow.createSpan({
+        text: peerStateText(t, state),
+        cls: state === 'failed' ? 'bz-sync-tag bz-sync-tag-warn' : 'bz-sync-tag',
+      })
       if (peer.hasServer) nameRow.createSpan({ text: t('settings.peers.thisServer'), cls: 'bz-sync-tag' })
       if (peer.address) {
         left.createDiv({ text: peer.address, cls: 'bz-sync-muted bz-sync-mono' })
       }
       left.createDiv({
-        text: peer.lastSyncAt ? t('center.lastSync', { t: formatRelative(peer.lastSyncAt, t) }) : t('center.never'),
+        text: peer.lastSuccessAt
+          ? t('center.lastSuccess', { t: formatRelative(peer.lastSuccessAt, t) })
+          : t('center.never'),
         cls: 'bz-sync-muted',
       })
+      if (peer.lastFailure) {
+        left.createDiv({
+          text: t('center.lastFailure', {
+            e: diagnosisText(t, peer.lastFailure.code),
+            t: formatRelative(peer.lastFailure.at, t),
+          }),
+          cls: 'bz-sync-error',
+        })
+      }
+      const shown = this.results.get(peer.id)
+      if (shown) {
+        left.createDiv({
+          text: shown.ok
+            ? t('center.testOk', { name: shown.deviceName || peer.name, platform: platformLabel(t, shown.platform) })
+            : t('center.testFailed', { e: diagnosisText(t, shown.code) }),
+          cls: shown.ok ? 'bz-sync-ok' : 'bz-sync-error',
+        })
+      }
       const right = row.createDiv('bz-sync-peer-actions')
-      const syncing = status.peers.find((p) => p.peer.id === peer.id)?.syncing
+      const testing = this.testing.has(peer.id)
+      if (peer.address) {
+        const testBtn = makeButton(right, testing ? t('center.testing') : t('center.testConnection'), () => {
+          if (this.testing.has(peer.id)) return
+          this.testing.add(peer.id)
+          this.results.delete(peer.id)
+          this.render()
+          void this.host
+            .testPeer(peer.id)
+            .then((result) => {
+              this.results.set(peer.id, result)
+            })
+            .catch(() => {
+              /* 宿主已提示失败，界面保留上次持久化结果 */
+            })
+            .finally(() => {
+              this.testing.delete(peer.id)
+              if (this.timer !== null) this.render()
+            })
+        }, 'bz-sync-btn bz-sync-btn-ghost')
+        testBtn.disabled = testing
+      }
       if (peer.hasServer) {
         const syncBtn = makeButton(right, syncing ? t('center.syncing') : t('center.syncNow'), () => {
           if (!syncing) void this.host.syncPeer(peer.id)
         }, 'bz-sync-btn bz-sync-btn-ghost')
-        syncBtn.disabled = Boolean(syncing)
-      } else {
+        syncBtn.disabled = syncing
+      } else if (!peer.address) {
         right.createSpan({ text: t('center.waitingPeer'), cls: 'bz-sync-muted' })
       }
     }

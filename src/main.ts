@@ -19,7 +19,10 @@ import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
+import { peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import { testPeerConnection } from './platform/diagnose'
+import { diagnosisText } from './ui/common'
 import { allLanAddresses, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
 import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
@@ -91,16 +94,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       state: this.state,
       saveState: () => this.saveState(),
       saveSettings: () => this.saveSettings(),
-      http: async (req) => {
-        const res = await requestUrl({
-          url: req.url,
-          method: 'POST',
-          headers: req.headers,
-          body: req.body,
-          throw: false,
-        })
-        return { status: res.status, text: res.text }
-      },
+      http: (req) => this.httpPost(req),
       isMobile: this.isMobile,
       platform: this.isMobile ? 'mobile' : 'desktop',
       deviceName: () => this.settings.deviceName,
@@ -185,18 +179,22 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.statusBarEl.removeClass('mod-error')
       return
     }
+    // 状态栏只汇总：任一设备最新一次是失败就显示异常样式，不列设备细节
+    const failing = status.peers.some((item) => peerConnectionState(item.peer, item.syncing) === 'failed')
     if (status.conflicts > 0) {
       this.statusBarEl.setText(t('app.status.conflicts', { n: status.conflicts }))
       this.statusBarEl.addClass('bz-sync-has-conflicts')
     } else {
       this.statusBarEl.removeClass('bz-sync-has-conflicts')
-      if (!this.settings.serverEnabled && this.settings.peers.length === 0) {
+      if (failing) {
+        this.statusBarEl.setText(t('app.status.error'))
+      } else if (!this.settings.serverEnabled && this.settings.peers.length === 0) {
         this.statusBarEl.setText(t('app.status.off'))
       } else {
         this.statusBarEl.setText(t('app.status.ready'))
       }
     }
-    this.statusBarEl.toggleClass('mod-error', Boolean(status.lastError))
+    this.statusBarEl.toggleClass('mod-error', Boolean(status.lastError) || failing)
   }
 
   private setupStatusBar(): void {
@@ -324,6 +322,34 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.t('toast.syncFailed', { e: code })
   }
 
+  /** 每设备「测试连接」：hello + 带令牌 ping，按设备持久化结果，不碰同步基线。 */
+  async testPeer(id: string): Promise<Diagnosis> {
+    const peer = this.settings.peers.find((item) => item.id === id)
+    if (!peer) return { ok: false, code: 'unknown', at: Date.now() }
+    const result = await testPeerConnection({
+      address: peer.address,
+      http: (req) => this.httpPost(req),
+      token: peer.token,
+      deviceId: this.state.deviceId,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      encryption: this.settings.encryption,
+      expectedDeviceId: peer.id,
+      now: () => Date.now(),
+    })
+    recordPeerDiagnosis(peer, result)
+    await this.saveSettings()
+    const message = result.ok
+      ? this.t('center.testOk', {
+          name: result.deviceName || peer.name,
+          platform: this.t(result.platform === 'mobile' ? 'platform.mobile' : 'platform.desktop'),
+        })
+      : this.t('center.testFailed', { e: diagnosisText(this.t, result.code) })
+    this.notify(message, result.ok ? 4000 : 7000)
+    this.updateStatus()
+    return result
+  }
+
   async addPeer(peer: PeerConfig): Promise<void> {
     this.settings.peers = [...this.settings.peers.filter((item) => item.id !== peer.id), peer]
     this.engine.resetPeerBase(peer.id)
@@ -377,6 +403,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   addresses(): string[] {
     const port = this.server?.port ?? this.settings.port
     return usableLanAddresses(this.networkInterfaces()).map((entry) => `${entry.address}:${port}`)
+  }
+
+  private async httpPost(req: { url: string; method: 'POST'; headers: Record<string, string>; body: string }): Promise<{ status: number; text: string }> {
+    const res = await requestUrl({
+      url: req.url,
+      method: 'POST',
+      headers: req.headers,
+      body: req.body,
+      throw: false,
+    })
+    return { status: res.status, text: res.text }
   }
 
   private cleanVaultPath(path: string): string {
@@ -485,16 +522,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
           platform,
           encryption: this.settings.encryption,
           expectedDeviceId: payload.deviceId,
-          http: async (req) => {
-            const res = await requestUrl({
-              url: req.url,
-              method: 'POST',
-              headers: req.headers,
-              body: req.body,
-              throw: false,
-            })
-            return { status: res.status, text: res.text }
-          },
+          http: (req) => this.httpPost(req),
         })
         transport = 'http'
       } catch (error) {

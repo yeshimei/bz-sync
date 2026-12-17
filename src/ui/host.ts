@@ -1,6 +1,7 @@
 /** UI 对主插件的最小依赖面：模态框和设置页都只认这个接口。 */
 import type { App } from 'obsidian'
 
+import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
 import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
 import type { DiscoveredPeer } from '../platform/discovery'
@@ -29,6 +30,8 @@ export interface SyncHost {
   addPeer(peer: PeerConfig): Promise<void>
   removePeer(id: string): Promise<void>
   syncPeer(id: string): Promise<void>
+  /** 测试已配对设备的连接并持久化成功/失败记录 */
+  testPeer(id: string): Promise<Diagnosis>
   syncAll(): Promise<void>
   rescan(): Promise<void>
   cleanResolved(): Promise<void>

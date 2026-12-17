@@ -1,5 +1,6 @@
 /** 设置默认值与归一：坏值不炸插件，全部落回安全默认。 */
 import { randomHex } from './crypto'
+import { normalizeErrorCode } from './diagnosis'
 import type { PeerConfig, Platform, Settings } from './types'
 
 export const DEFAULT_PORT = 8747
@@ -35,6 +36,12 @@ function normalizePeer(raw: unknown): PeerConfig | null {
   const peer = raw as Partial<PeerConfig>
   if (!peer.id || !peer.token) return null
   const platform: Platform = peer.platform === 'mobile' ? 'mobile' : 'desktop'
+  let lastFailure: PeerConfig['lastFailure']
+  if (peer.lastFailure && typeof peer.lastFailure === 'object') {
+    const code = typeof peer.lastFailure.code === 'string' ? normalizeErrorCode(peer.lastFailure.code) : 'unknown'
+    const at = typeof peer.lastFailure.at === 'number' && Number.isFinite(peer.lastFailure.at) ? peer.lastFailure.at : null
+    if (at !== null) lastFailure = { code: code === 'ok' ? 'unknown' : code, at }
+  }
   return {
     id: String(peer.id),
     name: String(peer.name || peer.address || '设备'),
@@ -46,6 +53,9 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     transport: peer.transport === 'ws' ? 'ws' : 'http',
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
+    lastFailure,
+    lastSuccessAt:
+      typeof peer.lastSuccessAt === 'number' && Number.isFinite(peer.lastSuccessAt) ? peer.lastSuccessAt : undefined,
   }
 }
 
