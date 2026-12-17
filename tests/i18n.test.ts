@@ -86,4 +86,15 @@ describe('i18n packs', () => {
     expect(zh['center.restoreCenter']).toBe('恢复中心')
     expect(en['center.restoreCenter']).toBe('Restore center')
   })
+
+  it('S6 review R3/R9 删除批次 stale/gone/working/failed 中英同键', () => {
+    expect(zh['center.deleteBatch.stale']).toContain('已失效')
+    expect(en['center.deleteBatch.stale']).toContain('stale')
+    expect(zh['center.deleteBatch.gone']).toContain('不存在')
+    expect(en['center.deleteBatch.gone']).toContain('no longer exists')
+    expect(zh['center.deleteBatch.working']).toBe('处理中…')
+    expect(en['center.deleteBatch.working']).toBe('Working…')
+    expect(zh['center.deleteBatch.failed']).toContain('{e}')
+    expect(en['center.deleteBatch.failed']).toContain('{e}')
+  })
 })

@@ -173,6 +173,10 @@ export const zh = {
 
   'center.title': '同步中心',
   'center.restoreCenter': '恢复中心',
+  'center.deleteBatch.stale': '这个删除批次已失效或被处理，已刷新列表',
+  'center.deleteBatch.gone': '这个删除批次已不存在',
+  'center.deleteBatch.working': '处理中…',
+  'center.deleteBatch.failed': '操作失败：{e}',
   'center.thisDevice': '这台设备',
   'center.serverOn': '服务已开启',
   'center.serverOff': '仅客户端',
@@ -517,6 +521,10 @@ export const en: Record<I18nKey, string> = {
 
   'center.title': 'Sync center',
   'center.restoreCenter': 'Restore center',
+  'center.deleteBatch.stale': 'This deletion batch is stale or already handled; the list was refreshed',
+  'center.deleteBatch.gone': 'This deletion batch no longer exists',
+  'center.deleteBatch.working': 'Working…',
+  'center.deleteBatch.failed': 'Action failed: {e}',
   'center.thisDevice': 'This device',
   'center.serverOn': 'Server on',
   'center.serverOff': 'Client only',
