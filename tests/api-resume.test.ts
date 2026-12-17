@@ -4,6 +4,7 @@ import { sha256 } from '../src/core/hash'
 import { toBase64 } from '../src/core/bytes'
 import type { Manifest } from '../src/core/types'
 import { handleApiRequest, PENDING_TTL_MS, sweepApiState, type ApiContext, type ApiDeps } from '../src/platform/api'
+import { SyncLock } from '../src/platform/sync-lock'
 import { MemoryPort } from './helpers/memory-port'
 
 const emptyManifest: Manifest = {
@@ -19,7 +20,10 @@ const emptyManifest: Manifest = {
 }
 
 function depsOf(port: MemoryPort): ApiDeps {
+  const syncLock = new SyncLock()
+  syncLock.acquire('phone')
   return {
+    syncLock,
     deviceId: 'server',
     deviceName: () => 'server',
     platform: 'desktop',

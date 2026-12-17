@@ -99,6 +99,7 @@ describe('sync server + client', () => {
       expect(new TextDecoder().decode(downloaded)).toBe('# hello')
 
       const payload = new TextEncoder().encode('from phone')
+      await expect(client.lock()).resolves.toBe(true)
       await client.putFile('notes/b.md', payload)
       expect(port.text('notes/b.md')).toBe('from phone')
 
@@ -110,6 +111,7 @@ describe('sync server + client', () => {
       })
       expect(committed).toHaveLength(1)
       expect(committed[0]!.files['notes/b.md']).toBe(sha256(payload))
+      await expect(client.unlock()).resolves.toBeUndefined()
 
       // 错误令牌被拒
       const bad = new PeerClient({

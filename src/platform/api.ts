@@ -41,6 +41,7 @@ export interface ApiDeps {
     acquire(peerId: string): boolean
     touch(peerId: string): void
     release(peerId: string): void
+    current(): string | null
   }
   /** 请求 nonce/时间戳去重；不传时不检查（测试/独立使用） */
   checkReplay?(peerId: string, nonce: string, timestamp: number): boolean
@@ -65,7 +66,43 @@ export interface ApiContext {
 
 export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 export const PENDING_TTL_MS = 10 * 60_000
-export const LOCK_TTL_MS = 60_000
+export const LOCK_TTL_MS = 2 * 60_000
+
+const WRITE_OPS = new Set<ApiRequest['op']>(['file-put', 'file-del', 'data-put', 'commit'])
+
+function isBusyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const value = error as { code?: unknown; message?: unknown }
+  return value.code === 'busy' || value.message === 'busy'
+}
+
+/** 没有注入全局 SyncLock 时的兜底：ctx.locks 也保持“同一时刻只有一个 owner”。 */
+function fallbackOwner(ctx: ApiContext, now: number): string | null {
+  let owner: string | null = null
+  for (const [peerId, at] of [...ctx.locks]) {
+    if (now - at >= LOCK_TTL_MS) {
+      ctx.locks.delete(peerId)
+      continue
+    }
+    if (owner === null) owner = peerId
+  }
+  return owner
+}
+
+function touchLock(deps: ApiDeps, ctx: ApiContext): void {
+  if (deps.syncLock) {
+    deps.syncLock.touch(ctx.peerId)
+    return
+  }
+  const now = Date.now()
+  const at = ctx.locks.get(ctx.peerId)
+  if (at !== undefined && now - at < LOCK_TTL_MS) ctx.locks.set(ctx.peerId, now)
+}
+
+function ownsWriteLock(deps: ApiDeps, ctx: ApiContext): boolean {
+  if (deps.syncLock) return deps.syncLock.current() === ctx.peerId
+  return fallbackOwner(ctx, Date.now()) === ctx.peerId
+}
 
 /**
  * 处理一条已鉴权的请求。返回的 payload 由传输层按需加密后发出。
@@ -76,7 +113,18 @@ export async function handleApiRequest(
   ctx: ApiContext,
   body: ApiRequest,
 ): Promise<unknown> {
-  deps.syncLock?.touch(ctx.peerId)
+  touchLock(deps, ctx)
+  // 写 op 必须先持有全局同步锁；只读 op 不受锁限制
+  if (WRITE_OPS.has(body.op) && !ownsWriteLock(deps, ctx)) return { ok: false, error: 'busy' }
+  const runWrite = async (work: () => Promise<void>): Promise<{ ok: true } | { ok: false; error: 'busy' }> => {
+    try {
+      await work()
+      return { ok: true }
+    } catch (error) {
+      if (isBusyError(error)) return { ok: false, error: 'busy' }
+      throw error
+    }
+  }
   switch (body.op) {
     case 'ping':
       return { ok: true, deviceId: deps.deviceId, at: Date.now() }
@@ -164,39 +212,41 @@ export async function handleApiRequest(
         ctx.pending.delete(uploadKey)
         const actual = sha256(all)
         if (actual !== upload.hash) return { ok: false, error: 'hash-mismatch' }
-        await deps.writeFile(body.path, all)
+        const wrote = await runWrite(() => deps.writeFile(body.path, all))
+        if (!wrote.ok) return wrote
         return { ok: true, complete: true, hash: actual }
       }
       return { ok: true, complete: false, received: upload.received }
     }
 
     case 'file-del':
-      await deps.deleteFile(body.path)
-      return { ok: true }
+      return await runWrite(() => deps.deleteFile(body.path))
 
     case 'data-get':
       return { ok: true, records: await deps.getData(body.collection, body.ids) }
 
     case 'data-put':
-      await deps.putData(body.collection, body.entries)
-      return { ok: true }
+      return await runWrite(() => deps.putData(body.collection, body.entries))
 
     case 'commit':
-      await deps.commit(ctx.peerId, body)
-      return { ok: true }
+      return await runWrite(() => deps.commit(ctx.peerId, body))
 
     case 'lock': {
       if (deps.syncLock) return deps.syncLock.acquire(ctx.peerId) ? { ok: true } : { ok: false, error: 'busy' }
       const now = Date.now()
-      const held = ctx.locks.get(ctx.peerId) ?? 0
-      if (held && now - held < LOCK_TTL_MS) return { ok: false, error: 'busy' }
+      const owner = fallbackOwner(ctx, now)
+      if (owner && owner !== ctx.peerId) return { ok: false, error: 'busy' }
+      ctx.locks.clear()
       ctx.locks.set(ctx.peerId, now)
       return { ok: true }
     }
 
     case 'unlock': {
       if (deps.syncLock) deps.syncLock.release(ctx.peerId)
-      else ctx.locks.delete(ctx.peerId)
+      else {
+        const owner = fallbackOwner(ctx, Date.now())
+        if (owner === ctx.peerId) ctx.locks.delete(ctx.peerId)
+      }
       return { ok: true }
     }
 
