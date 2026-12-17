@@ -483,3 +483,25 @@ describe('hub enroll proof', () => {
     ).rejects.toThrow('bad-invite-secret')
   })
 })
+
+describe('hub derived-key reuse (hot path for H2/H3)', () => {
+  it('accepts pre-derived HubDerivedKeys and yields the same results as vk-based calls', async () => {
+    const keys = await deriveHubKeys(vk)
+    const plainBlob = await sealHubBlob(vk, vaultId, plain)
+    const withKeys = await sealHubBlob(vk, vaultId, plain, keys)
+    expect(withKeys).toEqual(plainBlob)
+    expect(await openHubBlob(vk, vaultId, withKeys.bytes, keys)).toEqual(plain)
+    expect(await hubEntryKey(vk, 'f\0a.md', keys)).toBe(await hubEntryKey(vk, 'f\0a.md'))
+
+    const metaC = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta }, keys)
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC }, keys)).toEqual(fileMeta)
+
+    const vm = await sealHubVaultMeta(vk, vaultId, vaultMeta, keys)
+    expect(vm).toEqual(await sealHubVaultMeta(vk, vaultId, vaultMeta))
+    expect(await openHubVaultMeta(vk, vaultId, vm.bytes, keys)).toEqual(vaultMeta)
+    // vk is still checked even when derived keys are supplied.
+    await expect(sealHubBlob(new Uint8Array(31), vaultId, plain, keys)).rejects.toThrow(
+      'bad-vault-key',
+    )
+  })
+})

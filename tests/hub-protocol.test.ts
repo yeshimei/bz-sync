@@ -99,6 +99,15 @@ describe('hub invite rejection', () => {
     expect(parseHubInviteLink(link)).toEqual({ ok: true, invite })
   })
 
+  it('fails closed when opts.now is not a finite number', () => {
+    const link = buildHubInviteLink(invite)
+    expect(parseHubInviteLink(link, { now: Number.NaN })).toEqual({ ok: false, reason: 'expired' })
+    expect(parseHubInviteLink(link, { now: Number.POSITIVE_INFINITY })).toEqual({
+      ok: false,
+      reason: 'expired',
+    })
+  })
+
   it('rejects wrong action, version, ids, secrets, expiry and duplicate params', () => {
     const link = buildHubInviteLink(invite)
     expect(parseHubInviteLink(link.replace('obsidian://bz-sync-hub?', 'obsidian://bz-sync-pair?'))).toEqual({
@@ -246,6 +255,17 @@ describe('hub protocol primitives', () => {
     expect(isHubVaultMeta({ ...meta, createdAt: 0 })).toBe(false)
     expect(isHubVaultMeta({ ...meta, minClient: '' })).toBe(false)
     expect(isHubVaultMeta(null)).toBe(false)
+  })
+
+  it('fails closed when validators receive non-string runtime values', () => {
+    // Server code validates untrusted JSON; wrong runtime types must be rejected, not throw.
+    expect(fromBase64Url(123 as unknown as string)).toBeNull()
+    expect(isHubVaultId(null as unknown as string)).toBe(false)
+    expect(isHubInviteId(null as unknown as string)).toBe(false)
+    expect(isHubEntryKey({} as unknown as string)).toBe(false)
+    expect(normalizeHubUrl(null as unknown as string)).toBeNull()
+    expect(isHubEntryMeta(null)).toBe(false)
+    expect(isHubVaultMeta('x')).toBe(false)
   })
 
   it('normalizes hub urls and rejects non-https variants', () => {

@@ -234,10 +234,11 @@ export async function sealHubBlob(
   vk: Uint8Array,
   vaultId: string,
   plain: Uint8Array,
+  derived?: HubDerivedKeys,
 ): Promise<SealedHubBlob> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   const nonce = (
     await hmacSha256(
       keys.blobNonce,
@@ -254,11 +255,12 @@ export async function openHubBlob(
   vk: Uint8Array,
   vaultId: string,
   envelope: Uint8Array,
+  derived?: HubDerivedKeys,
 ): Promise<Uint8Array> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
   const { nonce, cipher } = bzb1Parts(envelope)
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   try {
     return await aesGcmOpen(keys.blob, nonce, cipher, blobAad(vaultId))
   } catch {
@@ -274,9 +276,13 @@ export async function openHubBlob(
  * 条目伪名：`base64url(HMAC-SHA256(K_key, "bz-sync/hub/v1/key" || logicalKey)).slice(0, 22)`。
  * logicalKey 见 `hubFileLogicalKey` / `hubRecordLogicalKey`；hub 只把它当不透明主键。
  */
-export async function hubEntryKey(vk: Uint8Array, logicalKey: string): Promise<string> {
+export async function hubEntryKey(
+  vk: Uint8Array,
+  logicalKey: string,
+  derived?: HubDerivedKeys,
+): Promise<string> {
   assertVaultKey(vk)
-  const kKey = await deriveHubKey(vk, HUB_KEY_LABEL.key)
+  const kKey = derived?.key ?? (await deriveHubKey(vk, HUB_KEY_LABEL.key))
   const mac = await hmacSha256(
     kKey,
     concatBytes([utf8Encode(HUB_KEY_LABEL.key), utf8Encode(logicalKey)]),
@@ -320,13 +326,17 @@ function assertMetaInput(vaultId: string, key: string, v: number): void {
  * `metaC = base64url("M1" || nonce(12 随机) || AES-256-GCM(K_meta, nonce, JSON(meta),
  *          AAD="bz-sync/hub/v1/meta|"||vaultId||"|"||key||"|"||v))`。
  */
-export async function sealHubMeta(vk: Uint8Array, input: HubSealMetaInput): Promise<string> {
+export async function sealHubMeta(
+  vk: Uint8Array,
+  input: HubSealMetaInput,
+  derived?: HubDerivedKeys,
+): Promise<string> {
   assertVaultKey(vk)
   assertMetaInput(input.vaultId, input.key, input.v)
   if (!isHubEntryMeta(input.meta)) throw new Error('bad-meta')
   const plain = utf8Encode(JSON.stringify(input.meta))
   const nonce = randomBytes(META_NONCE_LEN)
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   const cipher = await aesGcmSeal(
     keys.meta,
     nonce,
@@ -340,6 +350,7 @@ export async function sealHubMeta(vk: Uint8Array, input: HubSealMetaInput): Prom
 export async function openHubMeta(
   vk: Uint8Array,
   input: HubOpenMetaInput,
+  derived?: HubDerivedKeys,
 ): Promise<HubEntryMeta> {
   assertVaultKey(vk)
   assertMetaInput(input.vaultId, input.key, input.v)
@@ -348,7 +359,7 @@ export async function openHubMeta(
   if (!bytesEqual(raw.subarray(0, 2), META_MAGIC)) throw new Error('bad-meta-envelope')
   const nonce = raw.subarray(2, META_HEADER_LEN)
   const cipher = raw.subarray(META_HEADER_LEN)
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   let plain: Uint8Array
   try {
     plain = await aesGcmOpen(keys.meta, nonce, cipher, metaAad(input.vaultId, input.key, input.v))
@@ -377,11 +388,12 @@ export async function sealHubVaultMeta(
   vk: Uint8Array,
   vaultId: string,
   meta: HubVaultMeta,
+  derived?: HubDerivedKeys,
 ): Promise<SealedHubBlob> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
   if (!isHubVaultMeta(meta)) throw new Error('bad-vault-meta')
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   const plain = utf8Encode(JSON.stringify(meta))
   const nonce = (
     await hmacSha256(
@@ -400,11 +412,12 @@ export async function openHubVaultMeta(
   vk: Uint8Array,
   vaultId: string,
   envelope: Uint8Array,
+  derived?: HubDerivedKeys,
 ): Promise<HubVaultMeta> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
   const { nonce, cipher } = bzb1Parts(envelope)
-  const keys = await deriveHubKeys(vk)
+  const keys = derived ?? (await deriveHubKeys(vk))
   let plain: Uint8Array
   try {
     plain = await aesGcmOpen(

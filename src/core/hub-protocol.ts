@@ -7,7 +7,7 @@
  * 深链与 LAN 的 `obsidian://bz-sync-pair` 完全独立（见 hub-design §5.5/§6.8）。
  */
 import { fromBase64, toBase64 } from './bytes'
-import type { Platform } from './types'
+import { MAX_FILE_BYTES, type Platform } from './types'
 
 /** `/bz/v1` 的主版本号（healthz.protocol） */
 export const HUB_PROTOCOL = 1
@@ -28,7 +28,7 @@ export const HUB_ENTRY_KEY_LENGTH = 22
 /** `_vaultmeta` 是唯一保留的固定条目 key */
 export const HUB_VAULT_META_KEY = '_vaultmeta'
 /** 默认单 blob 明文上限（与插件 MAX_FILE_BYTES 对齐） */
-export const HUB_MAX_PLAIN_BYTES = 64 * 1024 * 1024
+export const HUB_MAX_PLAIN_BYTES = MAX_FILE_BYTES
 
 // ---------------------------------------------------------------------------
 // 深链
@@ -273,7 +273,7 @@ export function toBase64Url(bytes: Uint8Array): string {
 
 /** 严格 base64url（无填充、规范尾位）；非法返回 null */
 export function fromBase64Url(text: string): Uint8Array | null {
-  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null
   const std = text.replace(/-/g, '+').replace(/_/g, '/')
   const padded = std + '='.repeat((4 - (std.length % 4)) % 4)
   const bytes = fromBase64(padded)
@@ -299,12 +299,15 @@ export function isHubBlobId(value: string): boolean {
 
 /** hub 生成的 inviteId：1–128 个 base64url 字符（UUID 的 `-` 也合法）。 */
 export function isHubInviteId(value: string): boolean {
-  return /^[A-Za-z0-9_-]{1,128}$/.test(value)
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 }
 
 /** 条目伪名：`_vaultmeta` 或 22 个 base64url 字符（不要求规范 16B 解码：伪名是完整 MAC 编码的前缀） */
 export function isHubEntryKey(value: string): boolean {
-  return value === HUB_VAULT_META_KEY || /^[A-Za-z0-9_-]{22}$/.test(value)
+  return (
+    typeof value === 'string' &&
+    (value === HUB_VAULT_META_KEY || /^[A-Za-z0-9_-]{22}$/.test(value))
+  )
 }
 
 /** 文件 / 记录的逻辑 key（§4.2）：伪名由它经 HMAC 派生。 */
@@ -318,6 +321,7 @@ export function hubRecordLogicalKey(collection: string, recordId: string): strin
 
 /** 规范化 hub 基址：只接受 https、无 userinfo/query/hash，去尾斜杠。 */
 export function normalizeHubUrl(value: string): string | null {
+  if (typeof value !== 'string') return null
   const text = value.trim()
   if (!text || /\s/.test(text)) return null
   let url: URL
@@ -459,7 +463,10 @@ export function parseHubInviteLink(input: string, opts?: { now?: number }): HubI
   if (!/^\d+$/.test(raw.expiresAt)) return fail('expires-at')
   const expiresAt = Number(raw.expiresAt)
   if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) return fail('expires-at')
-  if (opts?.now !== undefined && Number.isFinite(opts.now) && opts.now >= expiresAt) return fail('expired')
+  // 给了 now 就按 fail-closed 判过期：非有限值（NaN/Infinity）也当过期，不静默跳过检查。
+  if (opts?.now !== undefined && (!Number.isFinite(opts.now) || opts.now >= expiresAt)) {
+    return fail('expired')
+  }
   return {
     ok: true,
     invite: {
