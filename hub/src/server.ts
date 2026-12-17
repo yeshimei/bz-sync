@@ -1046,6 +1046,45 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  // H4：只读同步成功后的显式设备游标确认（单调 max；不 bump seq / 不改 head/refs/commits）。
+  const cursorHandler: Handler = async ({ req }) => {
+    const auth = authenticateBlobDevice(req)
+    const body = await readJsonBody(req, maxBodyBytes)
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      throw new HttpError(400, 'bad-request', 'cursor body must be an object')
+    }
+    const keys = Object.keys(body)
+    if (keys.length !== 1 || keys[0] !== 'seq') {
+      throw new HttpError(400, 'bad-request', 'cursor body must contain only seq')
+    }
+    const seq = (body as { seq?: unknown }).seq
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new HttpError(400, 'bad-request', 'invalid cursor seq')
+    }
+    const at = now()
+    const result = await store.mutateVault(auth.vaultId, (draft) => {
+      let device: DeviceRecord | undefined
+      for (const d of Object.values(draft.devices)) {
+        if (d.tokenHash === auth.tokenHash) {
+          device = d
+          break
+        }
+      }
+      if (!device) throw new HttpError(401, 'unauthorized')
+      if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
+      if (seq > draft.seq) throw new HttpError(400, 'bad-request', 'cursor seq is ahead of vault')
+      device.cursor = Math.max(device.cursor, seq)
+      device.lastSeenAt = at
+      return { cursor: device.cursor }
+    })
+    return {
+      status: 200,
+      body: { ok: true, cursor: result.cursor },
+      vaultId: auth.vaultId,
+      deviceId: auth.deviceId,
+    }
+  }
+
   const commitHandler: Handler = async ({ req }) => {
     const auth = authenticateBlobDevice(req)
     const body = await readJsonBody(req, maxCommitBodyBytes)
@@ -1087,6 +1126,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
     route('GET', 'GET /bz/v1/head', ['bz', 'v1', 'head'], headHandler),
     route('POST', 'POST /bz/v1/commit', ['bz', 'v1', 'commit'], commitHandler),
+    route('POST', 'POST /bz/v1/cursor', ['bz', 'v1', 'cursor'], cursorHandler),
     route('HEAD', 'HEAD /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobHeadHandler),
     route('GET', 'GET /bz/v1/blobs/:blobId', ['bz', 'v1', 'blobs', ':blobId'], blobGetHandler),
     route(

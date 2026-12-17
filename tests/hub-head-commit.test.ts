@@ -992,3 +992,148 @@ describe('hub H3 auth, cross-vault isolation and logging', () => {
     expect(h.logs.every((entry) => !/metaC|token|path/i.test(JSON.stringify(entry)))).toBe(true)
   })
 })
+
+describe('H4 cursor endpoint', () => {
+  async function status(h: HubCtx, vaultId: string): Promise<any> {
+    const res = await call(h, 'GET', `/bz/v1/admin/vaults/${vaultId}/status`, { admin: true })
+    expect(res.status).toBe(200)
+    return res.json
+  }
+  function cursor(h: HubCtx, token: string | undefined, body: unknown): Promise<Res> {
+    return call(h, 'POST', '/bz/v1/cursor', token === undefined ? { body } : { token, body })
+  }
+  async function register(h: HubCtx, vaultId: string, deviceId: string): Promise<string> {
+    const res = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId, platform: 'desktop' },
+    })
+    expect(res.status, res.text).toBe(200)
+    return res.json.deviceToken as string
+  }
+
+  it('advances monotonically, is idempotent/read-only for head, validates seq/body, persists across restart', async () => {
+    const h = await startHub()
+    const { vaultId, token } = await createVault(h)
+    const vk = randomBytes(32)
+    await initVault(h, token, vaultId, vk) // seq 1; owner cursor 1
+    const reader = await register(h, vaultId, 'reader')
+    let st = await status(h, vaultId)
+    expect(st.seq).toBe(1)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(0)
+    const c1 = await cursor(h, reader, { seq: 1 })
+    expect(c1.status, c1.text).toBe(200)
+    expect(c1.json).toEqual({ ok: true, cursor: 1 })
+    st = await status(h, vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(1)
+    const lastAfterC1 = st.devices.find((d: any) => d.deviceId === 'reader').lastSeenAt
+    h.clock.advance(5000)
+    // A lower/zero seq does not regress cursor, but refreshes lastSeenAt.
+    const c0 = await cursor(h, reader, { seq: 0 })
+    expect(c0.status, c0.text).toBe(200)
+    expect(c0.json).toEqual({ ok: true, cursor: 1 })
+    st = await status(h, vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(1)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').lastSeenAt).toBeGreaterThan(lastAfterC1)
+
+    // Invalid bodies / unknown field / ahead-of-vault are all 400 bad-request and change nothing.
+    const badBodies: unknown[] = [
+      { seq: -1 }, { seq: 1.5 }, { seq: '1' }, {}, { seq: null }, { seq: true },
+      { seq: 2 }, { seq: 1, extra: true }, [1], { seq: 1, seq2: 0 },
+    ]
+    for (const body of badBodies) {
+      const res = await cursor(h, reader, body)
+      expect(res.status, JSON.stringify(body)).toBe(400)
+      expect(res.json.error.code).toBe('bad-request')
+    }
+    st = await status(h, vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(1)
+    expect(st.seq).toBe(1)
+    const hd = await head(h, reader)
+    expect(hd.json.seq).toBe(1)
+    expect(hd.json.entries).toHaveLength(1)
+
+    // A commit by owner grows vault.seq and owner cursor; reader stays at 1 until it confirms 2.
+    const fa = await filePutOp(h, token, vk, vaultId, 'a.md', Buffer.from('a'), 0)
+    const cmp = await commit(h, token, [fa.op])
+    expect(cmp.status, cmp.text).toBe(200)
+    expect(cmp.json.seq).toBe(2)
+    st = await status(h, vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'owner').cursor).toBe(2)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(1)
+    const c2 = await cursor(h, reader, { seq: 2 })
+    expect(c2.status, c2.text).toBe(200)
+    expect(c2.json).toEqual({ ok: true, cursor: 2 })
+    const c1again = await cursor(h, reader, { seq: 1 })
+    expect(c1again.json).toEqual({ ok: true, cursor: 2 })
+    const seqAfter = (await head(h, reader)).json.seq
+    expect(seqAfter).toBe(2)
+
+    // Restart: cursor persists; the same seq remains idempotent.
+    await h.hub.close()
+    const h2 = await startHub({}, { dataDir: h.dataDir, clock: h.clock })
+    st = await status(h2, vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(2)
+    const replay = await cursor(h2, reader, { seq: 2 })
+    expect(replay.status, replay.text).toBe(200)
+    expect(replay.json).toEqual({ ok: true, cursor: 2 })
+    expect((await head(h2, reader)).json.seq).toBe(2)
+  })
+
+  it('authenticates/isolates devices and serializes cursor with commits/other cursors (no regression)', async () => {
+    const h = await startHub()
+    const v1 = await createVault(h, 'owner1')
+    const vk = randomBytes(32)
+    await initVault(h, v1.token, v1.vaultId, vk)
+    const reader = await register(h, v1.vaultId, 'reader')
+    const v2 = await createVault(h, 'owner2')
+    await initVault(h, v2.token, v2.vaultId, randomBytes(32))
+
+    // No token / wrong token / admin token on a device route → 401.
+    expect((await cursor(h, undefined, { seq: 1 })).status).toBe(401)
+    expect((await cursor(h, 'not-a-real-token', { seq: 1 })).status).toBe(401)
+    expect((await call(h, 'POST', '/bz/v1/cursor', { admin: true, body: { seq: 1 } })).status).toBe(401)
+    // v2 token updates only v2's own device, never v1 reader.
+    const cross = await cursor(h, v2.token, { seq: 1 })
+    expect(cross.status, cross.text).toBe(200)
+    const st1 = await status(h, v1.vaultId)
+    expect(st1.devices.find((d: any) => d.deviceId === 'reader').cursor).toBe(0)
+    expect(st1.seq).toBe(1)
+
+    // Revoked token cannot confirm.
+    const revoke = await call(h, 'POST', `/bz/v1/admin/vaults/${v1.vaultId}/devices/reader/revoke`, { admin: true })
+    expect(revoke.status).toBe(200)
+    const revoked = await cursor(h, reader, { seq: 1 })
+    expect(revoked.status).toBe(401)
+    expect(revoked.json.error.code).toBe('device-revoked')
+
+    // Concurrent cursor(seq=2) + a commit by a new writer device: vault lock serializes; cursor never regresses.
+    const writer = await register(h, v1.vaultId, 'writer')
+    const fa = await filePutOp(h, v1.token, vk, v1.vaultId, 'a.md', Buffer.from('a'), 0)
+    expect((await commit(h, v1.token, [fa.op])).status).toBe(200) // seq 2
+    const fb = await filePutOp(h, writer, vk, v1.vaultId, 'b.md', Buffer.from('b'), 0)
+    const [commitRes, cursorRes] = await Promise.all([
+      commit(h, writer, [fb.op]), // writer cursor → 3
+      cursor(h, writer, { seq: 2 }), // if first: cursor 2 then commit → 3; if after: max(3,2)=3
+    ])
+    expect(commitRes.status, commitRes.text).toBe(200)
+    expect(commitRes.json.seq).toBe(3)
+    expect(cursorRes.status, cursorRes.text).toBe(200)
+    let st = await status(h, v1.vaultId)
+    expect(st.seq).toBe(3)
+    expect(st.devices.find((d: any) => d.deviceId === 'writer').cursor).toBe(3)
+
+    // Concurrent independent cursor calls for another device converge to max, never regress.
+    const racer = await register(h, v1.vaultId, 'racer')
+    const results = await Promise.all([cursor(h, racer, { seq: 1 }), cursor(h, racer, { seq: 3 })])
+    for (const r of results) expect(r.status, r.text).toBe(200)
+    st = await status(h, v1.vaultId)
+    expect(st.devices.find((d: any) => d.deviceId === 'racer').cursor).toBe(3)
+
+    // Logs contain only the route template, never tokens/body.
+    const logText = JSON.stringify(h.logs)
+    expect(logText).toContain('POST /bz/v1/cursor')
+    expect(logText).not.toContain(reader)
+    expect(logText).not.toContain(writer)
+    expect(logText).not.toContain(v1.token)
+  })
+})
