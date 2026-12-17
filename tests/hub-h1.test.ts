@@ -520,3 +520,182 @@ describe('hub admin device register / revoke / status', () => {
     ).toBe(400)
   })
 })
+
+describe('hub device invites', () => {
+  async function vaultWithDevice(h: FreshHub): Promise<{ vaultId: string; token: string }> {
+    const vaultId = newVaultId()
+    const created = await createVault(h, { vaultId, deviceId: 'dev-a' })
+    expect(created.status).toBe(201)
+    return { vaultId, token: created.json.deviceToken as string }
+  }
+
+  it('creates a single-use invite with the default 600s TTL and stores the short-lived original secret', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await vaultWithDevice(h)
+    const res = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(res.status).toBe(201)
+    expect(res.json).toEqual({
+      ok: true,
+      inviteId: expect.any(String),
+      secret: expect.any(String),
+      expiresAt: h.clock.ref.t + 600_000,
+    })
+    const inviteId = res.json.inviteId as string
+    const secret = res.json.secret as string
+    expect(isHubInviteId(inviteId)).toBe(true)
+    expect(isHubInviteSecret(secret)).toBe(true)
+    expect(Buffer.from(secret, 'base64url').length).toBe(32)
+
+    const vault = await readVault(h.dataDir, vaultId)
+    const invites = vault.invites as Record<string, Record<string, unknown>>
+    expect(invites[inviteId]).toMatchObject({
+      inviteId,
+      secret,
+      secretHash: sha256hex(secret),
+      createdBy: 'dev-a',
+      expiresAt: h.clock.ref.t + 600_000,
+      maxUses: 1,
+      createdAt: h.clock.ref.t,
+    })
+    expect(invites[inviteId]!.usedAt).toBeUndefined()
+    const vaultText = await fsp.readFile(await vaultFilePathOf(h.dataDir, vaultId), 'utf8')
+    expect(vaultText).toContain(secret) // short-lived original is stored for HMAC proof verification
+  })
+
+  it('accepts ttlSec 1..3600 and maxUses=1 only; rejects bad bodies with 400', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await vaultWithDevice(h)
+    const short = await call(h, 'POST', '/bz/v1/invites', {
+      token,
+      body: { ttlSec: 60, maxUses: 1, future: 'ignored' },
+    })
+    expect(short.status).toBe(201)
+    expect(short.json.expiresAt).toBe(h.clock.ref.t + 60_000)
+    const maxTtl = await call(h, 'POST', '/bz/v1/invites', {
+      token,
+      body: { ttlSec: 3600 },
+    })
+    expect(maxTtl.status).toBe(201)
+    expect(maxTtl.json.expiresAt).toBe(h.clock.ref.t + 3_600_000)
+    h.clock.advance(1000)
+    const minTtl = await call(h, 'POST', '/bz/v1/invites', { token, body: { ttlSec: 1 } })
+    expect(minTtl.status).toBe(201)
+    expect(minTtl.json.expiresAt).toBe(h.clock.ref.t + 1000)
+
+    for (const body of [
+      { ttlSec: 0 },
+      { ttlSec: 3601 },
+      { ttlSec: -1 },
+      { ttlSec: 1.5 },
+      { ttlSec: '600' },
+      { ttlSec: null },
+      { maxUses: 2 },
+      { maxUses: 0 },
+      { maxUses: '1' },
+    ]) {
+      h.clock.advance(60_000) // fresh invite-rate window per bad attempt
+      const bad = await call(h, 'POST', '/bz/v1/invites', { token, body })
+      expect(bad.status).toBe(400)
+      expect(bad.json.error.code).toBe('bad-request')
+    }
+    const empty = await call(h, 'POST', '/bz/v1/invites', {
+      token,
+      rawBody: '',
+      headers: { 'content-type': 'application/json' },
+    })
+    expect(empty.status).toBe(400)
+    const badJson = await call(h, 'POST', '/bz/v1/invites', {
+      token,
+      rawBody: '{"ttlSec":',
+      headers: { 'content-type': 'application/json' },
+    })
+    expect(badJson.status).toBe(400)
+    expect(badJson.json.error.code).toBe('bad-request')
+    const wrongType = await call(h, 'POST', '/bz/v1/invites', {
+      token,
+      rawBody: '{}',
+      headers: { 'content-type': 'text/plain' },
+    })
+    expect(wrongType.status).toBe(400)
+    expect(wrongType.json.error.code).toBe('bad-request')
+
+    // Only the successful invites were persisted.
+    const vault = await readVault(h.dataDir, vaultId)
+    expect(Object.keys(vault.invites as Record<string, unknown>)).toHaveLength(3)
+  })
+
+  it('authenticates by device token (not admin) and rejects unknown/revoked tokens', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await vaultWithDevice(h)
+    expect((await call(h, 'POST', '/bz/v1/invites', { body: {} })).status).toBe(401)
+    expect((await call(h, 'POST', '/bz/v1/invites', { token: 'nope', body: {} })).status).toBe(401)
+    const asDevice = await call(h, 'POST', '/bz/v1/invites', { token: ADMIN, body: {} })
+    expect(asDevice.status).toBe(401)
+    expect(asDevice.json).toEqual({ ok: false, error: { code: 'unauthorized' } })
+
+    await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices/dev-a/revoke`, { admin: true })
+    const revoked = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(revoked.status).toBe(401)
+    expect(revoked.json).toEqual({ ok: false, error: { code: 'device-revoked' } })
+    expect(Object.keys((await readVault(h.dataDir, vaultId)).invites as Record<string, unknown>)).toHaveLength(0)
+
+    // Admin re-register restores the device with a new token; the old token stays rejected.
+    const rereg = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-a', platform: 'desktop' },
+    })
+    const newToken = rereg.json.deviceToken as string
+    const oldAgain = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(oldAgain.status).toBe(401)
+    expect(oldAgain.json.error.code).toBe('unauthorized')
+    const fresh = await call(h, 'POST', '/bz/v1/invites', { token: newToken, body: {} })
+    expect(fresh.status).toBe(201)
+  })
+
+  it('limits invite creation to 5 attempts per device per minute (bad bodies count) with 429 + Retry-After', async () => {
+    const h = await freshHub()
+    const { vaultId, token } = await vaultWithDevice(h)
+    for (let i = 0; i < 5; i += 1) {
+      const res = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+      expect(res.status).toBe(201)
+    }
+    const limited = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(limited.status).toBe(429)
+    expect(limited.json).toMatchObject({ ok: false, error: { code: 'rate-limited', retryAfterSec: 60 } })
+    expect(limited.headers.get('retry-after')).toBe('60')
+    expect(limited.text).not.toContain(token)
+
+    // 59 seconds later still limited (1 second left); at 60s the window resets.
+    h.clock.advance(59_000)
+    const almost = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(almost.status).toBe(429)
+    expect(almost.json.error.retryAfterSec).toBe(1)
+    expect(almost.headers.get('retry-after')).toBe('1')
+    h.clock.advance(1_000)
+    const nextWindow = await call(h, 'POST', '/bz/v1/invites', { token, body: {} })
+    expect(nextWindow.status).toBe(201)
+
+    // A different device has its own bucket.
+    const regB = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-b', platform: 'mobile' },
+    })
+    const tokenB = regB.json.deviceToken as string
+    const byB = await call(h, 'POST', '/bz/v1/invites', { token: tokenB, body: {} })
+    expect(byB.status).toBe(201)
+
+    // Failed (400) attempts also count: 5 bad bodies then a valid one → 429.
+    const regC = await call(h, 'POST', `/bz/v1/admin/vaults/${vaultId}/devices`, {
+      admin: true,
+      body: { deviceId: 'dev-c', platform: 'desktop' },
+    })
+    const tokenC = regC.json.deviceToken as string
+    for (let i = 0; i < 5; i += 1) {
+      const bad = await call(h, 'POST', '/bz/v1/invites', { token: tokenC, body: { ttlSec: 0 } })
+      expect(bad.status).toBe(400)
+    }
+    const limitedC = await call(h, 'POST', '/bz/v1/invites', { token: tokenC, body: {} })
+    expect(limitedC.status).toBe(429)
+    expect(limitedC.json.error.code).toBe('rate-limited')
+  })
+})

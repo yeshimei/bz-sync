@@ -6,11 +6,19 @@
  * 无 CORS 通配；`X-Content-Type-Options: nosniff`；错误不回显 token/secret/proof/路径/堆栈。
  * 日志只输出结构化字段（路由模板/状态/耗时/remote/vaultId 前 8/deviceId 前 8），不记 body/query/header。
  */
+import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
 import { HUB_PROTOCOL, isHubVaultId, type HubErrorCode } from '../../src/core/hub-protocol'
 import type { Platform } from '../../src/core/types'
-import { generateToken, hashToken, isPlatform, isValidDeviceId } from './auth'
+import {
+  FixedWindowRateLimiter,
+  generateToken,
+  hashToken,
+  isPlatform,
+  isValidDeviceId,
+  sha256Hex,
+} from './auth'
 import {
   DEFAULT_INVITE_TTL_SEC,
   HubStore,
@@ -232,6 +240,10 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     now,
   }
   const store = await HubStore.open(storeOptions)
+  const inviteLimiter = new FixedWindowRateLimiter(
+    options.inviteRateLimit?.limit ?? DEFAULT_INVITE_RATE_LIMIT.limit,
+    options.inviteRateLimit?.windowMs ?? DEFAULT_INVITE_RATE_LIMIT.windowMs,
+  )
 
   const remoteOf = (req: IncomingMessage): string | undefined => {
     if (trustProxy) {
@@ -368,6 +380,93 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     }
   }
 
+  /**
+   * 设备鉴权 + 邀请创建尝试计数（认证成功后每次尝试都计数，含后续 400 的坏 body）。
+   * 调用后 lastSeenAt 已更新；真正创建 invite 时仍会在锁内再次确认设备未被吊销。
+   */
+  const consumeInviteAttempt = async (
+    req: IncomingMessage,
+  ): Promise<{ vaultId: string; deviceId: string; tokenHash: string }> => {
+    const token = bearerToken(req)
+    if (!token) throw new HttpError(401, 'unauthorized')
+    const tokenHash = hashToken(token)
+    const vaultIdHint = store.findVaultIdByTokenHash(tokenHash)
+    if (!vaultIdHint) throw new HttpError(401, 'unauthorized')
+    const at = now()
+    try {
+      return await store.mutateVault(vaultIdHint, (draft) => {
+        maintainSecrets(draft, at)
+        let device: DeviceRecord | undefined
+        for (const d of Object.values(draft.devices)) {
+          if (d.tokenHash === tokenHash) {
+            device = d
+            break
+          }
+        }
+        if (!device) throw new HttpError(401, 'unauthorized')
+        if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
+        const allowed = inviteLimiter.consume(`${vaultIdHint}:${device.deviceId}`, at)
+        if (!allowed.allowed) {
+          throw new HttpError(429, 'rate-limited', 'too many invite requests', allowed.retryAfterSec)
+        }
+        device.lastSeenAt = at
+        return { vaultId: vaultIdHint, deviceId: device.deviceId, tokenHash }
+      })
+    } catch (err) {
+      if (err instanceof HubStoreError && err.code === 'vault-not-found') {
+        throw new HttpError(401, 'unauthorized')
+      }
+      throw err
+    }
+  }
+
+  const createInviteHandler: Handler = async ({ req }) => {
+    // 先认证+计数，再读 body：坏 body 的 400 也计入每设备 5 次/分的创建尝试。
+    const attempt = await consumeInviteAttempt(req)
+    const body = await readJsonBody(req, maxBodyBytes)
+    let ttlSec = DEFAULT_INVITE_TTL_SEC
+    if (body.ttlSec !== undefined) {
+      if (
+        typeof body.ttlSec !== 'number' ||
+        !Number.isSafeInteger(body.ttlSec) ||
+        body.ttlSec < 1 ||
+        body.ttlSec > MAX_INVITE_TTL_SEC
+      ) {
+        throw new HttpError(400, 'bad-request', 'ttlSec must be an integer between 1 and 3600')
+      }
+      ttlSec = body.ttlSec
+    }
+    if (body.maxUses !== undefined && body.maxUses !== 1) {
+      throw new HttpError(400, 'bad-request', 'maxUses must be 1')
+    }
+    const inviteId = randomBytes(16).toString('base64url')
+    const secret = generateToken()
+    const at = now()
+    const expiresAt = at + ttlSec * 1000
+    await store.mutateVault(attempt.vaultId, (draft) => {
+      maintainSecrets(draft, at)
+      const device = Object.values(draft.devices).find((d) => d.tokenHash === attempt.tokenHash)
+      if (!device) throw new HttpError(401, 'unauthorized')
+      if (device.revokedAt !== undefined) throw new HttpError(401, 'device-revoked')
+      draft.invites[inviteId] = {
+        inviteId,
+        secret,
+        secretHash: sha256Hex(secret),
+        createdBy: device.deviceId,
+        createdAt: at,
+        expiresAt,
+        maxUses: 1,
+      }
+      device.lastSeenAt = at
+    })
+    return {
+      status: 201,
+      body: { ok: true, inviteId, secret, expiresAt },
+      vaultId: attempt.vaultId,
+      deviceId: attempt.deviceId,
+    }
+  }
+
   const routes: RouteDef[] = [
     route('GET', 'GET /bz/v1/healthz', ['bz', 'v1', 'healthz'], healthz),
     route('POST', 'POST /bz/v1/admin/vaults', ['bz', 'v1', 'admin', 'vaults'], createVaultHandler),
@@ -389,6 +488,7 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
       ['bz', 'v1', 'admin', 'vaults', ':vaultId', 'status'],
       vaultStatusHandler,
     ),
+    route('POST', 'POST /bz/v1/invites', ['bz', 'v1', 'invites'], createInviteHandler),
   ]
 
   function maintainSecrets(vault: VaultRecord, at: number): void {
