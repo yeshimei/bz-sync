@@ -169,10 +169,12 @@ export class SyncSettingTab extends PluginSettingTab {
         }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
       }
     }
+    const engineStatus = this.host.engine.status()
     for (const peer of this.host.settings.peers) {
       const row = makeCard(el, 'bz-sync-peer-setting')
       const main = row.createDiv('bz-sync-peer-main')
       const state = peerConnectionState(peer)
+      const retry = engineStatus.peers.find((item) => item.peer.id === peer.id)?.retry
       const nameRow = main.createDiv({ cls: 'bz-sync-peer-name' })
       nameRow.createSpan({ text: peer.name })
       nameRow.createSpan({ text: peerStateText(t, state), cls: 'bz-sync-tag' })
@@ -194,6 +196,9 @@ export class SyncSettingTab extends PluginSettingTab {
           }),
           cls: 'bz-sync-error',
         })
+      }
+      if (retry?.stopped) {
+        main.createDiv({ text: t('center.retryStopped'), cls: 'bz-sync-error' })
       }
       const actions = row.createDiv('bz-sync-actions')
       if (peer.address) {

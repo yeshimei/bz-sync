@@ -31,6 +31,26 @@ export function newDeviceId(): string {
   return randomHex(8)
 }
 
+/**
+ * 设置/配对签名：任何用户设置变化都算（可解除不可恢复停止）；
+ * 只忽略引擎自己写入设备的诊断时间戳，避免失败记录保存时反过来清掉退避/停止。
+ */
+export function connectionSignature(settings: Settings): string {
+  return JSON.stringify({
+    ...settings,
+    peers: settings.peers.map((peer) => ({
+      id: peer.id,
+      name: peer.name,
+      address: peer.address,
+      token: peer.token,
+      platform: peer.platform,
+      hasServer: peer.hasServer,
+      autoSync: peer.autoSync,
+      transport: peer.transport ?? 'http',
+    })),
+  })
+}
+
 function normalizePeer(raw: unknown): PeerConfig | null {
   if (!raw || typeof raw !== 'object') return null
   const peer = raw as Partial<PeerConfig>

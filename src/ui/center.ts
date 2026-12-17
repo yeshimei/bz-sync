@@ -83,7 +83,8 @@ export class SyncCenterModal extends Modal {
     for (const peer of this.host.settings.peers) {
       const row = makeCard(peersBox, 'bz-sync-peer-row')
       const left = row.createDiv('bz-sync-peer-main')
-      const syncing = Boolean(status.peers.find((p) => p.peer.id === peer.id)?.syncing)
+      const enginePeer = status.peers.find((p) => p.peer.id === peer.id)
+      const syncing = Boolean(enginePeer?.syncing)
       const state = peerConnectionState(peer, syncing)
       const nameRow = left.createDiv('bz-sync-peer-name')
       dot(nameRow, state === 'failed' ? 'warn' : state === 'syncing' ? 'busy' : state === 'ok' ? 'on' : 'off')
@@ -110,6 +111,9 @@ export class SyncCenterModal extends Modal {
           }),
           cls: 'bz-sync-error',
         })
+      }
+      if (enginePeer?.retry?.stopped) {
+        left.createDiv({ text: t('center.retryStopped'), cls: 'bz-sync-error' })
       }
       const shown = this.results.get(peer.id)
       if (shown) {

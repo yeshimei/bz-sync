@@ -598,6 +598,32 @@ describe('sync retry scheduling', () => {
     }
   })
 
+  it('two failed peers each re-arm their own backoff and both queued retries run after the timers fire', async () => {
+    const c = new Node('device-c', { 'notes/c.md': 'from c' })
+    try {
+      await c.init()
+      await c.startServer()
+      c.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${c.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: false })
+      b.addPeer({ id: 'device-c', name: 'C', address: `127.0.0.1:${c.server!.port}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      a.server!.close()
+      c.server!.close()
+      const first = await b.engine.syncAll(false)
+      expect(first.map((report) => [report.peerId, report.ok])).toEqual([['device-a', false], ['device-c', false]])
+      expect(retryOf(b, 'device-a')).toMatchObject({ failures: 1, stopped: false })
+      expect(retryOf(b, 'device-c')).toMatchObject({ failures: 1, stopped: false })
+      expect(clock.pendingDelays()).toEqual([5_000, 5_000])
+
+      await clock.advance(5_000)
+      await waitFor(() => retryOf(b, 'device-a')?.failures === 2 && retryOf(b, 'device-c')?.failures === 2)
+      expect(retryOf(b, 'device-a')).toMatchObject({ failures: 2, stopped: false })
+      expect(retryOf(b, 'device-c')).toMatchObject({ failures: 2, stopped: false })
+      expect(clock.pendingDelays()).toEqual([10_000, 10_000])
+    } finally {
+      c.engine.dispose()
+      c.server?.close()
+    }
+  })
+
   it('WS fallback is only for the round: transport stays ws and the next round tries WS first', async () => {
     let wsAttempts = 0
     const w = new Node('device-w', {}, {
