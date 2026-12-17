@@ -126,10 +126,59 @@ export interface ErrorResponse {
   error: string
 }
 
+/** S7 发现一键配对：请求端持确认码 + ECDH 公钥创建 pending；对端桌面用户允许后才可兑换。 */
+export interface PairLanRequest {
+  op: 'pair-lan-request'
+  protocol: 1
+  requestId: string
+  code: string
+  deviceId: string
+  deviceName: string
+  platform: 'desktop' | 'mobile'
+  publicKey: string
+}
+
+export interface PairLanRequestResponse {
+  ok: true
+  requestId: string
+  serverPublicKey: string
+  salt: string
+  expiresAt: number
+}
+
+export interface PairLanStatusRequest {
+  op: 'pair-lan-status'
+  protocol: 1
+  requestId: string
+}
+
+export interface PairLanStatusResponse {
+  ok: true
+  status: 'pending' | 'allowed' | 'rejected' | 'expired' | 'cancelled' | 'completed' | 'missing'
+  expiresAt?: number
+}
+
+export interface PairLanCompleteRequest {
+  op: 'pair-lan-complete'
+  protocol: 1
+  requestId: string
+  proof: string
+}
+
+export interface PairLanCancelRequest {
+  op: 'pair-lan-cancel'
+  protocol: 1
+  requestId: string
+}
+
 export type ApiRequest =
   | { op: 'hello'; protocol: 1 }
   | PairHelloRequest
   | PairRequest
+  | PairLanRequest
+  | PairLanStatusRequest
+  | PairLanCompleteRequest
+  | PairLanCancelRequest
   | { op: 'state' }
   | FileGetRequest
   | FilePutRequest

@@ -11,6 +11,7 @@ import { sha256 } from '../core/hash'
 import type { ApiRequest, HelloResponse } from '../core/protocol'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
 import { beginPair, finishPair } from './pair-server'
+import { LanPairingStore } from './lan-pairing'
 import { PairRateLimiter } from './pair-rate-limit'
 import { PairSessionStore } from './pair-session'
 import { ReplayCache } from './replay-cache'
@@ -50,6 +51,8 @@ export interface ServerDeps extends ApiDeps {
   pairSessions?: PairSessionStore
   pairRateLimit?: PairRateLimiter
   replayCache?: ReplayCache
+  /** S7 发现一键配对状态机；不传则本 server 自建一个（仅测试/独立使用） */
+  lanPairing?: LanPairingStore
 }
 
 export interface SyncServer {
@@ -105,6 +108,10 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   const pairSessions = deps.pairSessions ?? new PairSessionStore()
   const pairRateLimit = deps.pairRateLimit ?? new PairRateLimiter()
   const replayCache = deps.replayCache ?? new ReplayCache()
+  const lanPairing = deps.lanPairing ?? new LanPairingStore({
+    ownerDeviceId: deps.deviceId,
+    hasPeer: (deviceId) => deps.hasPeer?.(deviceId) ?? false,
+  })
   const remoteOf = (req: HttpRequestLike): string => req.socket?.remoteAddress ?? 'unknown'
   const checkReplay = (
     peerId: string,
@@ -173,6 +180,81 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
           }
           pairRateLimit.success(remote)
           send(res, 200, await sealValue(paired.payload, paired.key))
+          return
+        }
+
+        // S7 发现一键配对（新 op/路由；不改变旧 pair-hello/pair、二维码/手输行为）
+        if (parsed.op === 'pair-lan-request') {
+          const remote = remoteOf(req)
+          if (!pairRateLimit.allowed(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
+            return
+          }
+          const created = await lanPairing.request({
+            requestId: typeof parsed.requestId === 'string' ? parsed.requestId : '',
+            code: typeof parsed.code === 'string' ? parsed.code : '',
+            deviceId: typeof parsed.deviceId === 'string' ? parsed.deviceId : '',
+            deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : '',
+            platform: parsed.platform,
+            publicKey: typeof parsed.publicKey === 'string' ? parsed.publicKey : '',
+          })
+          if (!created.ok) {
+            pairRateLimit.fail(remote)
+            send(res, 403, JSON.stringify({ ok: false, error: created.error }))
+            return
+          }
+          send(res, 200, JSON.stringify(created))
+          return
+        }
+
+        if (parsed.op === 'pair-lan-status') {
+          const status = lanPairing.status(typeof parsed.requestId === 'string' ? parsed.requestId : '')
+          if (!status.ok) {
+            send(res, 403, JSON.stringify({ ok: false, error: status.error ?? 'pair-request-missing' }))
+            return
+          }
+          send(res, 200, JSON.stringify(status))
+          return
+        }
+
+        if (parsed.op === 'pair-lan-cancel') {
+          lanPairing.cancel(typeof parsed.requestId === 'string' ? parsed.requestId : '')
+          send(res, 200, JSON.stringify({ ok: true }))
+          return
+        }
+
+        if (parsed.op === 'pair-lan-complete') {
+          const remote = remoteOf(req)
+          if (!pairRateLimit.allowed(remote)) {
+            send(res, 429, JSON.stringify({ ok: false, error: 'too-many-attempts' }))
+            return
+          }
+          const completed = await lanPairing.complete(
+            typeof parsed.requestId === 'string' ? parsed.requestId : '',
+            typeof parsed.proof === 'string' ? parsed.proof : '',
+          )
+          if (!completed.ok) {
+            pairRateLimit.fail(remote)
+            send(res, 403, JSON.stringify({ ok: false, error: completed.error }))
+            return
+          }
+          try {
+            const paired = await deps.pair(completed.info)
+            const payload = {
+              ok: true,
+              token: paired.token,
+              peerId: paired.peerId,
+              deviceId: deps.deviceId,
+              deviceName: deps.deviceName(),
+              platform: deps.platform,
+            }
+            pairRateLimit.success(remote)
+            send(res, 200, await sealValue(payload, completed.sessionKey))
+          } catch (error) {
+            pairRateLimit.fail(remote)
+            const message = error instanceof Error ? error.message : 'pair-failed'
+            send(res, 403, JSON.stringify({ ok: false, error: message }))
+          }
           return
         }
 
