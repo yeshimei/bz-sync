@@ -3808,3 +3808,43 @@ describe('S8 restore center engine behavior', () => {
 function hashOfText(value: string): string {
   return sha256(new TextEncoder().encode(value))
 }
+
+describe('S7 review response M2 retry classification', () => {
+  it('data-plane 5xx text containing invalid token/timeout only backs off and never marks stopped; exact connection code still stops', async () => {
+    const attempt = async (error: Error) => {
+      const w = new Node('device-b', {}, {
+        clock: new ManualClock(),
+        createWsClient: () => transportFrom({ state: async () => { throw error } }),
+      })
+      try {
+        await w.init()
+        w.addPeer({
+          id: 'device-a',
+          name: 'A',
+          address: '127.0.0.1:8747',
+          token: 'shared-token',
+          platform: 'desktop',
+          hasServer: true,
+          transport: 'ws',
+        })
+        const report = await w.engine.syncPeer('device-a', false)
+        const retry = w.engine.status().peers.find((peer) => peer.peer.id === 'device-a')?.retry
+        return { report, retry }
+      } finally {
+        w.engine.dispose()
+      }
+    }
+    for (const text of ['apply failed: upstream timeout', 'invalid token while writing note']) {
+      const err = new SyncHttpError(text, 500)
+      err.dataPlane = true
+      const { report, retry } = await attempt(err)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe(text)
+      expect(retry?.failures).toBe(1)
+      expect(retry?.stopped ?? false).toBe(false)
+    }
+    const auth = await attempt(new SyncHttpError('unauthorized', 401))
+    expect(auth.report.error).toBe('unauthorized')
+    expect(auth.retry?.stopped).toBe(true)
+  })
+})

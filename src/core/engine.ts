@@ -868,6 +868,8 @@ export class SyncEngine {
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
     let holdingLocalWrite = false
+    // N1/M2：重试更新用本轮真实失败类别（connection 才可能不可恢复停止；busy/data 文本只退避）
+    let retryFailureCode: DiagnosisCode | undefined
     try {
       // 本机写互斥：与入站写请求、受保护 rescan、本地 UI 写串行；排队期间 dispose 则退出不开始同步
       const acquired = await this.localWrite.enterOutbound()
@@ -958,8 +960,11 @@ export class SyncEngine {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
       this.lastError = message
+      const failureKind = syncFailureKind(error)
+      // 重试档位只把真实连接/认证类失败按诊断码判断不可恢复；busy/data（含 5xx 数据面文本）一律不 stopped
+      retryFailureCode = failureKind === 'connection' ? classifyFailure(error) : 'unknown'
       // N1：只有连接/认证类失败写设备 lastFailure；busy/数据面/写盘错误只留 report/台账/摘要
-      if (syncFailureKind(error) === 'connection') {
+      if (failureKind === 'connection') {
         recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
         await this.deps.saveSettings()
       }
@@ -984,7 +989,7 @@ export class SyncEngine {
         // 到达对端后仅被本机删除保护拦下，连接本身是通的
         this.updateRetryAfterSync(peerId, true, manual, 'ok')
       } else if (report.error) {
-        this.updateRetryAfterSync(peerId, false, manual, classifyFailure(report.error))
+        this.updateRetryAfterSync(peerId, false, manual, retryFailureCode ?? classifyFailure(report.error))
       }
     }
     return report
