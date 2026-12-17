@@ -98,7 +98,7 @@ function clampLimit(value: number | undefined, fallback: number): number {
   return Math.min(Math.floor(value), fallback)
 }
 
-function resolveXmlLimits(partial?: Partial<XmlLimits>): XmlLimits {
+export function resolveXmlLimits(partial?: Partial<XmlLimits>): XmlLimits {
   return {
     maxXmlBytes: clampLimit(partial?.maxXmlBytes, DEFAULT_XML_LIMITS.maxXmlBytes),
     maxXmlDepth: clampLimit(partial?.maxXmlDepth, DEFAULT_XML_LIMITS.maxXmlDepth),
@@ -162,7 +162,7 @@ export function normalizeEtag(raw: string | undefined | null): string | undefine
 
 // ───────────────────────────── 极简 XML（无 DOMParser，只服务 PROPFIND） ─────────────────────────────
 
-interface XmlNode {
+export interface XmlNode {
   name: string
   children: XmlNode[]
   text: string
@@ -280,6 +280,11 @@ function parseXmlTree(xml: string, limits: XmlLimits): XmlNode {
   if (stack.length !== 1) fail('unclosed XML element')
   if (root.children.length !== 1) fail('XML must have a single root element')
   return root.children[0]!
+}
+
+/** 通用安全 XML 解析入口（S3Store 复用；不展开 DTD/外部实体，受 XmlLimits 上限约束；只允许调小上限） */
+export function parseXmlDocument(xml: string, limits?: Partial<XmlLimits>): XmlNode {
+  return parseXmlTree(xml, resolveXmlLimits(limits))
 }
 
 function parseHttpUrl(raw: string): URL {

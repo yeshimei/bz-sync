@@ -53,6 +53,12 @@ export type RemoteErrorCode =
   | 'network'
   | 'xml-parse'
   | 'remote-too-large'
+  | 'signature-mismatch'
+  | 'access-denied'
+  | 'clock-skew'
+  | 'slow-down'
+  | 's3-list-truncated'
+  | 'bad-request'
   | `http-${number}`
 
 export interface RemoteErrorExtra {
@@ -120,7 +126,7 @@ export function remoteRetryDelay(error: unknown, attempt: number, opts: RetryOpt
   const attemptNo = Number.isFinite(attempt) ? Math.max(1, Math.floor(attempt)) : 1
   if (
     error instanceof RemoteError &&
-    error.code === 'rate-limited' &&
+    (error.code === 'rate-limited' || error.code === 'slow-down') &&
     typeof error.retryAfterMs === 'number' &&
     Number.isFinite(error.retryAfterMs)
   ) {
@@ -283,6 +289,7 @@ export function isRetryableRemoteError(error: unknown): boolean {
     (error.code === 'timeout' ||
       error.code === 'network' ||
       error.code === 'server-error' ||
-      error.code === 'rate-limited')
+      error.code === 'rate-limited' ||
+      error.code === 'slow-down')
   )
 }
