@@ -2,8 +2,9 @@
 import { PluginSettingTab, Setting, type Plugin } from 'obsidian'
 
 import { hasWebCrypto } from '../core/crypto'
+import { peerConnectionState } from '../core/diagnosis'
 import { hostOfAddress, isPrivateLanIPv4 } from '../platform/lan-address'
-import { addressReasonText, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
+import { addressReasonText, diagnosisText, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText } from './common'
 import { ConfirmModal, PairModal } from './center'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
@@ -171,16 +172,35 @@ export class SyncSettingTab extends PluginSettingTab {
     for (const peer of this.host.settings.peers) {
       const row = makeCard(el, 'bz-sync-peer-setting')
       const main = row.createDiv('bz-sync-peer-main')
-      main.createDiv({ text: peer.name, cls: 'bz-sync-peer-name' })
+      const state = peerConnectionState(peer)
+      const nameRow = main.createDiv({ cls: 'bz-sync-peer-name' })
+      nameRow.createSpan({ text: peer.name })
+      nameRow.createSpan({ text: peerStateText(t, state), cls: 'bz-sync-tag' })
       if (peer.address) {
         const transport = peer.transport === 'ws' ? 'WebSocket' : 'HTTP'
         main.createDiv({ text: `${peer.address} · ${transport}`, cls: 'bz-sync-mono bz-sync-muted' })
       }
       main.createDiv({
-        text: t('settings.peers.lastSync', { t: formatRelative(peer.lastSyncAt, t) }),
+        text: peer.lastSuccessAt
+          ? t('center.lastSuccess', { t: formatRelative(peer.lastSuccessAt, t) })
+          : t('settings.peers.lastSync', { t: formatRelative(peer.lastSyncAt, t) }),
         cls: 'bz-sync-muted',
       })
+      if (peer.lastFailure) {
+        main.createDiv({
+          text: t('center.lastFailure', {
+            e: diagnosisText(t, peer.lastFailure.code),
+            t: formatRelative(peer.lastFailure.at, t),
+          }),
+          cls: 'bz-sync-error',
+        })
+      }
       const actions = row.createDiv('bz-sync-actions')
+      if (peer.address) {
+        makeButton(actions, t('center.testConnection'), () => {
+          void this.host.testPeer(peer.id).then(() => this.display())
+        }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
+      }
       if (peer.hasServer) {
         makeButton(actions, t('settings.peers.sync'), () => void this.host.syncPeer(peer.id), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
       } else {

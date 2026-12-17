@@ -136,3 +136,30 @@ export function normalizeErrorCode(raw: unknown): DiagnosisCode {
 export function classifyFailure(error: unknown): DiagnosisCode {
   return normalizeErrorCode(error)
 }
+
+export interface PeerDiagnosisState {
+  lastFailure?: { code: DiagnosisCode; at: number }
+  lastSuccessAt?: number
+}
+
+export type PeerConnectionState = 'never' | 'ok' | 'failed' | 'syncing'
+
+/** 设备行状态：同步中 > 最新一次失败 > 有成功记录 > 从未连上。 */
+export function peerConnectionState(peer: PeerDiagnosisState, syncing = false): PeerConnectionState {
+  if (syncing) return 'syncing'
+  if (peer.lastFailure && (!peer.lastSuccessAt || peer.lastFailure.at >= peer.lastSuccessAt)) return 'failed'
+  if (peer.lastSuccessAt) return 'ok'
+  return 'never'
+}
+
+/** 成功只更新成功时间，失败只更新失败分类与时间：两份记录互不覆盖。 */
+export function recordPeerDiagnosis(
+  peer: PeerDiagnosisState,
+  result: { ok: boolean; code: DiagnosisCode; at: number },
+): void {
+  if (result.ok) {
+    peer.lastSuccessAt = result.at
+    return
+  }
+  peer.lastFailure = { code: result.code === 'ok' ? 'unknown' : result.code, at: result.at }
+}

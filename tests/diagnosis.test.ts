@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
-import { classifyFailure, isValidAddress, normalizeAddress, normalizeErrorCode } from '../src/core/diagnosis'
+import {
+  classifyFailure,
+  isValidAddress,
+  normalizeAddress,
+  normalizeErrorCode,
+  peerConnectionState,
+  recordPeerDiagnosis,
+  type PeerDiagnosisState,
+} from '../src/core/diagnosis'
 
 describe('diagnosis codes', () => {
   it('把传输/HTTP/配对错误归到稳定分类码，HTTP 状态码保留', () => {
@@ -36,5 +44,26 @@ describe('diagnosis codes', () => {
     }
     expect(normalizeAddress(' http://192.168.1.5:8747/ ')).toBe('192.168.1.5:8747')
     expect(normalizeAddress('not an address')).toBe('')
+  })
+
+  it('逐设备成功/失败互不覆盖，设备行状态按最新时间与同步中优先', () => {
+    const peer: PeerDiagnosisState = {}
+    expect(peerConnectionState(peer)).toBe('never')
+    recordPeerDiagnosis(peer, { ok: true, code: 'ok', at: 100 })
+    expect(peer).toEqual({ lastSuccessAt: 100 })
+    expect(peerConnectionState(peer)).toBe('ok')
+    recordPeerDiagnosis(peer, { ok: false, code: 'timeout', at: 200 })
+    expect(peer).toEqual({ lastSuccessAt: 100, lastFailure: { code: 'timeout', at: 200 } })
+    expect(peerConnectionState(peer)).toBe('failed')
+    expect(peerConnectionState(peer, true)).toBe('syncing')
+    recordPeerDiagnosis(peer, { ok: true, code: 'ok', at: 300 })
+    expect(peer).toEqual({ lastSuccessAt: 300, lastFailure: { code: 'timeout', at: 200 } })
+    expect(peerConnectionState(peer)).toBe('ok')
+    recordPeerDiagnosis(peer, { ok: false, code: 'http-502', at: 300 })
+    expect(peerConnectionState(peer)).toBe('failed')
+    const other: PeerDiagnosisState = {}
+    recordPeerDiagnosis(other, { ok: false, code: 'address-invalid', at: 5 })
+    expect(peerConnectionState(other)).toBe('failed')
+    expect(other.lastSuccessAt).toBeUndefined()
   })
 })

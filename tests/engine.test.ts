@@ -358,4 +358,29 @@ describe('sync engine', () => {
       expect(data.books[0]!.notes.highlights.map((item) => item.id).sort()).toEqual(['h1', 'h2', 'h3'])
     }
   })
+
+  it('records per-peer last success and last failure without overwriting each other', async () => {
+    const peer = b.settings.peers.find((item) => item.id === 'device-a')!
+    const before = Date.now()
+    const ok = await b.engine.syncPeer('device-a', true)
+    expect(ok.ok).toBe(true)
+    expect(peer.lastSuccessAt).toBeGreaterThanOrEqual(before)
+    expect(peer.lastFailure).toBeUndefined()
+    const firstSuccess = peer.lastSuccessAt!
+
+    a.server!.close()
+    const failed = await b.engine.syncPeer('device-a', true)
+    expect(failed.ok).toBe(false)
+    expect(peer.lastFailure?.code).toBe('unreachable')
+    expect(peer.lastFailure?.at).toBeGreaterThanOrEqual(firstSuccess)
+    expect(peer.lastSuccessAt).toBe(firstSuccess)
+    const failureAt = peer.lastFailure!.at
+
+    await a.startServer()
+    peer.address = `127.0.0.1:${a.server!.port}`
+    const again = await b.engine.syncPeer('device-a', true)
+    expect(again.ok).toBe(true)
+    expect(peer.lastFailure).toEqual({ code: 'unreachable', at: failureAt })
+    expect(peer.lastSuccessAt).toBeGreaterThan(failureAt)
+  })
 })

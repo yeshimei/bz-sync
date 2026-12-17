@@ -8,6 +8,7 @@ import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from '
 import { normalizeVaultPath, shouldIgnore } from './path'
 import { planFiles, type PlanItem } from './planner'
 import { checkDeleteGuard } from './delete-guard'
+import { classifyFailure, recordPeerDiagnosis } from './diagnosis'
 import {
   emptyState,
   mergeAgreement,
@@ -455,6 +456,8 @@ export class SyncEngine {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
       this.lastError = message
+      recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
+      await this.deps.saveSettings()
       await this.ledger.append({
         at,
         peerId,
@@ -578,6 +581,7 @@ export class SyncEngine {
       )
       peer.lastSyncAt = Date.now()
       peer.lastSeenAt = Date.now()
+      recordPeerDiagnosis(peer, { ok: true, code: 'ok', at: Date.now() })
       this.lastSyncAt = Date.now()
       this.lastError = undefined
       report.ok = true

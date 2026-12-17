@@ -288,6 +288,8 @@
 
 .bz-sync-peer-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   flex: 0 0 auto;
 }
@@ -644,6 +646,10 @@
 .is-mobile .bz-sync-peer-setting {
   align-items: flex-start;
   flex-direction: column;
+}
+
+.is-mobile .bz-sync-peer-actions {
+  justify-content: flex-start;
 }
 
 .is-mobile .bz-sync-modal .bz-sync-footer {
