@@ -175,6 +175,10 @@ export const zh = {
   'center.online': '已连接',
   'center.offline': '等待连接',
   'center.waitingPeer': '等待对方来连',
+  'center.editAddress': '修改地址',
+  'center.editAddressTitle': '修改设备地址',
+  'center.editAddressDesc': '填写对方当前的地址（如 192.168.1.5:8747），保存后立即测试。',
+  'center.saveAndTest': '保存并测试',
 
   'conflicts.title': '冲突中心',
   'conflicts.empty': '没有冲突。两边改到同一处时，会出现在这里。',
@@ -450,6 +454,10 @@ export const en: Record<I18nKey, string> = {
   'center.online': 'Connected',
   'center.offline': 'Waiting',
   'center.waitingPeer': 'Waiting for it to connect',
+  'center.editAddress': 'Edit address',
+  'center.editAddressTitle': 'Edit device address',
+  'center.editAddressDesc': 'Enter the other device’s current address (e.g. 192.168.1.5:8747). It is saved and tested immediately.',
+  'center.saveAndTest': 'Save and test',
 
   'conflicts.title': 'Conflict center',
   'conflicts.empty': 'No conflicts. When both devices change the same spot, it shows up here.',
