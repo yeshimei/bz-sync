@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { testPeerConnection } from '../src/platform/diagnose'
+import { testPeerCandidates, testPeerConnection } from '../src/platform/diagnose'
 import { pairWithPeer, SyncHttpError, type HttpFn } from '../src/platform/client'
 
 function helloResponse(overrides: Record<string, unknown> = {}): { status: number; text: string } {
@@ -127,6 +127,57 @@ describe('testPeerConnection', () => {
     await expect(
       testPeerConnection({ ...base, http: pingAnswer(401, { ok: false, error: 'bad-envelope' }) }),
     ).resolves.toMatchObject({ code: 'encryption-failed' })
+  })
+
+  it('候补测试按顺序跳过非法/重复地址，可恢复失败继续下一个，命中后返回地址并停止', async () => {
+    const calls: string[] = []
+    const http: HttpFn = async (req) => {
+      const host = new URL(req.url).host
+      calls.push(host)
+      const body = JSON.parse(req.body) as { op: string }
+      if (host === '192.168.1.20:8747') return { status: 404, text: 'Not Found' }
+      if (host === '192.168.1.21:8747') {
+        if (body.op === 'hello') return helloResponse({ deviceId: 'peer-1', deviceName: '书房电脑', platform: 'desktop' })
+        if (body.op === 'ping') return { status: 200, text: JSON.stringify({ ok: true }) }
+      }
+      return { status: 500, text: 'unexpected' }
+    }
+    const outcome = await testPeerCandidates({
+      candidates: ['bad', '192.168.1.20:8747', 'http://192.168.1.20:8747/', '192.168.1.21:8747', '192.168.1.22:8747'],
+      http,
+      token: 'test-token',
+      deviceId: 'me',
+      encryption: false,
+      expectedDeviceId: 'peer-1',
+      now: () => 42,
+    })
+    expect(outcome.tried).toEqual(['192.168.1.20:8747', '192.168.1.21:8747'])
+    expect(outcome.address).toBe('192.168.1.21:8747')
+    expect(outcome.result).toMatchObject({ ok: true, code: 'ok', at: 42, deviceName: '书房电脑', platform: 'desktop' })
+    expect(calls.filter((host) => host === '192.168.1.20:8747')).toHaveLength(1)
+    expect(calls.filter((host) => host === '192.168.1.21:8747').length).toBeGreaterThanOrEqual(2)
+    expect(calls.some((host) => host === '192.168.1.22:8747')).toBe(false)
+  })
+
+  it('候补测试遇不可恢复分类（设备身份不符）立即停止，不再请求后面的候补', async () => {
+    const calls: string[] = []
+    const http: HttpFn = async (req) => {
+      calls.push(new URL(req.url).host)
+      return helloResponse({ deviceId: 'other-device', deviceName: '别的设备', platform: 'desktop' })
+    }
+    const outcome = await testPeerCandidates({
+      candidates: ['192.168.1.20:8747', '192.168.1.21:8747'],
+      http,
+      token: 'test-token',
+      deviceId: 'me',
+      encryption: false,
+      expectedDeviceId: 'peer-1',
+      now: () => 9,
+    })
+    expect(outcome.tried).toEqual(['192.168.1.20:8747'])
+    expect(outcome.address).toBeUndefined()
+    expect(outcome.result).toMatchObject({ ok: false, code: 'device-mismatch', at: 9 })
+    expect(calls).toEqual(['192.168.1.20:8747'])
   })
 
   it('配对预检保留对端的配对错误码与协议错误，不压成笼统 HTTP 状态', async () => {

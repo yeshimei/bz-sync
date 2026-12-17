@@ -62,6 +62,12 @@ describe('peer address memory', () => {
     expect(recordPeerDiscovery(peer, 'not-an-address')).toBe(false)
     expect(peer.lastDiscoveredAddress).toBe('192.168.1.9:8747')
     expect(peer.address).toBe('192.168.1.5:8747')
+
+    // 即使当前地址为空（如等待配对的旧配置），UDP 发现也只作候补，绝不直接填当前地址
+    const empty = makePeer({ address: '', lastGoodAddress: undefined })
+    expect(recordPeerDiscovery(empty, '192.168.1.7:8747')).toBe(true)
+    expect(empty.address).toBe('')
+    expect(empty.lastDiscoveredAddress).toBe('192.168.1.7:8747')
   })
 
   it('只有验证成功才把归一地址同时写成当前地址与上次可用地址；非法值不动', () => {

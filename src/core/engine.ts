@@ -10,6 +10,7 @@ import { planFiles, type PlanItem } from './planner'
 import { checkDeleteGuard } from './delete-guard'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type DiagnosisCode } from './diagnosis'
 import { backoffDelay, isUnrecoverableCode } from './backoff'
+import { markPeerAddressGood, peerAddressCandidates } from './peer-address'
 import {
   emptyState,
   mergeAgreement,
@@ -39,7 +40,8 @@ import { ReaderAdapter } from './adapters/bz-reader'
 import { BlobStore, ConflictStore, LedgerStore, UndoStore, VersionStore, type PluginStore } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
-import { PeerClient, type HttpFn, type PeerTransport } from '../platform/client'
+import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../platform/client'
+import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerConnection } from '../platform/diagnose'
 
 /** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
 export interface EngineClock {
@@ -650,22 +652,63 @@ export class SyncEngine {
     if (manual) this.beginManualSync(peerId)
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
-    let client: PeerTransport | null = null
     try {
       await this.scanAll()
-      if (!peer.address || !peer.token) throw new Error('peer-not-paired')
-      const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
-      try {
-        client = this.makePeerClient(peer, settings.encryption, primary)
-        await this.runPeerSync(peer, client, report, settings, at, manual)
-      } catch (error) {
-        if (primary !== 'ws' || !this.isTransportFailure(error)) throw error
-        client?.close?.()
-        client = this.makePeerClient(peer, settings.encryption, 'http')
+      const candidates = peerAddressCandidates(peer)
+      if (!peer.token || candidates.length === 0) throw new Error('peer-not-paired')
+      let finalError: Error | null = null
+      let finished = false
+      for (const candidate of candidates) {
+        // 当前 address 是用户/配对写入的可信地址；上次可用/发现候补必须先短超时预检
+        // （hello.deviceId 必须等于 peer.id，且带令牌 ping 成功）才允许参与完整同步。
+        if (candidate.source !== 'current') {
+          const probe = await testPeerConnection({
+            address: candidate.address,
+            http: this.deps.http,
+            token: peer.token,
+            deviceId: this.deps.state.deviceId,
+            deviceName: this.deps.deviceName(),
+            platform: this.deps.platform,
+            encryption: settings.encryption,
+            expectedDeviceId: peer.id,
+            timeoutMs: CANDIDATE_PROBE_TIMEOUT_MS,
+          })
+          if (!probe.ok) {
+            finalError = new SyncHttpError(
+              probe.code,
+              probe.code.startsWith('http-') ? Number(probe.code.slice(5)) : 0,
+            )
+            if (isUnrecoverableCode(probe.code)) break
+            continue
+          }
+        }
         this.resetReport(report)
-        await this.runPeerSync(peer, client, report, settings, at, manual)
-        // 只对当轮回退 HTTP：不写回 peer.transport，下一轮仍先试 WS
+        try {
+          await this.attemptPeerSync(peer, candidate.address, report, settings, at, manual)
+        } catch (error) {
+          const failure = error instanceof Error ? error : new Error(String(error))
+          finalError = failure
+          this.resetReport(report)
+          if (isUnrecoverableCode(classifyFailure(failure))) break
+          continue
+        }
+        if (report.ok) {
+          // 整体同步成功才切换地址并记住上次可用；候补此前已通过身份 + 鉴权预检
+          markPeerAddressGood(peer, candidate.address)
+          await this.deps.saveSettings()
+          finalError = null
+          finished = true
+          break
+        }
+        if (report.error === 'delete-guard') {
+          // 连接/鉴权正常但被本机删除保护拦下：不算成功同步，不刷地址，也不再换候选
+          finalError = null
+          finished = true
+          break
+        }
+        finalError = new Error(report.error ?? 'unknown')
       }
+      if (!finished) throw finalError ?? new Error('peer-not-paired')
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
@@ -681,7 +724,6 @@ export class SyncEngine {
         detail: message,
       })
     } finally {
-      client?.close?.()
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
     }
@@ -692,6 +734,31 @@ export class SyncEngine {
       this.updateRetryAfterSync(peerId, false, manual, classifyFailure(report.error))
     }
     return report
+  }
+
+  /** 在一个地址上完成一轮同步：WS 优先，传输失败只对当轮回退 HTTP（不写回 transport）。 */
+  private async attemptPeerSync(
+    peer: PeerConfig,
+    address: string,
+    report: SyncReport,
+    settings: Settings,
+    at: number,
+    manual: boolean,
+  ): Promise<void> {
+    const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
+    let client: PeerTransport | null = null
+    try {
+      client = this.makePeerClient(peer, settings.encryption, primary, address)
+      await this.runPeerSync(peer, client, report, settings, at, manual)
+    } catch (error) {
+      if (primary !== 'ws' || !this.isTransportFailure(error)) throw error
+      client?.close?.()
+      client = this.makePeerClient(peer, settings.encryption, 'http', address)
+      this.resetReport(report)
+      await this.runPeerSync(peer, client, report, settings, at, manual)
+    } finally {
+      client?.close?.()
+    }
   }
 
   private resetReport(report: SyncReport): void {
@@ -828,9 +895,10 @@ export class SyncEngine {
     peer: PeerConfig,
     encryption: boolean,
     transport: 'ws' | 'http',
+    address = peer.address,
   ): PeerTransport {
     const base = {
-      address: peer.address,
+      address,
       token: peer.token,
       deviceId: this.deps.state.deviceId,
       deviceName: this.deps.deviceName(),

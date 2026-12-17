@@ -33,6 +33,7 @@ class Node {
       clock?: EngineClock
       isForeground?: () => boolean
       createWsClient?: EngineDeps['createWsClient']
+      http?: HttpFn
     } = {},
   ) {
     this.id = id
@@ -51,7 +52,7 @@ class Node {
       state: this.state,
       saveState: async () => {},
       saveSettings: async () => {},
-      http: httpFn,
+      http: opts.http ?? httpFn,
       isMobile: false,
       platform: 'desktop',
       deviceName: () => this.settings.deviceName,
@@ -106,6 +107,27 @@ class Node {
 
 function text(node: Node, path: string): string {
   return node.port.text(path)
+}
+
+async function closedPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+function countingHttp(): { http: HttpFn; hosts: string[] } {
+  const hosts: string[] = []
+  const wrapped: HttpFn = async (req) => {
+    hosts.push(new URL(req.url).host)
+    return httpFn(req)
+  }
+  return { http: wrapped, hosts }
 }
 
 async function waitFor(condition: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -677,6 +699,182 @@ describe('sync retry scheduling', () => {
       const second = await w.engine.syncPeer('device-a', true)
       expect(second.ok).toBe(true)
       expect(wsAttempts).toBe(2)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+})
+
+describe('peer address self-healing', () => {
+  let a: Node
+  let port: number
+
+  beforeEach(async () => {
+    a = new Node('device-a', { 'notes/a.md': 'from a' })
+    await a.init()
+    await a.startServer()
+    port = a.server!.port
+    a.addPeer({ id: 'device-b', name: 'B', address: `127.0.0.1:${port}`, token: 'shared-token', platform: 'desktop', hasServer: false })
+  })
+
+  afterEach(() => {
+    a.engine.dispose()
+    a.server?.close()
+  })
+
+  it('successful sync remembers the current address as lastGoodAddress', async () => {
+    const w = new Node('device-b')
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${port}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(peer.address).toBe(`127.0.0.1:${port}`)
+      expect(peer.lastGoodAddress).toBe(peer.address)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('falls back through current → lastGood → discovered in order and switches address only after the sync succeeds', async () => {
+    const dead1 = await closedPort()
+    const dead2 = await closedPort()
+    const { http: counted, hosts } = countingHttp()
+    const w = new Node('device-b', {}, { http: counted })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${dead1}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = `127.0.0.1:${dead2}`
+      peer.lastDiscoveredAddress = `127.0.0.1:${port}`
+
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(true)
+      expect(report.pulled).toBe(1)
+      expect(peer.address).toBe(`127.0.0.1:${port}`)
+      expect(peer.lastGoodAddress).toBe(`127.0.0.1:${port}`)
+      expect(text(w, 'notes/a.md')).toBe('from a')
+
+      expect(hosts[0]).toBe(`127.0.0.1:${dead1}`)
+      const dead2Index = hosts.indexOf(`127.0.0.1:${dead2}`)
+      const liveIndex = hosts.indexOf(`127.0.0.1:${port}`)
+      expect(dead2Index).toBeGreaterThan(0)
+      expect(liveIndex).toBeGreaterThan(dead2Index)
+      expect(hosts.filter((host) => host === `127.0.0.1:${port}`).length).toBeGreaterThanOrEqual(4)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('forged discovered candidate (hello deviceId mismatch) never changes address, lastGood or authenticates', async () => {
+    const dead1 = await closedPort()
+    const dead2 = await closedPort()
+    const rogue = new Node('device-rogue', { 'notes/rogue.md': 'rogue' })
+    await rogue.init()
+    await rogue.startServer()
+    const { http: counted, hosts } = countingHttp()
+    const w = new Node('device-b', {}, { http: counted })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${dead1}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = `127.0.0.1:${dead2}`
+      peer.lastDiscoveredAddress = `127.0.0.1:${rogue.server!.port}`
+
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('device-mismatch')
+      expect(peer.address).toBe(`127.0.0.1:${dead1}`)
+      expect(peer.lastGoodAddress).toBe(`127.0.0.1:${dead2}`)
+      expect(peer.lastFailure).toMatchObject({ code: 'device-mismatch' })
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({ stopped: true })
+      expect(hosts.filter((host) => host === `127.0.0.1:${rogue.server!.port}`)).toHaveLength(1)
+      expect(text(rogue, 'notes/rogue.md')).toBe('rogue')
+    } finally {
+      w.engine.dispose()
+      rogue.engine.dispose()
+      rogue.server?.close()
+    }
+  })
+
+  it('all candidates failing reports the last failure, keeps addresses, and obeys S2 backoff', async () => {
+    const dead1 = await closedPort()
+    const dead2 = await closedPort()
+    const clock = new ManualClock()
+    const w = new Node('device-b', {}, { clock })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${dead1}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = `127.0.0.1:${dead2}`
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('unreachable')
+      expect(peer.address).toBe(`127.0.0.1:${dead1}`)
+      expect(peer.lastGoodAddress).toBe(`127.0.0.1:${dead2}`)
+      expect(peer.lastFailure).toMatchObject({ code: 'unreachable' })
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({ failures: 1, stopped: false })
+      expect(clock.pendingDelays()).toEqual([5_000])
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('an unrecoverable probe failure on one candidate stops before attempting later candidates', async () => {
+    const dead = await closedPort()
+    const locked = new Node('device-a')
+    await locked.init()
+    await locked.startServer()
+    const { http: counted, hosts } = countingHttp()
+    const w = new Node('device-b', {}, { http: counted })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${dead}`, token: 'shared-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      const lockedAddress = `127.0.0.1:${locked.server!.port}`
+      peer.lastGoodAddress = lockedAddress
+      peer.lastDiscoveredAddress = `127.0.0.1:${port}`
+
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('unauthorized')
+      expect(peer.address).toBe(`127.0.0.1:${dead}`)
+      expect(peer.lastGoodAddress).toBe(lockedAddress)
+      expect(peer.lastDiscoveredAddress).toBe(`127.0.0.1:${port}`)
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({
+        failures: 1,
+        stopped: true,
+      })
+      // 最后一个候补是合法且可同步的地址，但前一候补鉴权失败后不得再试它
+      expect(hosts.filter((host) => host === `127.0.0.1:${port}`)).toEqual([])
+      // locked 上只有未鉴权 hello + 带令牌 ping 各一次，之后停止
+      expect(hosts.filter((host) => host === lockedAddress)).toHaveLength(2)
+    } finally {
+      w.engine.dispose()
+      locked.engine.dispose()
+      locked.server?.close()
+    }
+  })
+
+  it('an unrecoverable error on the trusted current address stops before probing any candidate', async () => {
+    const dead = await closedPort()
+    const { http: counted, hosts } = countingHttp()
+    const w = new Node('device-b', {}, { http: counted })
+    try {
+      await w.init()
+      w.addPeer({ id: 'device-a', name: 'A', address: `127.0.0.1:${port}`, token: 'wrong-token', platform: 'desktop', hasServer: true })
+      const peer = w.settings.peers.find((item) => item.id === 'device-a')!
+      peer.lastGoodAddress = `127.0.0.1:${dead}`
+      peer.lastDiscoveredAddress = `127.0.0.1:${await closedPort()}`
+      const report = await w.engine.syncPeer('device-a', false)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('unauthorized')
+      expect(peer.address).toBe(`127.0.0.1:${port}`)
+      expect(peer.lastGoodAddress).toBe(`127.0.0.1:${dead}`)
+      expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({ stopped: true })
+      expect(hosts.length).toBeGreaterThan(0)
+      expect(hosts.every((host) => host === `127.0.0.1:${port}`)).toBe(true)
     } finally {
       w.engine.dispose()
     }
