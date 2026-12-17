@@ -1,4 +1,4 @@
-/** S7 发现一键配对 UI：请求端等待状态弹层 + 对端桌面确认弹层。 */
+/** S7 发现一键配对 UI：请求端输入目标屏幕确认码/等待状态 + 对端桌面确认弹层（码由对端本机生成）。 */
 import { Modal } from 'obsidian'
 
 import type { DiscoveredPeer } from '../platform/discovery'
@@ -37,6 +37,8 @@ export function lanPairErrorText(t: T, error: unknown): string {
       return t('lanPair.error.expired')
     case 'pair-code-wrong':
       return t('lanPair.error.wrongCode')
+    case 'pair-code-required':
+      return t('lanPair.error.codeRequired')
     case 'too-many-attempts':
       return t('lanPair.error.rateLimited')
     default:
@@ -44,16 +46,19 @@ export function lanPairErrorText(t: T, error: unknown): string {
   }
 }
 
-/** 请求端：显示一次性确认码与等待状态；可取消；允许后自动完成配对并落 peer。 */
+/** 请求端：提示输入目标设备屏幕上的 6 位确认码（不在本机生成/显示码），显示等待/已允许/取消状态。 */
 export class LanPairModal extends Modal {
   private host: SyncHost
   private peer: DiscoveredPeer
   private controller = new AbortController()
   private closed = false
   private finished = false
-  private code = ''
   private status = 'connecting'
   private error = ''
+  private awaitingCode = false
+  private codeInput = ''
+  private codeError = ''
+  private resolveCode: ((code: string) => void) | null = null
 
   constructor(host: SyncHost, peer: DiscoveredPeer) {
     super(host.app)
@@ -72,7 +77,37 @@ export class LanPairModal extends Modal {
       this.closed = true
       this.controller.abort()
     }
+    const resolve = this.resolveCode
+    this.resolveCode = null
+    this.awaitingCode = false
+    resolve?.('')
     this.contentEl.empty()
+  }
+
+  private askCode(): Promise<string> {
+    if (this.closed) return Promise.resolve('')
+    this.awaitingCode = true
+    this.codeInput = ''
+    this.codeError = ''
+    this.status = 'waiting'
+    this.render()
+    return new Promise<string>((resolve) => {
+      this.resolveCode = resolve
+    })
+  }
+
+  private submitCode(): void {
+    if (!/^\d{6}$/.test(this.codeInput)) {
+      this.codeError = this.host.t('lanPair.codeInvalid')
+      this.render()
+      return
+    }
+    const resolve = this.resolveCode
+    this.resolveCode = null
+    this.awaitingCode = false
+    this.codeError = ''
+    resolve?.(this.codeInput)
+    this.render()
   }
 
   private async run(): Promise<void> {
@@ -80,12 +115,7 @@ export class LanPairModal extends Modal {
     try {
       await this.host.pairDiscovered(this.peer, {
         signal: this.controller.signal,
-        onCode: (code) => {
-          if (this.closed) return
-          this.code = code
-          this.status = 'waiting'
-          this.render()
-        },
+        requestCode: () => this.askCode(),
         onStatus: (status) => {
           if (this.closed) return
           this.status = status
@@ -98,6 +128,7 @@ export class LanPairModal extends Modal {
     } catch (error) {
       if (this.closed) return
       this.finished = true
+      this.awaitingCode = false
       this.error = lanPairErrorText(t, error)
       this.status = 'error'
       this.render()
@@ -110,10 +141,32 @@ export class LanPairModal extends Modal {
     el.empty()
     el.createEl('h2', { text: t('lanPair.targetTitle', { name: this.peer.deviceName }), cls: 'bz-sync-title' })
     el.createDiv({ text: t('lanPair.targetDesc'), cls: 'bz-sync-muted' })
-    const codeBox = el.createDiv('bz-sync-pair-code')
-    codeBox.createDiv({ text: t('lanPair.codeLabel'), cls: 'bz-sync-muted' })
-    codeBox.createDiv({ text: this.code || '------', cls: 'bz-sync-pair-code-value' })
-    if (this.error) {
+
+    if (this.awaitingCode && !this.finished) {
+      const box = el.createDiv('bz-sync-pair-code')
+      box.createDiv({ text: t('lanPair.codePrompt'), cls: 'bz-sync-muted' })
+      const input = box.createEl('input', { cls: 'bz-sync-code-input' })
+      input.type = 'text'
+      input.inputMode = 'numeric'
+      input.maxLength = 6
+      input.autocomplete = 'off'
+      input.placeholder = t('lanPair.codePlaceholder')
+      input.value = this.codeInput
+      input.addEventListener('input', () => {
+        this.codeInput = input.value.replace(/\D/g, '').slice(0, 6)
+        input.value = this.codeInput
+        this.codeError = ''
+      })
+      makeButton(box, t('lanPair.codeSubmit'), () => this.submitCode(), 'bz-sync-btn bz-sync-btn-primary')
+      if (this.codeError) {
+        el.createDiv({ text: this.codeError, cls: 'bz-sync-error' })
+      } else {
+        el.createDiv({
+          text: this.status === 'allowed' ? t('lanPair.status.allowed') : t('lanPair.status.waiting'),
+          cls: 'bz-sync-muted',
+        })
+      }
+    } else if (this.error) {
       el.createDiv({ text: this.error, cls: 'bz-sync-error' })
     } else {
       el.createDiv({
@@ -125,6 +178,8 @@ export class LanPairModal extends Modal {
         cls: 'bz-sync-muted',
       })
     }
+
+    el.createDiv({ text: t('lanPair.securityHint'), cls: 'bz-sync-muted bz-sync-note' })
     const footer = el.createDiv('bz-sync-footer')
     makeButton(
       footer,
@@ -135,12 +190,14 @@ export class LanPairModal extends Modal {
   }
 }
 
-/** 对端桌面：显示请求设备名与相同一次性确认码，允许/拒绝均在本地状态机校验过期与一次性。 */
+/** 对端桌面：显示请求设备名与本机生成的一次性确认码；过期/消失自动关闭并清码。 */
 export class LanPairConfirmModal extends Modal {
   private host: SyncHost
   private request: LanPairPendingView
   private busy = false
   private error = ''
+  private timer: number | null = null
+  private answered = false
 
   constructor(host: SyncHost, request: LanPairPendingView) {
     super(host.app)
@@ -151,9 +208,29 @@ export class LanPairConfirmModal extends Modal {
   override onOpen(): void {
     this.modalEl.addClass('bz-sync-modal')
     this.render()
+    this.timer = window.setInterval(() => {
+      const current = this.host.pendingPairRequests().find((item) => item.id === this.request.id)
+      if (!current) {
+        this.close()
+        return
+      }
+      this.request = current
+    }, 1_000)
+    ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
 
   override onClose(): void {
+    if (this.timer !== null) {
+      window.clearInterval(this.timer)
+      this.timer = null
+    }
+    // 未作答就关闭/过期消失：拒绝待确认请求并让目标端清掉本机确认码，不留下无法再打开的 pending
+    if (!this.answered) {
+      this.answered = true
+      void this.host.respondPairRequest(this.request.id, false)
+    }
+    // 关闭后不在本机内存保留确认码
+    this.request = { ...this.request, code: '' }
     this.contentEl.empty()
   }
 
@@ -164,6 +241,7 @@ export class LanPairConfirmModal extends Modal {
     const result = await this.host.respondPairRequest(this.request.id, allow)
     this.busy = false
     if (result.ok) {
+      this.answered = true
       this.close()
       return
     }
@@ -181,6 +259,7 @@ export class LanPairConfirmModal extends Modal {
     codeBox.createDiv({ text: t('lanPair.codeLabel'), cls: 'bz-sync-muted' })
     codeBox.createDiv({ text: this.request.code, cls: 'bz-sync-pair-code-value' })
     el.createDiv({ text: t('lanPair.expiresHint'), cls: 'bz-sync-muted' })
+    el.createDiv({ text: t('lanPair.securityHint'), cls: 'bz-sync-muted bz-sync-note' })
     if (this.error) el.createDiv({ text: this.error, cls: 'bz-sync-error' })
     const footer = el.createDiv('bz-sync-footer')
     makeButton(footer, t('lanPair.reject'), () => void this.answer(false), 'bz-sync-btn bz-sync-btn-ghost')
