@@ -9,15 +9,19 @@ import {
   hkdfSha256,
   hubBlobId,
   hubEntryKey,
+  hubEnrollProof,
   openHubBlob,
   openHubMeta,
+  openHubVaultMeta,
   sealHubBlob,
   sealHubMeta,
+  sealHubVaultMeta,
 } from '../src/core/hub-crypto'
 import {
   hubFileLogicalKey,
   hubRecordLogicalKey,
   type HubEntryMeta,
+  type HubVaultMeta,
 } from '../src/core/hub-protocol'
 
 /** 独立期望值：Node 自带 hkdf / base64url，不调用被测实现。 */
@@ -368,5 +372,114 @@ describe('hub entry meta AEAD', () => {
     // `_vaultmeta` is a valid reserved key shape for the meta AEAD.
     const vm = await sealHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, meta: fileMeta })
     expect(await openHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, metaC: vm })).toEqual(fileMeta)
+  })
+})
+
+const vaultMeta: HubVaultMeta = {
+  name: '我的库',
+  createdAt: 1_800_000_000_000,
+  format: 'bz-hub/1',
+  minClient: '0.2.0',
+}
+const wrongVk = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
+
+describe('hub vault meta and VK verification', () => {
+  it('seals to the independently precomputed BZB1 vector deterministically and opens it', async () => {
+    const sealed = await sealHubVaultMeta(vk, vaultId, vaultMeta)
+    expect(b64url(sealed.bytes)).toBe(
+      'QlpCMQA22BL7NHezEnjM8IB-bW70RCjRLvV5juXffnQOOpksmT-gLQW_qBnLjo3mxtopZ3gmX8i13GowFR_WjP1kEOZTUDEnGtOPfjeuVuw4yvTQgagl9ocfPiaVFit87-pgvtyazXj82Wy4C9tMhab1K1dE3lY',
+    )
+    expect(sealed.blobId).toBe('leAdFg0RY5vsuon1I7F4lju4lC-0wPT7D57uGnhv1x0')
+    expect(hubBlobId(sealed.bytes)).toBe(sealed.blobId)
+    expect(await sealHubVaultMeta(vk, vaultId, vaultMeta)).toEqual(sealed)
+    expect(await openHubVaultMeta(vk, vaultId, sealed.bytes)).toEqual(vaultMeta)
+    // The container must not leak the plaintext vault name.
+    expect(Buffer.from(sealed.bytes).includes(Buffer.from(vaultMeta.name, 'utf8'))).toBe(false)
+  })
+
+  it('treats a wrong VK as VK-verification failure; wrong vault or tamper also fails', async () => {
+    const sealed = await sealHubVaultMeta(vk, vaultId, vaultMeta)
+    await expect(openHubVaultMeta(wrongVk, vaultId, sealed.bytes)).rejects.toThrow(
+      'vault-meta-decrypt-failed',
+    )
+    await expect(openHubVaultMeta(vk, otherVaultId, sealed.bytes)).rejects.toThrow(
+      'vault-meta-decrypt-failed',
+    )
+    // A different vault yields a different deterministic container.
+    const other = await sealHubVaultMeta(vk, otherVaultId, vaultMeta)
+    expect(other.blobId).not.toBe(sealed.blobId)
+    for (const index of [0, 3, 4, 5, 16, 17, sealed.bytes.length - 1]) {
+      const tampered = sealed.bytes.slice()
+      tampered[index] = (tampered[index] ?? 0) ^ 1
+      await expect(openHubVaultMeta(vk, vaultId, tampered)).rejects.toThrow()
+    }
+    await expect(openHubVaultMeta(vk, vaultId, sealed.bytes.slice(0, 17))).rejects.toThrow(
+      'bad-blob-envelope',
+    )
+    const badFlag = sealed.bytes.slice()
+    badFlag[4] = 1
+    await expect(openHubVaultMeta(vk, vaultId, badFlag)).rejects.toThrow('bad-blob-flags')
+  })
+
+  it('rejects invalid vault meta shapes/formats and bad vault ids or keys', async () => {
+    for (const badMeta of [
+      { ...vaultMeta, format: 'bz-hub/2' },
+      { ...vaultMeta, name: '' },
+      { ...vaultMeta, createdAt: 0 },
+      { ...vaultMeta, minClient: '' },
+    ]) {
+      await expect(
+        sealHubVaultMeta(vk, vaultId, badMeta as unknown as HubVaultMeta),
+      ).rejects.toThrow('bad-vault-meta')
+    }
+    await expect(sealHubVaultMeta(vk, 'not-a-vault-id', vaultMeta)).rejects.toThrow(
+      'bad-vault-id',
+    )
+    await expect(sealHubVaultMeta(new Uint8Array(31), vaultId, vaultMeta)).rejects.toThrow(
+      'bad-vault-key',
+    )
+    // Node-built container with a valid AEAD tag but a non-bz-hub/1 format → bad-vault-meta.
+    const P = Buffer.from(JSON.stringify({ ...vaultMeta, format: 'bz-hub/2' }), 'utf8')
+    const nonce = Buffer.alloc(12, 5)
+    const cipher = createCipheriv('aes-256-gcm', nodeHkdf('bz-sync/hub/v1/vault-meta'), nonce)
+    cipher.setAAD(Buffer.from(`bz-sync/hub/v1/vault-meta|${vaultId}`))
+    const ct = Buffer.concat([cipher.update(P), cipher.final(), cipher.getAuthTag()])
+    const env = Buffer.concat([Buffer.from('BZB1'), Buffer.from([0]), nonce, ct])
+    await expect(openHubVaultMeta(vk, vaultId, env)).rejects.toThrow('bad-vault-meta')
+  })
+})
+
+const inviteSecret = b64url(Uint8Array.from({ length: 32 }, (_, i) => i + 1))
+
+describe('hub enroll proof', () => {
+  it('matches independent HMAC-SHA256 vectors', async () => {
+    expect(await hubEnrollProof(inviteSecret, vaultId, 'inv_abc-123', 'dev-1')).toBe(
+      'NNz5Oaha00h-EG_62QoUyKDorYXyWYSLnsToY3RTJ1U',
+    )
+    expect(await hubEnrollProof(inviteSecret, vaultId, 'inv_abc-123', 'dev-2')).toBe(
+      'E7KOFOj232Ofouu2YjlgA7p9Wcnbeh1vlkBgFxF_aw4',
+    )
+  })
+
+  it('binds every transcript field and rejects secrets that are not 32-byte base64url', async () => {
+    const base = await hubEnrollProof(inviteSecret, vaultId, 'inv_abc-123', 'dev-1')
+    expect(base).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(await hubEnrollProof(inviteSecret, otherVaultId, 'inv_abc-123', 'dev-1')).not.toBe(base)
+    expect(await hubEnrollProof(inviteSecret, vaultId, 'inv_other', 'dev-1')).not.toBe(base)
+    expect(
+      await hubEnrollProof(b64url(new Uint8Array(32).fill(7)), vaultId, 'inv_abc-123', 'dev-1'),
+    ).not.toBe(base)
+    // Transcript separators cannot be injected: the pipe is rejected in inviteId and deviceId.
+    await expect(hubEnrollProof(inviteSecret, vaultId, 'a|b', 'c')).rejects.toThrow('bad-invite-id')
+    await expect(hubEnrollProof(inviteSecret, vaultId, 'a', 'b|c')).rejects.toThrow('bad-device-id')
+    await expect(hubEnrollProof(inviteSecret, 'not-a-vault-id', 'inv_abc-123', 'dev-1')).rejects.toThrow(
+      'bad-vault-id',
+    )
+    await expect(hubEnrollProof('short', vaultId, 'inv_abc-123', 'dev-1')).rejects.toThrow(
+      'bad-invite-secret',
+    )
+    await expect(
+      hubEnrollProof(b64url(new Uint8Array(31)), vaultId, 'inv_abc-123', 'dev-1'),
+    ).rejects.toThrow('bad-invite-secret')
   })
 })

@@ -24,9 +24,13 @@ import {
   HUB_SECRET_BYTES,
   isHubEntryKey,
   isHubEntryMeta,
+  isHubInviteId,
+  isHubInviteSecret,
   isHubVaultId,
+  isHubVaultMeta,
   toBase64Url,
   type HubEntryMeta,
+  type HubVaultMeta,
 } from './hub-protocol'
 
 /** design §5.1 的五个 HKDF 标签 */
@@ -206,6 +210,17 @@ function blobAad(vaultId: string): Uint8Array {
   return utf8Encode(`bz-sync/hub/v1/blob|${vaultId}`)
 }
 
+/** BZB1 容器的公共头解析：`"BZB1" || flags(0) || nonce(12) || cipher||tag`。 */
+function bzb1Parts(envelope: Uint8Array): { nonce: Uint8Array; cipher: Uint8Array } {
+  if (envelope.length < BLOB_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-blob-envelope')
+  if (!bytesEqual(envelope.subarray(0, 4), BLOB_MAGIC)) throw new Error('bad-blob-envelope')
+  if (envelope[4] !== BLOB_FLAG_NONE) throw new Error('bad-blob-flags')
+  return {
+    nonce: envelope.subarray(5, BLOB_HEADER_LEN),
+    cipher: envelope.subarray(BLOB_HEADER_LEN),
+  }
+}
+
 /** `base64url(SHA-256(envelope))`（32 字节 → 43 字符，无填充）。 */
 export function hubBlobId(envelope: Uint8Array): string {
   return toBase64Url(sha256Bytes(envelope))
@@ -242,11 +257,7 @@ export async function openHubBlob(
 ): Promise<Uint8Array> {
   assertVaultKey(vk)
   assertVaultId(vaultId)
-  if (envelope.length < BLOB_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-blob-envelope')
-  if (!bytesEqual(envelope.subarray(0, 4), BLOB_MAGIC)) throw new Error('bad-blob-envelope')
-  if (envelope[4] !== BLOB_FLAG_NONE) throw new Error('bad-blob-flags')
-  const nonce = envelope.subarray(5, BLOB_HEADER_LEN)
-  const cipher = envelope.subarray(BLOB_HEADER_LEN)
+  const { nonce, cipher } = bzb1Parts(envelope)
   const keys = await deriveHubKeys(vk)
   try {
     return await aesGcmOpen(keys.blob, nonce, cipher, blobAad(vaultId))
@@ -352,4 +363,89 @@ export async function openHubMeta(
   }
   if (!isHubEntryMeta(parsed)) throw new Error('bad-meta')
   return parsed
+}
+
+// ---------------------------------------------------------------------------
+// `_vaultmeta` 库信息（hub-design §5.4）与入网证明（§5.5）
+// ---------------------------------------------------------------------------
+
+/**
+ * 封 `_vaultmeta` 的 blob：与内容 blob 同一 BZB1 容器/确定性 nonce，但用 K_vaultMeta + 独立 AAD。
+ * 明文 `{name, createdAt, format:'bz-hub/1', minClient}`；blobId 照常按整个 envelope 取 SHA-256。
+ */
+export async function sealHubVaultMeta(
+  vk: Uint8Array,
+  vaultId: string,
+  meta: HubVaultMeta,
+): Promise<SealedHubBlob> {
+  assertVaultKey(vk)
+  assertVaultId(vaultId)
+  if (!isHubVaultMeta(meta)) throw new Error('bad-vault-meta')
+  const keys = await deriveHubKeys(vk)
+  const plain = utf8Encode(JSON.stringify(meta))
+  const nonce = (
+    await hmacSha256(
+      keys.blobNonce,
+      concatBytes([utf8Encode(HUB_KEY_LABEL.blobNonce), plain]),
+    )
+  ).slice(0, BLOB_NONCE_LEN)
+  const aad = utf8Encode(`bz-sync/hub/v1/vault-meta|${vaultId}`)
+  const cipher = await aesGcmSeal(keys.vaultMeta, nonce, plain, aad)
+  const bytes = concatBytes([BLOB_MAGIC, Uint8Array.of(BLOB_FLAG_NONE), nonce, cipher])
+  return { blobId: hubBlobId(bytes), bytes }
+}
+
+/** 解不开（wrong VK / wrong vaultId / 篡改）→ `vault-meta-decrypt-failed`；这是新设备校验 VK 的方式。 */
+export async function openHubVaultMeta(
+  vk: Uint8Array,
+  vaultId: string,
+  envelope: Uint8Array,
+): Promise<HubVaultMeta> {
+  assertVaultKey(vk)
+  assertVaultId(vaultId)
+  const { nonce, cipher } = bzb1Parts(envelope)
+  const keys = await deriveHubKeys(vk)
+  let plain: Uint8Array
+  try {
+    plain = await aesGcmOpen(
+      keys.vaultMeta,
+      nonce,
+      cipher,
+      utf8Encode(`bz-sync/hub/v1/vault-meta|${vaultId}`),
+    )
+  } catch {
+    throw new Error('vault-meta-decrypt-failed')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(utf8Decode(plain))
+  } catch {
+    throw new Error('bad-vault-meta')
+  }
+  if (!isHubVaultMeta(parsed)) throw new Error('bad-vault-meta')
+  return parsed
+}
+
+/**
+ * 入网证明：`base64url(HMAC-SHA256(inviteSecret, "bz-sync/hub/enroll/v1|"||vaultId||"|"||inviteId||"|"||deviceId))`。
+ * `inviteSecret` 是深链/响应里的 32B base64url 字符串。
+ */
+export async function hubEnrollProof(
+  inviteSecret: string,
+  vaultId: string,
+  inviteId: string,
+  deviceId: string,
+): Promise<string> {
+  if (!isHubInviteSecret(inviteSecret)) throw new Error('bad-invite-secret')
+  assertVaultId(vaultId)
+  if (!isHubInviteId(inviteId)) throw new Error('bad-invite-id')
+  // 证明原文用 "|" 拼接：deviceId 不允许含分隔符（inviteId 已被限制为 base64url 字符）。
+  if (!deviceId || deviceId.length > 256 || deviceId.includes('|')) throw new Error('bad-device-id')
+  const secret = fromBase64Url(inviteSecret)
+  if (!secret) throw new Error('bad-invite-secret')
+  const mac = await hmacSha256(
+    secret,
+    utf8Encode(`bz-sync/hub/enroll/v1|${vaultId}|${inviteId}|${deviceId}`),
+  )
+  return toBase64Url(mac)
 }
