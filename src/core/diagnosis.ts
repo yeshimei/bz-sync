@@ -95,6 +95,24 @@ const CODE_MAP: Record<string, DiagnosisCode> = {
   unknown: 'unknown',
 }
 
+function exactConnectionCode(raw: unknown): DiagnosisCode | 'unknown' {
+  if (typeof raw === 'number') {
+    return raw >= 100 && raw <= 599 ? `http-${Math.trunc(raw)}` : 'unknown'
+  }
+  if (typeof raw !== 'string') return 'unknown'
+  const text = raw.trim()
+  const direct = CODE_MAP[text.toLowerCase()]
+  if (direct) return direct
+  const httpMatch = /^http[-_ ]?(\d{3})$/.exec(text.toLowerCase())
+  if (httpMatch?.[1]) return `http-${Number(httpMatch[1])}`
+  return 'unknown'
+}
+
+/** 只接受 CODE_MAP 精确码或 HTTP 状态码；不对任意 5xx 错误文本做子串关键词启发式。 */
+export function classifyExactErrorCode(raw: unknown): DiagnosisCode {
+  return exactConnectionCode(raw)
+}
+
 /** 任何错误对象/字符串 → 有限分类码；不把原始错误文本当分类返回。 */
 export function normalizeErrorCode(raw: unknown): DiagnosisCode {
   if (typeof raw === 'number') {

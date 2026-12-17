@@ -56,6 +56,8 @@ export class SyncHttpError extends Error {
   status: number
   data?: Record<string, unknown>
   received?: number
+  /** HTTP 5xx 解析出的服务端错误属于数据面/写盘，不是连接失败（不得凭错误文本关键词改判） */
+  dataPlane = false
 
   constructor(code: string, status = 0, data?: Record<string, unknown>) {
     super(code)
@@ -541,17 +543,24 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
       throw new SyncHttpError(code, 429)
     }
     if (res.status !== 200) {
-      // 5xx 服务端未捕获错误体是明文 {error}（apply/写盘等数据面失败）；保留原码，区别于连接失败
+      // 5xx 服务端未捕获错误体是明文 {error}（apply/写盘等数据面失败）；保留原码并显式标数据面，
+      // 即使文本含 timeout/network 等词也不能被连接失败启发式误判；非 JSON/网关 5xx 仍按 HTTP 状态归类。
       let code = `http-${res.status}`
+      let dataPlane = false
       if (res.status >= 500) {
         try {
           const parsed = JSON.parse(res.text) as { error?: unknown }
-          if (typeof parsed.error === 'string' && parsed.error.trim()) code = parsed.error.trim()
+          if (typeof parsed.error === 'string' && parsed.error.trim()) {
+            code = parsed.error.trim()
+            dataPlane = true
+          }
         } catch {
           /* 代理/网关的非 JSON 5xx 仍按 HTTP 状态归类 */
         }
       }
-      throw new SyncHttpError(code, res.status)
+      const error = new SyncHttpError(code, res.status)
+      error.dataPlane = dataPlane
+      throw error
     }
     const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
     if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error', res.status, parsed)
