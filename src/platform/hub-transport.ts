@@ -590,6 +590,89 @@ export class HubPeerTransport implements PeerTransport {
     }
   }
 
+  /** 规范化候选（去掉与 head 相同的 put / 已删或不存在的 del）并封 metaC 生成 ops；commit 与 commitPending 共用。 */
+  private async buildCommitOps(
+    candidates: Map<string, Staged>,
+    head: HeadSnapshot,
+  ): Promise<HubCommitOp[]> {
+    const derived = await this.keys()
+    for (const [key, candidate] of [...candidates.entries()]) {
+      const current = head.entries.get(key)
+      if (candidate.kind === 'put') {
+        const currentHash =
+          current && !current.entry.deleted && current.meta.k !== 'v' ? current.meta.h : ''
+        if (currentHash !== '' && currentHash === candidate.hash) candidates.delete(key)
+      } else if (!current || current.entry.deleted) {
+        candidates.delete(key)
+      }
+    }
+    const ops: HubCommitOp[] = []
+    for (const [key, candidate] of candidates) {
+      const current = head.entries.get(key)
+      // put 可覆盖 tombstone（恢复/重建）：expectRev 必须是当前 tombstone 的 rev；del 的候选已在上面去掉 tombstone/不存在。
+      const expectRev = current ? current.entry.rev : 0
+      const v = expectRev + 1
+      if (candidate.kind === 'del') {
+        if (!current || current.entry.deleted) continue
+        if (candidate.tag === 'f') {
+          const meta: HubFileMeta = {
+            k: 'f',
+            p: candidate.path,
+            h: EMPTY_HASH,
+            s: 0,
+            m: this.now(),
+            t: this.now(),
+          }
+          ops.push({
+            op: 'del',
+            key,
+            expectRev,
+            v,
+            metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
+          })
+        } else {
+          const meta: HubRecordMeta = {
+            k: 'd',
+            c: candidate.collection,
+            i: candidate.id,
+            h: EMPTY_HASH,
+            t: this.now(),
+          }
+          ops.push({
+            op: 'del',
+            key,
+            expectRev,
+            v,
+            metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
+          })
+        }
+        continue
+      }
+      const meta: HubEntryMeta =
+        candidate.tag === 'f'
+          ? { k: 'f', p: candidate.path, h: candidate.hash, s: candidate.size, m: candidate.mtime }
+          : { k: 'd', c: candidate.collection, i: candidate.id, h: candidate.hash }
+      ops.push({
+        op: 'put',
+        key,
+        expectRev,
+        v,
+        blobId: candidate.blobId,
+        ctSize: candidate.ctSize,
+        metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
+      })
+    }
+    return ops
+  }
+
+  /** 一次 POST /commit（新 commitId、不自动重试/重放）；成功后丢弃 head 缓存。 */
+  private async postCommitOps(ops: HubCommitOp[]): Promise<void> {
+    // 新 commitId 每次调用随机；不跨同步复用；不做自动重试/重放（stale 由引擎下一轮重新 state/规划）。
+    const res = await this.requestJson('POST', '/commit', { commitId: randomHex(16), ops })
+    if (res.ok !== true || typeof res.seq !== 'number') throw new SyncHttpError('bad-response')
+    this.head = undefined
+  }
+
   /**
    * 仅提交本次 engine payload 明确陈述的 files/data/dataDeleted → 一次 POST /commit（不重试、不自动重放）。
    * staged 只是被 payload 列出的 key 的 blob/内容来源；未被 payload 引用的 staged（例如 flushPending 为冲突路径
@@ -600,7 +683,6 @@ export class HubPeerTransport implements PeerTransport {
   async commit(payload: CommitPayload): Promise<void> {
     try {
       const head = await this.ensureHead()
-      const derived = await this.keys()
       // payload 是唯一权威：candidates 只能由 files/data/dataDeleted 显式列出的 key 填充。
       // 不能以 this.staged 为起点，否则 pendingPush 经 flushPending 留下的 staged put/del 会绕过 agreed 语义被提交。
       const candidates = new Map<string, Staged>()
@@ -657,86 +739,37 @@ export class HubPeerTransport implements PeerTransport {
         }
       }
 
-      // 规范化：put 与 head 相同内容 → 无操作；del 无现存活条目 → 无操作。
-      for (const [key, candidate] of [...candidates.entries()]) {
-        const current = head.entries.get(key)
-        if (candidate.kind === 'put') {
-          const currentHash =
-            current && !current.entry.deleted && current.meta.k !== 'v' ? current.meta.h : ''
-          if (currentHash !== '' && currentHash === candidate.hash) candidates.delete(key)
-        } else if (!current || current.entry.deleted) {
-          candidates.delete(key)
-        }
-      }
-
-      const ops: HubCommitOp[] = []
-      for (const [key, candidate] of candidates) {
-        const current = head.entries.get(key)
-        // put 可覆盖 tombstone（恢复/重建）：expectRev 必须是当前 tombstone 的 rev；del 的候选已在上面去掉 tombstone/不存在。
-        const expectRev = current ? current.entry.rev : 0
-        const v = expectRev + 1
-        if (candidate.kind === 'del') {
-          if (!current || current.entry.deleted) continue
-          if (candidate.tag === 'f') {
-            const meta: HubFileMeta = {
-              k: 'f',
-              p: candidate.path,
-              h: EMPTY_HASH,
-              s: 0,
-              m: this.now(),
-              t: this.now(),
-            }
-            ops.push({
-              op: 'del',
-              key,
-              expectRev,
-              v,
-              metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
-            })
-          } else {
-            const meta: HubRecordMeta = {
-              k: 'd',
-              c: candidate.collection,
-              i: candidate.id,
-              h: EMPTY_HASH,
-              t: this.now(),
-            }
-            ops.push({
-              op: 'del',
-              key,
-              expectRev,
-              v,
-              metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
-            })
-          }
-          continue
-        }
-        const meta: HubEntryMeta =
-          candidate.tag === 'f'
-            ? { k: 'f', p: candidate.path, h: candidate.hash, s: candidate.size, m: candidate.mtime }
-            : { k: 'd', c: candidate.collection, i: candidate.id, h: candidate.hash }
-        ops.push({
-          op: 'put',
-          key,
-          expectRev,
-          v,
-          blobId: candidate.blobId,
-          ctSize: candidate.ctSize,
-          metaC: await sealHubMeta(this.vk, { vaultId: this.vaultId, key, v, meta }, derived),
-        })
-      }
-
-      if (ops.length === 0) {
-        return
-      }
-      // 新 commitId 每次调用随机；不跨同步复用；不做自动重试/重放（stale 由引擎下一轮重新 state/规划）。
-      const res = await this.requestJson('POST', '/commit', { commitId: randomHex(16), ops })
-      if (res.ok !== true || typeof res.seq !== 'number') throw new SyncHttpError('bad-response')
-      this.head = undefined
+      const ops = await this.buildCommitOps(candidates, head)
+      if (ops.length === 0) return
+      await this.postCommitOps(ops)
     } catch (error) {
       throw toSyncError(error)
     } finally {
       // 本轮结束（成功/失败/stale/not-staged/0 op）都清空 staged；未 agreed 的绝不跨轮传播，下一轮 lock 也会清。
+      this.staged.clear()
+    }
+  }
+
+  /**
+   * H3 复核修复（resolve 收敛）：仅在 runPeerSync 的 flushPending 之后、再次 state() 之前被调用。
+   * 此时 staged 中的条目全部来自 flushPending（本轮 lock 已清空更早 staged；普通 putFile 都只在 flushPending 中发生）：
+   * 冲突解决/离线 pending 的 file put/del、record put/del 由这里显式提交，然后引擎重新 state/规划。
+   * - 与 head 相同的 put、已 tombstone/不存在的 del 跳过；全空不发请求（resolve 'remote' 不涨 seq）。
+   * - 仍用 headMap 当前 rev 做 expectRev（并发冲突 → 409 stale 抛出，本轮失败、基线不更新）。
+   * - 不自动重试/重放；成功/失败 finally 清空本轮 staged。pendingPush 已由 flushPending 移除，失败后本地内容保留，
+   *   下一轮按 state 重新规划（可能再次进冲突），不会偷偷提交失败 pending。
+   * - 普通 commit(payload) 不走这里，仍只提交 agreed payload 中明确列出的 key。
+   */
+  async commitPending(): Promise<void> {
+    try {
+      const head = await this.ensureHead()
+      const candidates = new Map<string, Staged>(this.staged)
+      const ops = await this.buildCommitOps(candidates, head)
+      if (ops.length === 0) return
+      await this.postCommitOps(ops)
+    } catch (error) {
+      throw toSyncError(error)
+    } finally {
       this.staged.clear()
     }
   }

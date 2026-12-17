@@ -1122,9 +1122,18 @@ export class SyncEngine {
       const initialRemote = await client.state()
       verifyRemote(initialRemote)
       let remote = initialRemote
-      const hadPending = this.deps.state.pendingPush.some((entry) => entry.peerId === peer.id)
+      const pendingBefore = this.deps.state.pendingPush.filter((entry) => entry.peerId === peer.id)
+      const hadPending = pendingBefore.length > 0
+      // 仅当该 peer 的 pending 全部来自显式冲突解决（resolved 标记）时，才让 Hub commitPending 先提交；
+      // 未标记/旧/混合/未解决的 pending 仍走原 payload 权威规划，绝不被 flushPending 的 staged 强推覆盖远端。
+      const pendingAllResolved = hadPending && pendingBefore.every((entry) => entry.resolved === true)
       if (hadPending) {
         await this.flushPending(client, peer)
+        // H3 复核修复：Hub 的 putFile/deleteFile/putData 只 stage，不立即写远端；冲突解决写回的 pendingPush
+        // 若只等普通 commit（payload 仅 agreed）会在重新规划时再次被判冲突，pending 永远不提交。
+        // 可选接缝：只有实现 commitPending 的 transport（Hub）才在 flushPending 后先提交这些 pending 变更；
+        // LAN/Ws 不实现 → 完全零行为变化。失败时抛错，本轮不更新基线，下一轮重新 state/规划（本地内容保留）。
+        if (pendingAllResolved && client.commitPending) await client.commitPending()
         // pending 推送可能改变对端清单：写入后重新取 state 并再次核对身份
         remote = await client.state()
         verifyRemote(remote)
@@ -2029,7 +2038,7 @@ export class SyncEngine {
       )
       setLocalFile(this.deps.state, item.path, null)
     }
-    this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path })
+    this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path, resolved: true })
     await this.conflicts.markResolved(id, choice)
     await this.deps.saveState()
     await this.ledger.append({
@@ -2093,6 +2102,7 @@ export class SyncEngine {
         path: item.path,
         collection: item.path,
         id: item.recordId,
+        resolved: true,
       })
       await this.conflicts.markResolved(id, keep)
       await this.deps.saveState()
@@ -2122,6 +2132,7 @@ export class SyncEngine {
       path: item.path,
       collection: item.path,
       id: item.recordId,
+      resolved: true,
     })
     await this.conflicts.markResolved(id, 'custom')
     await this.deps.saveState()

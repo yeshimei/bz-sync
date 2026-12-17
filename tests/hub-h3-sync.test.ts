@@ -856,6 +856,15 @@ describe('H3 review A/B regressions: payload authority, pendingPush, concurrent 
     })
     const remote = await bT.getData(collection, ['t1'])
     expect(remote['t1']).toMatchObject({ id: 't1', note: 'A edit', updatedAt: 2 })
+    // Resolve record delete-modify by keeping remote: pending record put equals head → commitPending skips (no seq bump).
+    await B.engine.resolveRecordConflict(conflict!.id, {}, 'remote')
+    const resolved = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(resolved.ok, resolved.error).toBe(true)
+    expect(resolved.conflicts).toBe(0)
+    expect(B.port.text(ledger)).toContain('"note":"A edit"')
+    expect(B.engine.listConflicts().find((c) => c.id === conflict!.id)?.status).toBe('resolved')
+    expect((await headJson(env, env.tokenA)).seq).toBe(before.seq)
+    expect(B.state.pendingPush.filter((p) => p.peerId === peerB.id)).toHaveLength(0)
   })
 
   it('getFile clamps negative/out-of-range offsets and returns total + full sha256', async () => {
@@ -881,3 +890,215 @@ describe('H3 review A/B regressions: payload authority, pendingPush, concurrent 
     expect(past.total).toBe(6)
     expect(past.hash).toBe(hash)
   })
+
+describe('H3 review C: conflict resolution via pending flush converges on hub', () => {
+  it('resolving a both-modified file conflict by local / remote / merge converges (local and merge advance seq; remote is a no-op)', async () => {
+    const base = 'base line\n'
+    const aText = 'A change\n'
+    const bText = 'B change\n'
+    const enc = (s: string): Uint8Array => new TextEncoder().encode(s)
+
+    // local wins
+    {
+      const { env, A, B, aT, bT, peerA, peerB } = await setupSynced({ 'notes/c.md': base })
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+      A.port.set('notes/c.md', enc(aText))
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      B.port.set('notes/c.md', enc(bText))
+      const first = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(first.conflicts).toBe(1)
+      const conflict = B.engine.listConflicts().find((c) => c.path === 'notes/c.md' && c.status === 'open')!
+      expect(conflict).toBeTruthy()
+      const before = await headJson(env, env.tokenA)
+      await B.engine.resolveFileConflict(conflict.id, 'local')
+      // The resolver marks its queue entry as trusted; the optional field survives state serialization.
+      expect(B.state.pendingPush.find((p) => p.peerId === peerB.id && p.path === 'notes/c.md')).toMatchObject({ resolved: true })
+      const roundTripped = JSON.parse(JSON.stringify(B.state)) as typeof B.state
+      expect(roundTripped.pendingPush.find((p) => p.peerId === peerB.id && p.path === 'notes/c.md')).toMatchObject({ resolved: true })
+      const res = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(res.ok, res.error).toBe(true)
+      expect(res.conflicts).toBe(0)
+      const after = await headJson(env, env.tokenA)
+      expect(after.seq).toBe(before.seq + 1)
+      expect(B.port.text('notes/c.md')).toBe(bText)
+      const cList = B.engine.listConflicts().filter((c) => c.path === 'notes/c.md')
+      expect(cList).toHaveLength(1)
+      expect(cList[0]!.status).toBe('resolved')
+      const aRes = await A.engine.syncHubPeer(peerA, aT, true)
+      expect(aRes.ok, aRes.error).toBe(true)
+      expect(A.port.text('notes/c.md')).toBe(bText)
+    }
+
+    // remote wins: pending flush puts identical content → commitPending must skip (no seq bump)
+    {
+      const { env, A, B, aT, bT, peerA, peerB } = await setupSynced({ 'notes/c.md': base })
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+      A.port.set('notes/c.md', enc(aText))
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      B.port.set('notes/c.md', enc(bText))
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).conflicts).toBe(1)
+      const conflict = B.engine.listConflicts().find((c) => c.path === 'notes/c.md' && c.status === 'open')!
+      const before = await headJson(env, env.tokenA)
+      await B.engine.resolveFileConflict(conflict.id, 'remote')
+      const res = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(res.ok, res.error).toBe(true)
+      expect(res.conflicts).toBe(0)
+      const after = await headJson(env, env.tokenA)
+      expect(after.seq).toBe(before.seq)
+      expect(B.port.text('notes/c.md')).toBe(aText)
+      expect(B.engine.listConflicts().find((c) => c.id === conflict.id)?.status).toBe('resolved')
+      expect(B.engine.listConflicts().filter((c) => c.path === 'notes/c.md' && c.status === 'open')).toHaveLength(0)
+    }
+
+    // custom merge: commit merged bytes as a normal new rev
+    {
+      const { env, A, B, aT, bT, peerA, peerB } = await setupSynced({ 'notes/c.md': base })
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+      A.port.set('notes/c.md', enc(aText))
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      B.port.set('notes/c.md', enc(bText))
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).conflicts).toBe(1)
+      const conflict = B.engine.listConflicts().find((c) => c.path === 'notes/c.md' && c.status === 'open')!
+      const before = await headJson(env, env.tokenA)
+      const merged = 'A change\nB change\n'
+      await B.engine.resolveFileConflict(conflict.id, 'merge', enc(merged))
+      const res = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(res.ok, res.error).toBe(true)
+      expect(res.conflicts).toBe(0)
+      const after = await headJson(env, env.tokenA)
+      expect(after.seq).toBe(before.seq + 1)
+      expect(B.port.text('notes/c.md')).toBe(merged)
+      expect(B.engine.listConflicts().find((c) => c.path === 'notes/c.md')?.status).toBe('resolved')
+      const aRes = await A.engine.syncHubPeer(peerA, aT, true)
+      expect(aRes.ok, aRes.error).toBe(true)
+      expect(A.port.text('notes/c.md')).toBe(merged)
+    }
+  })
+
+  it('mixed resolved + unresolved pending for the same peer does not invoke commitPending (untrusted pending never force-overwrites remote)', async () => {
+    const { env, A, B, aT, bT, peerA, peerB } = await setupSynced({ 'notes/x.md': 'base x\n', 'notes/y.md': 'base y\n' })
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.set('notes/x.md', new TextEncoder().encode('A x\n'))
+    A.port.set('notes/y.md', new TextEncoder().encode('A y\n'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    B.port.set('notes/x.md', new TextEncoder().encode('B x\n'))
+    B.port.set('notes/y.md', new TextEncoder().encode('B y\n'))
+    const first = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(first.conflicts).toBe(2)
+    const xConflict = B.engine.listConflicts().find((c) => c.path === 'notes/x.md' && c.status === 'open')!
+    await B.engine.resolveFileConflict(xConflict.id, 'local') // trusted pending for x
+    // Untrusted/legacy pending for y (no resolved marker) mixed into the same peer queue → whole queue must not force-commit.
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'file', path: 'notes/y.md' })
+    const before = await headJson(env, env.tokenA)
+    const xKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/x.md'))
+    const yKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/y.md'))
+    const beforeX = before.entries.find((e: { key: string }) => e.key === xKey)
+    const beforeY = before.entries.find((e: { key: string }) => e.key === yKey)
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(report.ok, report.error).toBe(true)
+    expect(report.conflicts).toBeGreaterThan(0)
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq)
+    expect(after.entries.find((e: { key: string }) => e.key === xKey)).toMatchObject({
+      blobId: beforeX.blobId,
+      rev: beforeX.rev,
+      metaC: beforeX.metaC,
+    })
+    expect(after.entries.find((e: { key: string }) => e.key === yKey)).toMatchObject({
+      blobId: beforeY.blobId,
+      rev: beforeY.rev,
+      metaC: beforeY.metaC,
+    })
+    expect(B.port.text('notes/x.md')).toBe('B x\n')
+    expect(B.port.text('notes/y.md')).toBe('B y\n')
+  })
+
+  it('a delete-modify conflict resolved by choosing local deletion commits the tombstone and the other device pulls the deletion', async () => {
+    const { env, A, B, aT, bT, peerA, peerB } = await setupSynced({ 'notes/d.md': 'base' })
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.set('notes/d.md', new TextEncoder().encode('A edit'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    B.port.files.delete('notes/d.md')
+    const first = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(first.conflicts).toBeGreaterThan(0)
+    const conflict = B.engine.listConflicts().find((c) => c.path === 'notes/d.md' && c.status === 'open')!
+    expect(conflict).toMatchObject({ reason: 'delete-modify' })
+    const before = await headJson(env, env.tokenA)
+    const dKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/d.md'))
+    const beforeEntry = before.entries.find((e: { key: string }) => e.key === dKey)
+    await B.engine.resolveFileConflict(conflict.id, 'local')
+    const res = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(res.ok, res.error).toBe(true)
+    expect(res.conflicts).toBe(0)
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq + 1)
+    expect(after.entries.find((e: { key: string }) => e.key === dKey)).toMatchObject({
+      deleted: true,
+      blobId: null,
+      ctSize: 0,
+      rev: beforeEntry.rev + 1,
+    })
+    expect(B.port.files.has('notes/d.md')).toBe(false)
+    expect(B.engine.listConflicts().filter((c) => c.path === 'notes/d.md' && c.status === 'open')).toHaveLength(0)
+    expect(B.engine.listConflicts().find((c) => c.id === conflict.id)?.status).toBe('resolved')
+    const aRes = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aRes.ok, aRes.error).toBe(true)
+    expect(A.port.files.has('notes/d.md')).toBe(false)
+  })
+
+  it('a record field-conflict resolved by local / remote converges: local commits a new record rev, remote skips unnecessary commit', async () => {
+    const ledger = 'bz-bill/txns/2026-12.jsonl'
+    const collection = 'bz-bill:txns/2026-12.jsonl'
+    const row = (note: string, updatedAt: number): string =>
+      JSON.stringify({ id: 't1', amount: -2350, note, updatedAt }) + '\n'
+    for (const choice of ['local', 'remote'] as const) {
+      const env = await newEnv()
+      const cA = countingFetch()
+      const cB = countingFetch()
+      const aT = makeTransport(env, env.tokenA, cA.fetchImpl)
+      const bT = makeTransport(env, env.tokenB, cB.fetchImpl)
+      expect((await aT.bootstrapVaultMeta({ name: `record resolve ${choice}`, createdAt: 1_800_000_000_000 })).created).toBe(true)
+      const A = makeDevice('device-a', { [ledger]: row('base', 1) })
+      const B = makeDevice('device-b', { [ledger]: row('base', 1) })
+      await A.engine.init()
+      await B.engine.init()
+      const peerA = peer(env, env.tokenA)
+      const peerB = peer(env, env.tokenB)
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+      A.port.set(ledger, new TextEncoder().encode(row('A edit', 2)))
+      expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+      // Same updatedAt on both sides → mergeRecord cannot pick LWW; note is a real field conflict.
+      B.port.set(ledger, new TextEncoder().encode(row('B edit', 2)))
+      const first = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(first.conflicts).toBeGreaterThan(0)
+      const conflict = B.engine.listConflicts().find((c) => c.kind === 'record' && c.recordId === 't1' && c.status === 'open')!
+      expect(conflict).toBeTruthy()
+      expect(conflict.reason).toBe('field-conflict')
+      const field = conflict.fields?.[0] ?? 'note'
+      const before = await headJson(env, env.tokenA)
+      await B.engine.resolveRecordConflict(conflict.id, { [field]: choice })
+      const res = await B.engine.syncHubPeer(peerB, bT, true)
+      expect(res.ok, res.error).toBe(true)
+      expect(res.conflicts).toBe(0)
+      const after = await headJson(env, env.tokenA)
+      expect(after.seq).toBe(before.seq + (choice === 'local' ? 1 : 0))
+      const expectedNote = choice === 'local' ? 'B edit' : 'A edit'
+      expect(B.port.text(ledger)).toContain(expectedNote)
+      expect(B.engine.listConflicts().find((c) => c.id === conflict.id)?.status).toBe('resolved')
+      expect(B.engine.listConflicts().filter((c) => c.kind === 'record' && c.recordId === 't1' && c.status === 'open')).toHaveLength(0)
+      if (choice === 'local') {
+        const aRes = await A.engine.syncHubPeer(peerA, aT, true)
+        expect(aRes.ok, aRes.error).toBe(true)
+        expect(A.port.text(ledger)).toContain('B edit')
+      } else {
+        expect(A.port.text(ledger)).toContain('A edit')
+      }
+    }
+  })
+})

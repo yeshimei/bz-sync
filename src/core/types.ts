@@ -47,7 +47,15 @@ export interface SyncState {
   /** 数据集合文件的整体哈希缓存：文件没变就不重新解析 */
   dataFiles: Record<string, { hash: string; mtime: number; path?: string }>
   /** 冲突解决后要强制推给对面的条目（离线也能先记下） */
-  pendingPush: Array<{ peerId: string; kind: 'file' | 'record'; path: string; collection?: string; id?: string }>
+  pendingPush: Array<{
+    peerId: string
+    kind: 'file' | 'record'
+    path: string
+    collection?: string
+    id?: string
+    /** H3：仅冲突解决（resolveFileConflict/resolveRecordConflict）产生的 pending 标记；Hub 的 commitPending 只提交这些。 */
+    resolved?: boolean
+  }>
   peers: Record<string, PeerBase>
 }
 
