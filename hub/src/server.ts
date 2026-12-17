@@ -1,0 +1,439 @@
+/**
+ * Hub H1 HTTP 服务：`bz-hub/1` 的 healthz + 管理/入网接口（§6.2）。
+ * 纯 Node 内置（node:http），零 npm 运行时依赖；TLS 由反代终结（H1 不做 TLS）。
+ *
+ * 响应统一 UTF-8 JSON：`{ok:true,...}` 或 `{ok:false,error:{code,message?,retryAfterSec?}}`。
+ * 无 CORS 通配；`X-Content-Type-Options: nosniff`；错误不回显 token/secret/proof/路径/堆栈。
+ * 日志只输出结构化字段（路由模板/状态/耗时/remote/vaultId 前 8/deviceId 前 8），不记 body/query/header。
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+
+import { HUB_PROTOCOL, isHubVaultId, type HubErrorCode } from '../../src/core/hub-protocol'
+import type { Platform } from '../../src/core/types'
+import { generateToken, hashToken, isPlatform, isValidDeviceId } from './auth'
+import {
+  DEFAULT_INVITE_TTL_SEC,
+  HubStore,
+  HubStoreError,
+  MAX_INVITE_TTL_SEC,
+  type DeviceRecord,
+  type HubStoreOptions,
+  type VaultRecord,
+} from './store'
+import { HUB_MIN_CLIENT, HUB_SERVER_VERSION } from './version'
+
+export interface HubLoggerEntry {
+  at: number
+  level: 'info' | 'error'
+  method: string
+  /** 路由模板（不含真实 id/query）或 '<unmatched>' */
+  route: string
+  status: number
+  ms: number
+  remote?: string
+  /** 仅前 8 位 */
+  vaultId?: string
+  /** 仅前 8 位 */
+  deviceId?: string
+}
+
+export type HubLogger = (entry: HubLoggerEntry) => void
+
+export interface HubServerOptions {
+  dataDir: string
+  host?: string
+  port?: number
+  adminToken?: string
+  defaultQuotaBytes?: number
+  trustProxy?: boolean
+  /** JSON 请求体上限，默认 256 KiB */
+  maxBodyBytes?: number
+  now?: () => number
+  logger?: HubLogger
+  inviteRateLimit?: { limit: number; windowMs: number }
+  enrollRateLimit?: { limit: number; windowMs: number }
+  sweepIntervalMs?: number
+}
+
+export interface HubServer {
+  readonly baseUrl: string
+  readonly host: string
+  readonly port: number
+  readonly store: HubStore
+  readonly server: Server
+  sweepExpiredSecrets(): Promise<number>
+  close(): Promise<void>
+}
+
+export const DEFAULT_MAX_BODY_BYTES = 256 * 1024
+export const DEFAULT_INVITE_RATE_LIMIT = { limit: 5, windowMs: 60_000 }
+export const DEFAULT_ENROLL_RATE_LIMIT = { limit: 10, windowMs: 60_000 }
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: HubErrorCode,
+    message?: string,
+    readonly retryAfterSec?: number,
+  ) {
+    super(message ?? code)
+    this.name = 'HttpError'
+  }
+}
+
+interface HandlerResult {
+  status: number
+  body: unknown
+  vaultId?: string
+  deviceId?: string
+}
+
+type Handler = (ctx: {
+  req: IncomingMessage
+  params: Record<string, string>
+}) => Promise<HandlerResult>
+
+interface RouteDef {
+  method: string
+  template: string
+  pattern: RegExp
+  keys: string[]
+  handler: Handler
+}
+
+function pathPattern(parts: string[]): { pattern: RegExp; keys: string[] } {
+  const keys: string[] = []
+  let source = '^'
+  for (const part of parts) {
+    if (part.startsWith(':')) {
+      keys.push(part.slice(1))
+      source += '([^/]+)'
+    } else {
+      source += part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return { pattern: new RegExp(`${source}$`), keys }
+}
+
+function route(method: string, template: string, parts: string[], handler: Handler): RouteDef {
+  return { method, template, ...pathPattern(parts), handler }
+}
+
+const V1 = '/bz/v1'
+void V1
+
+/** 从 Authorization: Bearer <token> 取 token（不记 header）。 */
+function bearerToken(req: IncomingMessage): string | undefined {
+  const header = req.headers.authorization
+  if (typeof header !== 'string') return undefined
+  const match = /^Bearer[ \t]+([^\s]+)$/i.exec(header.trim())
+  return match?.[1]
+}
+
+function errorBody(err: HttpError): unknown {
+  const error: { code: HubErrorCode; message?: string; retryAfterSec?: number } = { code: err.code }
+  // 只有固定静态文案才会出现在这里（绝不回显请求体/令牌/路径值）。
+  if (err.message && err.message !== err.code) error.message = err.message
+  if (err.retryAfterSec !== undefined) error.retryAfterSec = err.retryAfterSec
+  return { ok: false, error }
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.headersSent) return
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('x-content-type-options', 'nosniff')
+  if (extraHeaders) for (const [name, value] of Object.entries(extraHeaders)) res.setHeader(name, value)
+  res.end(JSON.stringify(body))
+}
+
+/** 读取 JSON 对象体：content-type 必须 application/json；体积上限；空/畸形/非对象 → 400；超限 → 413。 */
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  const contentType = req.headers['content-type']
+  if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
+    throw new HttpError(400, 'bad-request', 'content-type must be application/json')
+  }
+  const chunks: Buffer[] = []
+  let total = 0
+  let tooLarge = false
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    total += buf.length
+    if (total > maxBytes) {
+      tooLarge = true
+      chunks.length = 0
+    } else if (!tooLarge) {
+      chunks.push(buf)
+    }
+  }
+  if (tooLarge) throw new HttpError(413, 'too-large', 'request body is too large')
+  if (total === 0) throw new HttpError(400, 'bad-request', 'request body is required')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new HttpError(400, 'bad-request', 'invalid JSON body')
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HttpError(400, 'bad-request', 'JSON body must be an object')
+  }
+  return parsed as Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function assertVaultId(vaultId: unknown): asserts vaultId is string {
+  if (typeof vaultId !== 'string' || !isHubVaultId(vaultId)) {
+    throw new HttpError(400, 'bad-request', 'invalid vaultId')
+  }
+}
+
+function assertDeviceInput(body: Record<string, unknown>): { deviceId: string; platform: Platform } {
+  const { deviceId, platform } = body
+  if (!isValidDeviceId(deviceId) || !isPlatform(platform)) {
+    throw new HttpError(400, 'bad-request', 'invalid deviceId or platform')
+  }
+  return { deviceId, platform }
+}
+
+function newDeviceRecord(
+  deviceId: string,
+  platform: Platform,
+  tokenHash: string,
+  now: number,
+): DeviceRecord {
+  return { deviceId, tokenHash, platform, createdAt: now, lastSeenAt: now, cursor: 0 }
+}
+
+export async function startHubServer(options: HubServerOptions): Promise<HubServer> {
+  const host = options.host ?? '127.0.0.1'
+  const port = options.port ?? 0
+  const now = options.now ?? (() => Date.now())
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  const logger = options.logger ?? (() => undefined)
+  const trustProxy = options.trustProxy === true
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
+    throw new Error('bad-max-body-bytes')
+  }
+
+  const storeOptions: HubStoreOptions = {
+    dataDir: options.dataDir,
+    adminToken: options.adminToken,
+    defaultQuotaBytes: options.defaultQuotaBytes,
+    now,
+  }
+  const store = await HubStore.open(storeOptions)
+
+  const remoteOf = (req: IncomingMessage): string | undefined => {
+    if (trustProxy) {
+      const forwarded = req.headers['x-forwarded-for']
+      const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim()
+      if (first) return first
+    }
+    return req.socket.remoteAddress ?? undefined
+  }
+
+  // ----- handlers ---------------------------------------------------------
+  const healthz: Handler = async () => ({
+    status: 200,
+    body: {
+      ok: true,
+      version: HUB_SERVER_VERSION,
+      protocol: HUB_PROTOCOL,
+      minClient: HUB_MIN_CLIENT,
+    },
+  })
+
+  const createVaultHandler: Handler = async ({ req }) => {
+    const token = bearerToken(req)
+    if (!token || !store.verifyAdminToken(token)) throw new HttpError(401, 'unauthorized')
+    const body = await readJsonBody(req, maxBodyBytes)
+    assertVaultId(body.vaultId)
+    if (!isRecord(body.device)) throw new HttpError(400, 'bad-request', 'invalid device')
+    const { deviceId, platform } = assertDeviceInput(body.device)
+    const deviceToken = generateToken()
+    const created = now()
+    const vault: VaultRecord = {
+      vaultId: body.vaultId,
+      createdAt: created,
+      seq: 0,
+      tombstoneFloor: 0,
+      quotaBytes: store.defaultQuotaBytes,
+      status: 'active',
+      devices: {
+        [deviceId]: newDeviceRecord(deviceId, platform, hashToken(deviceToken), created),
+      },
+      invites: {},
+    }
+    try {
+      await store.createVault(vault)
+    } catch (err) {
+      if (err instanceof HubStoreError && err.code === 'vault-exists') {
+        throw new HttpError(409, 'vault-exists')
+      }
+      throw err
+    }
+    return {
+      status: 201,
+      body: { ok: true, vaultId: vault.vaultId, seq: 0, deviceToken },
+      vaultId: vault.vaultId,
+      deviceId,
+    }
+  }
+
+  const routes: RouteDef[] = [
+    route('GET', 'GET /bz/v1/healthz', ['/bz/v1/healthz'], healthz),
+    route('POST', 'POST /bz/v1/admin/vaults', ['/bz/v1/admin/vaults'], createVaultHandler),
+  ]
+
+  function maintainSecrets(vault: VaultRecord, at: number): void {
+    for (const invite of Object.values(vault.invites)) {
+      if (invite.secret !== undefined && (invite.usedAt !== undefined || invite.expiresAt <= at)) {
+        delete invite.secret
+      }
+    }
+  }
+  void maintainSecrets
+  void DEFAULT_INVITE_TTL_SEC
+  void MAX_INVITE_TTL_SEC
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const started = process.hrtime.bigint()
+    const method = (req.method ?? 'GET').toUpperCase().slice(0, 16)
+    const remote = remoteOf(req)
+    let routeTemplate = '<unmatched>'
+    let vaultLog: string | undefined
+    let deviceLog: string | undefined
+    let status = 500
+    try {
+      let pathname = '/'
+      try {
+        pathname = new URL(req.url ?? '/', 'http://hub.local').pathname
+      } catch {
+        pathname = '/'
+      }
+      let matched: { route: RouteDef; params: Record<string, string> } | undefined
+      let methodMismatch: RouteDef | undefined
+      for (const candidate of routes) {
+        const m = candidate.pattern.exec(pathname)
+        if (!m) continue
+        if (candidate.method !== method) {
+          methodMismatch ??= candidate
+          continue
+        }
+        const params: Record<string, string> = {}
+        for (let i = 0; i < candidate.keys.length; i += 1) {
+          try {
+            params[candidate.keys[i]!] = decodeURIComponent(m[i + 1] ?? '')
+          } catch {
+            throw new HttpError(400, 'bad-request', 'invalid path encoding')
+          }
+        }
+        matched = { route: candidate, params }
+        break
+      }
+      if (!matched) {
+        if (methodMismatch) {
+          routeTemplate = methodMismatch.template
+          throw new HttpError(405, 'method-not-allowed', 'method not allowed for this route')
+        }
+        throw new HttpError(404, 'not-found', 'route not found')
+      }
+      routeTemplate = matched.route.template
+      const result = await matched.route.handler({ req, params: matched.params })
+      status = result.status
+      vaultLog = result.vaultId
+      deviceLog = result.deviceId
+      sendJson(res, result.status, result.body)
+    } catch (err) {
+      req.resume()
+      let httpErr: HttpError
+      if (err instanceof HttpError) {
+        httpErr = err
+      } else if (err instanceof HubStoreError && err.code === 'vault-not-found') {
+        httpErr = new HttpError(404, 'not-found', 'not found')
+      } else if (err instanceof HubStoreError && err.code === 'bad-vault-id') {
+        httpErr = new HttpError(400, 'bad-request', 'invalid vaultId')
+      } else {
+        httpErr = new HttpError(500, 'internal-error')
+      }
+      status = httpErr.status
+      if (httpErr.code === 'method-not-allowed') {
+        // 404 的未匹配路径 routeTemplate 保持 '<unmatched>'；已知路径错方法保留模板。
+      }
+      sendJson(
+        res,
+        httpErr.status,
+        errorBody(httpErr),
+        httpErr.retryAfterSec !== undefined
+          ? { 'retry-after': String(httpErr.retryAfterSec) }
+          : undefined,
+      )
+    } finally {
+      const ms = Math.round(Number(process.hrtime.bigint() - started) / 1e4) / 100
+      const entry: HubLoggerEntry = {
+        at: now(),
+        level: status >= 500 ? 'error' : 'info',
+        method,
+        route: routeTemplate,
+        status,
+        ms,
+        ...(remote ? { remote } : {}),
+        ...(vaultLog ? { vaultId: vaultLog.slice(0, 8) } : {}),
+        ...(deviceLog ? { deviceId: deviceLog.slice(0, 8) } : {}),
+      }
+      try {
+        logger(entry)
+      } catch {
+        // 日志钩子自身抛错不影响响应。
+      }
+    }
+  }
+
+  const server = createServer((req, res) => {
+    void handle(req, res).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: { code: 'internal-error' } })
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => resolve())
+  })
+  const address = server.address()
+  const actualPort = typeof address === 'object' && address ? address.port : port
+  const baseUrl = `http://${host.includes(':') ? `[${host}]` : host}:${actualPort}`
+
+  let sweepTimer: NodeJS.Timeout | undefined
+  const sweepIntervalMs = options.sweepIntervalMs ?? 0
+  if (sweepIntervalMs > 0) {
+    sweepTimer = setInterval(() => {
+      void store.sweepExpiredSecrets().catch(() => undefined)
+    }, sweepIntervalMs)
+    sweepTimer.unref?.()
+  }
+
+  return {
+    baseUrl,
+    host,
+    port: actualPort,
+    store,
+    server,
+    sweepExpiredSecrets: () => store.sweepExpiredSecrets(),
+    close: async () => {
+      if (sweepTimer) clearInterval(sweepTimer)
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()))
+        server.closeIdleConnections?.()
+        server.closeAllConnections?.()
+      })
+    },
+  }
+}
