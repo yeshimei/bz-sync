@@ -11,7 +11,9 @@ import { WsPeerClient } from '../src/platform/ws-client'
 import { MemoryPort } from './helpers/memory-port'
 
 const TOKEN = 'resume-test-token'
+const OTHER_TOKEN = 'resume-test-token-other'
 const PEER = { id: 'phone', token: TOKEN }
+const OTHER_PEER = { id: 'phone-other', token: OTHER_TOKEN }
 
 const httpFn: HttpFn = async (req) => {
   const res = await fetch(req.url, { method: 'POST', headers: req.headers, body: req.body })
@@ -45,7 +47,7 @@ function makeDeps(port: MemoryPort) {
     commit: async () => {},
     getPairCode: () => ({ code: '123456', expiresAt: Date.now() + 60_000 }),
     pair: async () => ({ token: TOKEN, peerId: 'phone' }),
-    findPeerByKey: (key: string) => (key === TOKEN ? PEER : null),
+    findPeerByKey: (key: string) => (key === TOKEN ? PEER : key === OTHER_TOKEN ? OTHER_PEER : null),
   }
 }
 
@@ -85,6 +87,7 @@ describe('HTTP/WS resume transport error mapping', () => {
       timeoutMs: 2_000,
     })
     try {
+      await expect(client.rawCall({ op: 'lock' })).resolves.toEqual({ ok: true })
       const error = await rejected(
         client.rawCall({ op: 'file-put', path: 'x.md', offset: 5, total: 10, hash: 'h', data: '' }),
       )
@@ -111,8 +114,9 @@ describe('HTTP/WS resume transport error mapping', () => {
     }
     const raw = new RawWsClient(options)
     const first = new WsPeerClient(options)
-    const second = new WsPeerClient(options)
+    const second = new WsPeerClient({ ...options, token: OTHER_TOKEN, deviceId: 'phone-other', deviceName: 'phone-other' })
     try {
+      await expect(raw.rawCall({ op: 'lock' })).resolves.toEqual({ ok: true })
       const error = await rejected(
         raw.rawCall({ op: 'file-put', path: 'x.md', offset: 5, total: 10, hash: 'h', data: '' }),
       )
@@ -147,6 +151,7 @@ describe('HTTP/WS resume transport error mapping', () => {
       timeoutMs: 2_000,
     })
     try {
+      await expect(firstClient.rawCall({ op: 'lock' })).resolves.toEqual({ ok: true })
       const partial = await firstClient.rawCall<{ ok: boolean; received?: number }>({
         op: 'file-put', path: 'f.txt', offset: 0, total: 10, hash, data: toBase64(bytes.subarray(0, 5)),
       })
@@ -169,6 +174,7 @@ describe('HTTP/WS resume transport error mapping', () => {
       maxChunk: 5,
     })
     try {
+      await expect(client.lock()).resolves.toBe(true)
       await client.putFile('f.txt', bytes)
       expect(port2.text('f.txt')).toBe('0123456789')
     } finally {

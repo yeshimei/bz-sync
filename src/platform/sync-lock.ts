@@ -13,7 +13,13 @@ export class SyncLock {
   }
 
   touch(peerId: string, now = Date.now()): void {
-    if (this.owner === peerId) this.expiresAt = now + this.ttlMs
+    if (this.owner !== peerId) return
+    if (now >= this.expiresAt) {
+      this.owner = null
+      this.expiresAt = 0
+      return
+    }
+    this.expiresAt = now + this.ttlMs
   }
 
   release(peerId: string): void {

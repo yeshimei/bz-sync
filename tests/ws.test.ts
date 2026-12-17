@@ -104,6 +104,7 @@ describe('websocket server + client', () => {
         expect(new TextDecoder().decode(downloaded)).toBe('# hello')
 
         const payload = new TextEncoder().encode('from phone over ws')
+        await expect(authed.lock()).resolves.toBe(true)
         await authed.putFile('notes/b.md', payload)
         expect(port.text('notes/b.md')).toBe('from phone over ws')
 
@@ -121,6 +122,7 @@ describe('websocket server + client', () => {
         for (let i = 0; i < big.length; i += 1) big[i] = i % 251
         await authed.putFile('notes/big.bin', big)
         await expect(port.read('notes/big.bin')).resolves.toHaveLength(big.length)
+        await authed.unlock()
       } finally {
         authed.close()
       }
