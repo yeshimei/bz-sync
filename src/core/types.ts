@@ -81,7 +81,13 @@ export interface VersionEntry {
   size: number
   mtime: number
   at: number
+  /** 接收(pull)/发送(push)/合并(merge)/删除前(delete)/恢复前或快照(snapshot) */
   source: 'pull' | 'push' | 'merge' | 'snapshot' | 'delete'
+  /** 来源设备（旧索引没有这些可选字段，按本机/本机兜底） */
+  peerId?: string
+  peerName?: string
+  /** 同一次同步/恢复/删除批次的操作共享同一个 batchId；旧索引缺失时按单条兜底分组 */
+  batchId?: string
 }
 
 export interface PeerConfig {
@@ -126,6 +132,8 @@ export interface Settings {
   /** 远端一次删除超过这个百分比就拦下自动同步；0 关闭 */
   deleteGuardPercent: number
   deleteGuardMin: number
+  /** 版本保留天数；默认 30，0=不限（仍受每路径 20 条/全局 100MB 限制） */
+  versionRetentionDays: number
 }
 
 export const MAX_MERGE_BYTES = 2 * 1024 * 1024

@@ -24,6 +24,7 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     notifyOnConflict: true,
     deleteGuardPercent: 30,
     deleteGuardMin: 5,
+    versionRetentionDays: 30,
   }
 }
 
@@ -141,5 +142,11 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
       typeof value.deleteGuardMin === 'number' && value.deleteGuardMin >= 1 && value.deleteGuardMin <= 1000
         ? Math.floor(value.deleteGuardMin)
         : base.deleteGuardMin,
+    versionRetentionDays:
+      typeof value.versionRetentionDays === 'number' &&
+      Number.isFinite(value.versionRetentionDays) &&
+      value.versionRetentionDays >= 0
+        ? Math.min(36500, Math.floor(value.versionRetentionDays))
+        : base.versionRetentionDays,
   }
 }

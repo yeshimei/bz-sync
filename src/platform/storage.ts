@@ -346,27 +346,137 @@ export class UndoStore {
   }
 }
 
-/** 文件历史索引：每个路径保留最近 N 个版本，内容仍由 BlobStore 按 hash 存。 */
+const VERSION_SOURCES = new Set<VersionEntry['source']>(['pull', 'push', 'merge', 'snapshot', 'delete'])
+const VERSION_DAY_MS = 24 * 60 * 60 * 1000
+
+function cleanVersionText(value: unknown, maxLength = 256): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text ? text.slice(0, maxLength) : undefined
+}
+
+function sanitizeVersionEntry(raw: unknown, keyPath: string, fallbackAt: number): VersionEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const value = raw as Record<string, unknown>
+  const hash = cleanVersionText(value.hash, 512)
+  if (!hash) return null
+  const path = cleanVersionText(value.path, 2048) ?? keyPath
+  if (!path) return null
+  const size =
+    typeof value.size === 'number' && Number.isFinite(value.size) && value.size >= 0 ? Math.floor(value.size) : 0
+  const mtime = typeof value.mtime === 'number' && Number.isFinite(value.mtime) ? value.mtime : 0
+  const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : fallbackAt
+  const source =
+    typeof value.source === 'string' && VERSION_SOURCES.has(value.source as VersionEntry['source'])
+      ? (value.source as VersionEntry['source'])
+      : 'snapshot'
+  const entry: VersionEntry = { path, hash, size, mtime, at, source }
+  const peerId = cleanVersionText(value.peerId)
+  const peerName = cleanVersionText(value.peerName)
+  const batchId = cleanVersionText(value.batchId)
+  if (peerId) entry.peerId = peerId
+  if (peerName) entry.peerName = peerName
+  if (batchId) entry.batchId = batchId
+  return entry
+}
+
+/** 文件历史索引：每路径最近 20 条、全局 100MB、默认 30 天（0=不限），内容由 BlobStore 按 hash 存。 */
 export class VersionStore {
   private store: PluginStore
   private index: Record<string, VersionEntry[]> = {}
   private loaded = false
   private readonly perPath: number
   private readonly maxBytes: number
+  private readonly retentionDays: number | (() => number)
+  private readonly nowFn: () => number
 
-  constructor(store: PluginStore, perPath = 20, maxBytes = 100 * 1024 * 1024) {
+  constructor(
+    store: PluginStore,
+    perPath = 20,
+    maxBytes = 100 * 1024 * 1024,
+    retentionDays: number | (() => number) = 30,
+    nowFn: () => number = () => Date.now(),
+  ) {
     this.store = store
     this.perPath = perPath
     this.maxBytes = maxBytes
+    this.retentionDays = retentionDays
+    this.nowFn = nowFn
+  }
+
+  private retentionMs(): number {
+    const raw = typeof this.retentionDays === 'function' ? this.retentionDays() : this.retentionDays
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return 30 * VERSION_DAY_MS
+    return Math.min(36500, Math.floor(raw)) * VERSION_DAY_MS
+  }
+
+  private pruneExpired(now: number): boolean {
+    const retentionMs = this.retentionMs()
+    if (retentionMs <= 0) return false
+    // 比保留窗口更老的才淘汰；恰好 = 保留天数边界仍保留
+    const cutoff = now - retentionMs
+    let changed = false
+    for (const [path, items] of Object.entries(this.index)) {
+      const kept = items.filter((item) => item.at >= cutoff)
+      if (kept.length !== items.length) {
+        changed = true
+        if (kept.length > 0) this.index[path] = kept
+        else delete this.index[path]
+      }
+    }
+    return changed
   }
 
   async load(): Promise<void> {
     if (this.loaded) return
-    this.index = await this.store.readJson<Record<string, VersionEntry[]>>('versions/index.json', {})
+    const raw = await this.store.readJson<unknown>('versions/index.json', {})
+    const sanitized: Record<string, VersionEntry[]> = {}
+    let changed = false
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [keyPath, list] of Object.entries(raw as Record<string, unknown>)) {
+        if (!keyPath || !Array.isArray(list)) {
+          changed = true
+          continue
+        }
+        const items: VersionEntry[] = []
+        for (const item of list) {
+          const clean = sanitizeVersionEntry(item, keyPath, 0)
+          if (!clean) {
+            changed = true
+            continue
+          }
+          if (clean.path !== keyPath) {
+            clean.path = keyPath
+            changed = true
+          }
+          const original = item as Record<string, unknown>
+          if (
+            optionalFieldDiffers(original.peerId, clean.peerId) ||
+            optionalFieldDiffers(original.peerName, clean.peerName) ||
+            optionalFieldDiffers(original.batchId, clean.batchId) ||
+            typeof original.size !== 'number' ||
+            typeof original.at !== 'number' ||
+            typeof original.mtime !== 'number' ||
+            (typeof original.source === 'string' && !VERSION_SOURCES.has(original.source as VersionEntry['source']))
+          ) {
+            changed = true
+          }
+          items.push(clean)
+        }
+        if (items.length > 0) sanitized[keyPath] = items
+        else changed = true
+      }
+    } else if (raw !== null && raw !== undefined) {
+      changed = true
+    }
+    this.index = sanitized
     this.loaded = true
+    const pruned = this.pruneExpired(this.nowFn())
+    if (changed || pruned) await this.store.writeJsonAtomic('versions/index.json', this.index)
   }
 
   list(path?: string): VersionEntry[] {
+    this.pruneExpired(this.nowFn())
     if (path) return [...(this.index[path] ?? [])].sort((a, b) => b.at - a.at)
     return Object.values(this.index)
       .flat()
@@ -375,11 +485,20 @@ export class VersionStore {
 
   async record(entry: VersionEntry): Promise<void> {
     await this.load()
-    const items = this.index[entry.path] ?? []
-    if (items.length > 0 && items[items.length - 1]!.hash === entry.hash && entry.source !== 'delete') return
-    items.push(entry)
+    const now = this.nowFn()
+    const pruned = this.pruneExpired(now)
+    const clean = sanitizeVersionEntry(entry, entry.path, now)
+    if (!clean) return
+    const keyPath = clean.path
+    const items = this.index[keyPath] ?? []
+    if (items.length > 0 && items[items.length - 1]!.hash === clean.hash && clean.source !== 'delete') {
+      if (pruned) await this.store.writeJsonAtomic('versions/index.json', this.index)
+      return
+    }
+    items.push(clean)
     while (items.length > this.perPath) items.shift()
-    this.index[entry.path] = items
+    this.index[keyPath] = items
+    this.pruneExpired(now)
     this.enforceQuota()
     await this.store.writeJsonAtomic('versions/index.json', this.index)
   }
@@ -402,11 +521,11 @@ export class VersionStore {
       }
       const items = this.index[oldestPath]
       if (!items?.length) break
+      // 单个文件本身就超过总配额时保留最新一条，避免历史为空
+      if (items.length <= 1 && (items[0]?.size ?? 0) > this.maxBytes) break
       const removed = items.shift()
       total -= removed?.size ?? 0
       if (!items.length) delete this.index[oldestPath]
-      // 单个文件就超过总配额时保留最新一条，避免历史为空
-      if (total > this.maxBytes && Object.values(this.index).every((list) => list.length <= 1)) break
     }
   }
 
@@ -417,8 +536,23 @@ export class VersionStore {
     await this.store.writeJsonAtomic('versions/index.json', this.index)
   }
 
+  /** 版本占用概览（数量 + 字节；按当前保留策略统计）。 */
+  usage(): { count: number; bytes: number } {
+    this.pruneExpired(this.nowFn())
+    let count = 0
+    let bytes = 0
+    for (const items of Object.values(this.index)) {
+      for (const item of items) {
+        count += 1
+        bytes += item.size
+      }
+    }
+    return { count, bytes }
+  }
+
   /** 版本内容也要进 blob gc 的保留集，否则重启后被清掉。 */
   hashes(): string[] {
+    this.pruneExpired(this.nowFn())
     const out: string[] = []
     for (const items of Object.values(this.index)) {
       for (const item of items) out.push(item.hash)
@@ -427,6 +561,10 @@ export class VersionStore {
   }
 }
 
+function optionalFieldDiffers(raw: unknown, clean: string | undefined): boolean {
+  if (clean === undefined) return raw !== undefined
+  return typeof raw !== 'string' || raw.trim() !== clean
+}
 export class LedgerStore {
   private store: PluginStore
 
