@@ -1,10 +1,10 @@
-# bz-sync-hub（`bz-hub/1` · H1+H2）
+# bz-sync-hub（`bz-hub/1` · H1+H2+H3）
 
 bz sync 的自托管在线同步 Hub：一个**独立 Node 进程**，只保存密文 blob、加密条目（entry）与设备/邀请元数据，不做解密、不做合并。
 本目录是独立包，**不会被打进 Obsidian 插件的 `main.js`**；设备端插件将来通过 `HubPeerTransport` 连接它（H3+）。
 
-> **当前实现范围：H0 的客户端密码学原语 + H1 的 Hub 进程（建库 / 邀请 / 入网 / 设备鉴权与吊销 / FS 原子存储 / healthz）+ H2 的 blob 上传/下载/续传（服务端路由 + 会话/TTL/GC/配额/字节限速，设备端 `src/platform/hub-blob-client.ts` 封装与续传客户端；**不接 SyncEngine/UI**，`main.ts` 不 import 它、`main.js` 字节不变）。**
-> H2 还没有 head/changes/commit 与 `HubPeerTransport`（H3–H5）、WebSocket 通知/设置 UI（H6）、云端历史/导出与 Docker 发布（H7）。服务端 H2 仍**不做服务器端解密/合并**；`_vaultmeta`/head/history 的引用关系留 H3，GC 已预留安全的持久化 `blobRefs`（见 §5.2）。`seq`/`tombstoneFloor` 仍恒为 0。
+> **当前实现范围：H0 的客户端密码学原语 + H1 的 Hub 进程（建库 / 邀请 / 入网 / 设备鉴权与吊销 / FS 原子存储 / healthz）+ H2 的 blob 上传/下载/续传（服务端路由 + 会话/TTL/GC/配额/字节限速，设备端 `src/platform/hub-blob-client.ts`）+ H3 的 head/commit/entries/tombstones（`GET /bz/v1/head`、`POST /bz/v1/commit`）与设备端 `HubPeerTransport implements PeerTransport`，以及 `SyncEngine.syncHubPeer(peer, transport, manual)` 最小接缝（复用现有 `runPeerSync` 规划/合并/冲突/基线逻辑；**hub peer 不写进 `settings.peers`**，基线仍走 `state.peers[hubPeerId]`）。**
+> 尚未做：`POST /cursor`（§6.3，H4/H6 再接）、WebSocket 通知/设置 UI/真机接线（H6）、云端历史/版本/恢复/导出/Docker（H7）、完整 bz-bill/reader 数据适配测试（H5）。服务端仍**不做服务器端解密/合并**；`seq` 现在是真实 commit 序号，`tombstoneFloor` 仍恒为 0（tombstone GC 未做）。`src/main.ts` 未 import hub 客户端/服务端代码；`src/platform/hub-transport.ts` 未进 `main.js`，但 `SyncEngine` 新增的 `syncHubPeer` 接缝本身会进入 bundle（`main.js` 从 2,014,843 → **2,022,053** 字节，见 H3 报告；无 hub 服务端/transport 代码）。
 
 ---
 
@@ -70,7 +70,9 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
   tmp/                              # H0/H1 预留临时目录
 ```
 
-`vault.json` 在 H2 新增可选字段：`blobs{blobId → {blobId, ctSize, createdAt}}`（已完成 blob 元数据）与 `blobRefs{blobId → ref[]}`（持久化 GC 引用保护；H3 的 head/history 写入方维护）。旧 H1 `vault.json` 没有这两个字段 = 空。
+`vault.json` 在 H2 新增可选字段：`blobs{blobId → {blobId, ctSize, createdAt}}`（已完成 blob 元数据）与 `blobRefs{blobId → ref[]}`（持久化 GC 引用保护）。旧 H1 `vault.json` 没有这些字段 = 空。
+
+H3 在 **同一 `vault.json`** 里新增可选字段：`entries{key → {key, rev, v, deleted, blobId|null, ctSize, metaC, updatedAt}}`（当前 head，含 tombstone）、`commits{commitId → {commitId, deviceId, seq, applied, opsHash, at}}`（幂等表）。`seq`、`entries`、`blobRefs`（head 引用）、`commits`、设备 `cursor/lastSeenAt` 都在**一次原子写**里提交：不存在「seq 涨了 entries 没变」或「commit 记录了但 entries 没写」的中间态（崩溃要么旧要么新；启动损坏 fail-closed）。H3 commit 把 `blobRefs` 的 `head:<key>` 引用按新 head 全量重建（保留非 `head:` 的 refs，供 H7 历史将来用）；被替换/删除的旧 blob 只失去 `head:` 引用，**commit 不删 blob 文件**（H2 GC 24h 宽限 + refs 决定）。
 
 - 所有 JSON 用「同目录临时文件 + fsync（best-effort）+ rename」原子写；文件 `0600`、目录 `0700`（Windows 上 chmod 失败忽略）。中断/序列化失败时旧文件保持原样。
 - **JSON 损坏 / 字段非法 / `schemaVersion` 不支持 → 启动直接报错退出（fail-closed）**，不会静默重建或把坏文件当空库覆盖。
@@ -143,9 +145,28 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 
 **Blob 元数据恢复**：启动扫描 `blobs/<ab>/<blobId>`：文件存在但元数据缺失 → 补 `ctSize` 并以启动时刻作为 `createdAt`（宽限期重新起算，安全）；元数据存在但文件缺失 → 移除元数据。完成路径先 rename 文件再写 vault 元数据（中间崩溃 → 重启补元数据）；最终 blob 只经原子 rename 可见。
 
-**GC（H2 安全引用保护；H3 接 head/history）**：只删「**无任何引用 + 无活跃上传会话引用 + 自 `createdAt` 起 ≥24h 宽限期**」的已完成 blob。受保护集合 = `vault.blobRefs` 中 ref 列表非空的 blobId ∪ 调用方传入的 `referencedBlobIds` ∪ 当前活跃上传会话的 blobId。API：`HubStore.setBlobRefs(vaultId, blobId, refs[])`（H3 commit 写 `head:<key>` / `history:<key>:<rev>` 等不透明 ref；空数组移除引用）、`HubStore.gcBlobs(vaultId, {now?, referencedBlobIds?})`、`HubServer.sweepStorage()`（清理过期上传会话 + 对全部 vault GC，返回计数 `{deletedUploads, deletedBlobs, keptBlobs}`，不含路径/内容）；周期 timer 默认 60s 调 `sweepExpiredSecrets()` + `sweepStorage()`（并用同一 `now` prune 三个限速器）。**H2 不会在未检查引用的情况下全删**；H3 只需在 commit 时维护 `blobRefs`（或把 head/history 引用传入 `gcBlobs`），GC 默认保护所有未确认无引用的 blob。GC 先原子更新 vault 元数据去掉可删项、再删最终文件；不动任何 `.part`；GC 本身不写日志（计数由调用方决定是否记录）。
+**GC（H2 安全引用保护；H3 已接 head）**：只删「**无任何引用 + 无活跃上传会话引用 + 自 `createdAt` 起 ≥24h 宽限期**」的已完成 blob。受保护集合 = `vault.blobRefs` 中 ref 列表非空的 blobId ∪ 调用方传入的 `referencedBlobIds` ∪ 当前活跃上传会话的 blobId。API：`HubStore.setBlobRefs(vaultId, blobId, refs[])`（H3 commit 写 `head:<key>`；空数组移除引用；**加非空引用时会校验最终文件仍存在，若等待锁期间 GC 已删则抛 `HubStoreError('blob-missing')` 且不加 ref**）、`HubStore.gcBlobs(vaultId, {now?, referencedBlobIds?})`、`HubServer.sweepStorage()`（清理过期上传会话 + 对全部 vault GC，返回计数 `{deletedUploads, deletedBlobs, keptBlobs}`，不含路径/内容）；周期 timer 默认 60s 调 `sweepExpiredSecrets()` + `sweepStorage()`（并用同一 `now` prune 三个限速器）。**H2 不会在未检查引用的情况下全删**；H3 在 commit 时维护 `blobRefs`（`head:<key>`），GC 默认保护所有未确认无引用的 blob。**GC 的最终文件 `rm` 在 vault 锁内执行**（与 `beginUpload`/`setBlobRefs`/`commit` 串行，没有「先删元数据、放锁、再 rm」窗口）；单个 `rm` 失败 → 保留元数据、不计 `deleted`、下次 GC 重试（不抛半提交错误）；不动任何 `.part`；GC 本身不写日志（计数由调用方决定是否记录）。**`beginUpload` 的 exists 应答会刷新 `createdAt=now`**（给刚回答 exists 的旧未引用 blob 重新 24h 宽限，避免紧接着的 GC 把它删掉；代价是设备 token 可借重复 POST exists 给孤儿 blob 续命，仍受配额约束）。见 `hub-H2-review-response.md` / H3 报告附节。
 
-**锁与并发**：上传/完成用每 upload 锁串行；完成在 upload 锁内短暂获取 vault 锁写元数据（顺序固定 upload → vault）；`beginUpload` 先清理过期会话（只取 upload 锁）再取 vault 锁；GC/周期清理取 upload 锁再取 vault 锁；GET/HEAD 读最终 blob（stat/readFile）不取锁；不会出现「持有 vault 锁再等 upload 锁」的反向顺序。blob 只在完成 rename 后对 HEAD/GET 可见；写 vault 元数据与状态读取由 vault 锁串行。上传进行中只占 `.part`，不修改最终 blob。
+**锁与并发**：上传/完成用每 upload 锁串行；完成在 upload 锁内短暂获取 vault 锁写元数据（顺序固定 upload → vault）；`beginUpload` 先清理过期会话（只取 upload 锁）再取 vault 锁；GC/周期清理取 upload 锁再取 vault 锁，**并在 vault 锁内完成最终文件删除**；GET/HEAD 读最终 blob（stat/readFile）不取锁；不会出现「持有 vault 锁再等 upload 锁」的反向顺序。blob 只在完成 rename 后对 HEAD/GET 可见；写 vault 元数据与状态读取由 vault 锁串行。上传进行中只占 `.part`，不修改最终 blob。
+
+### H3：Head / Commit API（`entries`、`seq`、乐观锁）
+
+设备 Bearer（admin token 不可用；vault 取自 token；跨 vault 隔离；吊销/错 token 401 同前）。`GET /head` 只读（**不改** cursor/lastSeenAt）；`POST /commit` 更新调用设备 `cursor=seq'`、`lastSeenAt=now`。
+
+- **`GET /bz/v1/head?since=<n>&limit=<1..500>`**（`since` 缺省/0，`limit` 缺省 500）。`since=0` → 全部**当前 head** entries（含 tombstone）；`since>0` → `rev > since` 的增量；按 `rev` 升序、同 rev 按 key 稳定排序。响应 `{ok:true, seq, entries:[{key,rev,v,deleted,blobId|null,ctSize,metaC}], hasMore, nextSince, tombstoneFloor}`。`entries` 是 head 当前条目（不是历史）；`_vaultmeta` 也在 entries 里（客户端必须解它校验 VK，但不把它当文件）。
+  - **分页不切开一个 commit 的 rev 组**：一个 commit 的所有 op 共享 `rev = seq'`；若页尾与下一条同 rev，会补全该 rev 组（所以 `limit` 是软下界；一次 commit 10000 ops 时单页可超过 limit，最多 10000 条）。这样 `since=nextSince` 不会漏同 rev 的后续条目，也不会重复；`nextSince` = 本页最后一条的 `rev`（空页 = 请求的 since）。`hasMore=false` 后客户端用响应 `seq` 作游标。`tombstoneFloor` 返回 vault 当前值（H3 恒 0；tombstone GC 未做）。
+  - `since`/`limit` 必须是非负安全整数（`limit` 1..500）；非法 → `400 bad-request`。`since` 大于当前 seq → `entries:[]`、`hasMore:false`、`nextSince:since`。`entries` 不含 `updatedAt`、明文路径/内容、token/meta 明文；`blobId` tombstone 为 `null`、`ctSize:0`。
+- **`POST /bz/v1/commit`**，body JSON `{commitId, ops:[...]}`，**该路由的 body 上限默认 8 MiB**（`HubServerOptions.maxCommitBodyBytes`；其他 JSON 路由仍 256 KiB）；`ops.length ≤ 10000`（超 `400 too-many-ops`）；body 超 8MiB → `413 too-large`。`commitId`：16..128 个 `[A-Za-z0-9_-]`，拒绝保留键名（`400 bad-request`）。`ops` 元素形状（未知字段忽略）：
+  - put：`{op:'put',key,expectRev,v,blobId,ctSize,metaC}`
+  - del：`{op:'del',key,expectRev,v,metaC}`（不要求/不读取 `blobId`/`ctSize`）
+  - `key`：`_vaultmeta` 或 22 个 base64url 字符（H0 伪名）；`expectRev`/`v` 非负安全整数；**`v === expectRev + 1`**（否则 400）；put 的 `blobId` 合法 43 字符 base64url；`ctSize` 非负安全整数；`metaC` 必须规范 base64url、解码 ≥30B、以 `M1` 开头（服务端只验容器格式不验密钥内容）、长度 ≤16 KiB（超 `413 too-large`，格式坏 `400 bad-request`）。
+  - 同一 commit 内 key 重复 → `400 conflict-key`；put 的 blob 必须已由 H2 完整上传（否则 `400 blob-missing`）且文件大小 === `ctSize`（否则 `400 blob-mismatch`）；`op:'del'` 指向不存在 key → `400 unknown-key`（已有 tombstone 视为 stale）。
+  - **`_vaultmeta` 规则（H3）**：只允许在 `vault.seq===0`（还没有任何 commit）的首条非空 commit 里以 `op:'put', expectRev:0, v:1` 创建；**首条非空 commit 必须包含它**（否则 400）；之后任何 `_vaultmeta` 的 put/update/delete 都 400（H3 v1 不做库名变更，也不能删）；`_vaultmeta` 还必须 `rev=1, v=1`（启动校验）。空 `ops:[]` 不受此限（no-op）。H3 的 `bootstrapVaultMeta` 会先建它。
+  - **乐观锁/整批预检**：每条 put `expectRev===0` 要求当前 key 不存在；`expectRev>0` 要求当前存在且 `entry.rev===expectRev`（**put 可以覆盖 tombstone**：expectRev = tombstone.rev 时恢复；`expectRev>0` 但当前不存在 → stale 且 conflicts 为空）；del 要求当前存在且未 tombstone、rev 匹配且 `expectRev>0`（expectRev=0 → 400；当前 tombstone/rev 不符 → stale）。任何一条不符 → **`409 stale`，顶层 `conflicts:[{key,rev,v,deleted,blobId,ctSize,metaC}]`（当前 head 条目；缺失当前项不会出现在 conflicts）**；整批不应用（seq/head/refs/幂等表都不变），**不记录 commitId**（修正后的 ops 可复用同一 id）。
+  - **幂等**：`commitId` 已成功处理 → ops 规范哈希相同则 `200 {ok:true,seq:<首次>,applied:<首次>}`，不再应用/不涨 seq；ops 不同 → `409 commit-replay-mismatch`。幂等表（`commitId→{seq,applied,opsHash,at}`）与 entries/seq/refs **同一次原子写**；保留 **24h**、最多 **10000** 条（超出按 `at` 最早淘汰；每次 commit 先 prune）。同一 commitId 并发：vault 锁串行，只有一个应用，其余拿首次结果/mismatch。跨重启幂等表仍在。
+  - **原子应用**：全部预检通过后 `seq' = seq+1`；所有 op 的 entry `rev=seq'`、`v=op.v`；put → `deleted:false,blobId,ctSize`；del → `{deleted:true,blobId:null,ctSize:0}`；写 `entries`、`blobRefs`（重建 `head:<key>`，保留非 head refs）、`commits`、设备 `cursor=seq'`/`lastSeenAt=now`，与 `vault.json` 一次原子写成功后才响应 `200 {ok:true,seq,applied:<ops.length>}`。**不删旧 blob 文件**（H7 历史/H2 GC 宽限）；`status.bytes` 仍统计全部已完成 blob（删除条目/删除 blob 都不自动释放配额；commit 新增引用不新增字节，只防御性检查 `used<=quota`，超则 413 `quota-exceeded`，删除不因超配额被拒）。`tombstoneFloor` 不变（0）。
+  - **空 ops**：`200 {ok:true,seq:<当前>,applied:0}`；seq/head/refs/cursor 不变（幂等表记录 no-op 结果）；同一 commitId 之后换 ops → commit-replay-mismatch。设备端 transport 在 0 op 时**不发送** `/commit` 请求（正常路径由引擎不 commit 0 op）。
+  - **写入顺序/锁**：commit 在 vault 锁内做全部校验+草稿修改，`mutateVault` 仅在有变化时原子写并由 `assertVaultRecord` 校验；失败不写盘/不改内存。与 H2 GC/上传/清理锁顺序见上（commit 只取 vault 锁）。
 
 ### 错误与状态码
 
@@ -164,8 +185,14 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 | 409 | `device-exists` | enroll 的 deviceId 已存在（**仅在 proof 正确后**才返回；含已吊销设备） |
 | 409 | `offset-mismatch` | H2 PATCH 的 `Upload-Offset` 不等于服务端已收 offset；`error.offset` = 当前已收字节（不追加） |
 | 409 | `size-mismatch` | H2 POST uploads 的 `size` 与同设备该 blob 的活跃会话声明 size 不同（不新建/不改会话） |
-| 400 | `blob-mismatch` | H2 末块 `Upload-Complete:1` 时总长≠声明 size 或 `sha256(bytes) != blobId`；不落正式 blob，会话与 `.part` 已清理 |
-| 413 | `too-large` | 请求体超过上限（默认 256 KiB；H2 PATCH body >1 MiB）；读完丢弃后返回，见 L-3 |
+| 400 | `blob-mismatch` | H2 末块 `Upload-Complete:1` 时总长≠声明 size 或 `sha256(bytes) != blobId`（不落正式 blob，会话与 `.part` 已清理）；H3 put 的 `ctSize` 与 blob 实际大小不符 |
+| 400 | `blob-missing` | H3 put 引用的 blob 未完整上传（`POST /commit`；GET blob 的 404 也是该 code） |
+| 400 | `conflict-key` | H3 commit 内 `key` 重复（整批拒绝） |
+| 400 | `unknown-key` | H3 `op:'del'` 指向不存在的 key（整批拒绝；已有 tombstone 为 stale） |
+| 400 | `too-many-ops` | H3 commit `ops.length > 10000` |
+| 409 | `stale` | H3 commit 任一条 rev 前置条件不符；顶层 `conflicts` 给当前 head 条目；整批不应用、不记录 commitId |
+| 409 | `commit-replay-mismatch` | H3 同 commitId 但 ops 不同（规范哈希不符） |
+| 413 | `too-large` | 请求体超过上限（默认 256 KiB；H2 PATCH body >1 MiB；H3 commit body >8 MiB；metaC >16 KiB）；读完丢弃后返回，见 L-3 |
 | 413 | `quota-exceeded` | H2 POST uploads 时 `used + reserved + size > quotaBytes`（不创建会话/不占盘） |
 | 429 | `rate-limited` | 每设备发邀请 5 次/分；enroll 每 IP 10 次/分；H2 上传字节每设备 100 MiB/分。响应带 `Retry-After` 头（秒）与 `error.retryAfterSec` |
 | 500 | `internal-error` | 未预期错误（不回堆栈/详情） |
@@ -250,12 +277,17 @@ node scripts/lint-obsidian.mjs                     # 只扫插件 src；hub/ 是
 - `tests/hub-blob.test.ts`：H2 服务端（真实 `127.0.0.1:0` HTTP）：HEAD 404→POST→多块 PATCH→完成→GET 字节一致；1 字节/0 字节/空末块；Range 206/416 与多段/越界；已存在 blob 的 POST exists 且不占空间；offset-mismatch 409 + `error.offset` 不追加；无效头/超 1MiB/超声明 size；hash 或总长不符的 `blob-mismatch` 不落 blob 且清理会话；损坏 `.part` 不转正；并发 PATCH 只一个成功；TTL 空闲 1h / 总 24h（注入时钟）；配额（used+reserved+size，边界）；上传字节限速 429 + `Retry-After` 与窗口重置；GC 宽限、persistent/external refs、活跃上传会话保护；重启后续传/GET/status；损坏/超长会话文件与孤儿 part 启动清理；跨 vault/吊销/错 token。
 - `tests/hub-blob-client.test.ts`：H2 设备端封装（真实 server + 真实 fetch 适配，部分假 HTTP 注入断线）：`sealHubBlob` → envelope → `blobId` 与独立 Node `sha256` 对照 → 多块上传 → 下载 `openHubBlob` 明文一致；HEAD 命中跳过上传；服务端已收块后断网 → 重新 POST 从当前 offset 续（不重发已收块）；409 offset-mismatch 按当前 offset 重试；服务端重启后从持久化 offset 续；下载首个响应截断 → 第二请求 `Range: bytes=received-`；blob-missing / 错 VK / 篡改 / 截断 / 错误 token 的明确错误且错误 message 不含凭据/明文；`maxRetries` / `no-progress` / offset 循环有界。
 - `tests/hub-h1-review.test.ts`：H1 复核回归（7 条）：M-1 真实 `runCli` 周期 sweep（`ttlSec:1`、无后续 HTTP、直接轮询 `vault.json`，短 interval 注入）；M-2 保留 id 的 register/revoke/enroll 负例、`Object.prototype` 未污染、旧 vault 恶意键 fail-closed；M-3 限速桶 prune/活跃保留/上限；M-4 坏 vault 首启不写 hub.json、修复后重启用 token 可建库；L-1 含空格/控制字符 admin token 被拒。
+- `tests/hub-head-commit.test.ts`：H3 服务端（真实 HTTP）：首条 `_vaultmeta` + 文件原子 commit、head/since/rev/seq/cursor、分页不切开同 rev 组且不漏不重、无效查询；stale 整批拒绝 + `conflicts` + 同一 commitId 未被消费、`_vaultmeta` 规则/首条必须创建、ops 形状/保留键/duplicate/unknown-key/blob-missing/ctSize/metaC 长度与 M1 校验、8MiB commit 上限且 >256KiB 可提交；`commitId` 幂等/不同 ops mismatch/重启持久/24h 过期；同 key 并发一成一 stale、不同 key 都成功、同 commitId 并发只应用一次；blobRefs 更新、head 引用保护超过 24h、非 head refs 保留、删除前宽限、GC 清理；设备/admin/跨 vault 鉴权与日志脱敏。
+- `tests/hub-h3-sync.test.ts`：H3 引擎接缝 + `HubPeerTransport`（真实 hub + 真实 fetch + MemoryPort 引擎）：A 推 100 文件、空 B 分页拉全量且内容一致、`_vaultmeta` 不进 Manifest、基线与 cursor；新文件推/拉；无变化 0 提交/0 blob 重传；删除 tombstone 传到另一设备且 blob 不立即删；同文件并发 409 stale（提交窗口 barrier）→ B 失败、基线/本地内容不动 → 重试干净合并收敛；401 吊销/网络/错 VK → SyncHttpError 且基线不动；add-add 冲突保本地；record put/get/delete；hub 重启后 seq 持久、无变化不重传、后续推送正常。
+- `tests/hub-gc-race.test.ts`：H2 复核 GC 竞态回归（4 条，mock fs.rm 的确定性 barrier）：GC 正在删最终文件时并发 `beginUpload` 不得返回 exists 却删文件；并发 `setBlobRefs` 要么保护成功且文件在、要么 GC 已删而 ref 添加失败；exists 后 GC 不删（宽限刷新）；rm 失败保留元数据且不计 deleted。
 - `tests/hub-protocol.test.ts` / `tests/hub-crypto.test.ts`：H0 契约/深链与密码学原语（H0 独立 review 后 49 条）。
 
-## 8. 限制与未做（H2 明确边界）
+## 8. 限制与未做（H3 明确边界）
 
-- **H2 已做**：blob 上传会话（POST/PATCH/HEAD uploads）、blob HEAD/GET（单段 Range）、会话 TTL、配额/上传字节限速、blob 元数据/重启恢复、GC 与安全 `blobRefs`、设备端 `src/platform/hub-blob-client.ts`（封包上传/断点续传/Range 下载/整段校验解密，**不接 SyncEngine/UI**）。
-- **仍然没有**：`/head`、`/changes`、`/commit`、cursor 更新、WebSocket 通知（H3–H6）；`seq`/`tombstoneFloor` 恒为 0；vault 仍无 entries/history 目录（H3）。H2 的 GC 引用保护是给 H3 用的机制，当前没有任何真实 head/history 引用，因此在没有调用方设置 `blobRefs` 时，超过 24h 宽限的未引用 blob 会被视为孤儿删除（这是 H2 的预期行为；H3 必须先在 commit 中登记引用）。
+- **H3 已做**：head/commit（entries/seq/乐观锁/幂等/原子整批/8MiB/10000 ops）、`_vaultmeta` 首条 commit 引导与 VK 校验、blobRefs 接 head 引用、`HubPeerTransport`（state/putFile/deleteFile/putData/commit/download/getFile/getData/lock/unlock/ping/close/bootstrapVaultMeta）、`SyncEngine.syncHubPeer(peer, transport, manual)` 接缝（不改 `runPeerSync`，hub peer 不写 settings.peers）。H3 已把 head 引用写入 `blobRefs`，所以 head 中的 blob 不会被 H2 GC 误删。
+- **仍然没有**：`POST /cursor` 未实现（cursor 仅由 commit 更新）；无单独 `/changes` 路由（用 `/head?since=`）；历史版本/恢复/H7、tombstone GC/180 天（H4/H7）、WebSocket 通知/设置 UI/真机接线（H6）、完整 bz-bill/reader 数据适配测试（H5）、Docker/TLS 部署（H7）。`tombstoneFloor` 恒 0；head 条目只保留当前态（无 history）；`_vaultmeta` 只允许首条 commit 创建、之后不可更新/删除（v1 不做库名变更）；空 commit（0 op）被服务端接受为 no-op，但设备端 transport 不发送。
+- **H3 transport/engine 边界**：`HubPeerTransport` 不依赖 Obsidian；HTTP 必须注入（`fetchImpl` 或 `HubBlobHttpFn`；H6 接 `requestUrl`）；`state()` 每次拉全量 head（可 `since` 分页，但不做本地增量缓存；正确性优先）；分页间若 `seq` 变化会从 0 重试最多 3 次；`commit` 每次随机新 `commitId`，**不自动重试/不自动重放**（stale 由引擎下一轮重新规划；serve 端幂等重放契约已测）；`getData`/record 提交是 transport 级验证（完整引擎 record 适配 H5）；`hub peer` 不进 `settings.peers`，`syncAll` 不自动含 hub（H6 驱）；`state()` 空 head 返回空 Manifest（seq0；首条非空 commit 必须建 vaultmeta，transport 的 `bootstrapVaultMeta` 负责）；非空 head 缺 `_vaultmeta` → `vaultmeta-missing`；错 VK → `decrypt-failed`；add-add 等冲突仍是现有引擎本地冲突中心语义（不覆盖本地）；`main.js` 因 `SyncEngine.syncHubPeer` 接缝增加（见 H3 报告），但无 hub transport/server 代码。
+- **H2 复核 GC 修复**：见上文 GC/锁段落与 `hub-H2-review-response.md`；`beginUpload` exists 会刷新宽限（孤儿 blob 可被 exists 续命，配额仍限）；`setBlobRefs` 对不存在 blob 抛 `blob-missing`；GC 持 vault 锁 rm，失败保留元数据；当前无 H7 历史引用（只有 head refs）。
 - 不提供管理员 status 之外的运维接口（备份导出、配额调整、设备列表别名、Web 管理台）与 Docker/镜像/反代示例脚本；部署方式见 §1/§2 的文字（H7）。
 - 不做 TLS、不自动续期证书、不做 CORS/浏览器管理台；不做多租户/账号/OAuth；不做 VK 轮换、云端历史恢复、跨设备冲突（沿用设计 v1 限制）。
 - 日志默认写 stdout（结构化单行）；没有日志文件轮转；`BZ_HUB_TRUST_PROXY=1`（env，不是 CLI flag）只影响 remote 的第一跳取值与 enroll 限速 bucket，**不用于鉴权**（启用前提见 §4 的 L-2 警示）。

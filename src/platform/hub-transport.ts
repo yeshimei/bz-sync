@@ -38,7 +38,7 @@ import {
   type HubRecordMeta,
   type HubVaultMeta,
 } from '../core/hub-protocol'
-import type { FileMeta, JsonRecord, Manifest, PeerConfig, Platform } from '../core/types'
+import type { FileMeta, Manifest, PeerConfig, Platform } from '../core/types'
 import { SyncHttpError, type CommitPayload, type PeerTransport } from './client'
 import {
   HubBlobClientError,
@@ -167,7 +167,7 @@ function validateHeadEntry(value: unknown): HubEntry {
   } else if (typeof blobId !== 'string' || !isHubBlobId(blobId) || ctSize < 1) {
     throw new SyncHttpError('bad-response')
   }
-  return { key, rev, v, deleted, blobId: blobId as string | null, ctSize, metaC }
+  return { key, rev, v, deleted, blobId, ctSize, metaC }
 }
 
 export class HubPeerTransport implements PeerTransport {
