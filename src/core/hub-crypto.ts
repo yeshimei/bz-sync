@@ -15,9 +15,19 @@
  *             "BZB1" || 0 || nonce || AES-256-GCM(K_vaultMeta, nonce, P, AAD="bz-sync/hub/v1/vault-meta|"||vaultId)
  *             nonce 与 blob 同一公式；解不开即 VK 不对。
  */
-import { bytesEqual, concatBytes, utf8Encode } from './bytes'
+import { bytesEqual, concatBytes, utf8Decode, utf8Encode } from './bytes'
+import { randomBytes } from './crypto'
 import { sha256 } from './hash'
-import { HUB_SECRET_BYTES, toBase64Url } from './hub-protocol'
+import {
+  fromBase64Url,
+  HUB_ENTRY_KEY_LENGTH,
+  HUB_SECRET_BYTES,
+  isHubEntryKey,
+  isHubEntryMeta,
+  isHubVaultId,
+  toBase64Url,
+  type HubEntryMeta,
+} from './hub-protocol'
 
 /** design §5.1 的五个 HKDF 标签 */
 export const HUB_KEY_LABEL = {
@@ -115,6 +125,10 @@ function assertVaultKey(vk: Uint8Array): void {
   if (vk.length !== HUB_SECRET_BYTES) throw new Error('bad-vault-key')
 }
 
+function assertVaultId(vaultId: string): void {
+  if (!isHubVaultId(vaultId)) throw new Error('bad-vault-id')
+}
+
 /** 从 VK 派生的五把 32 字节密钥（只在设备端内存里） */
 export interface HubDerivedKeys {
   blob: Uint8Array
@@ -207,6 +221,7 @@ export async function sealHubBlob(
   plain: Uint8Array,
 ): Promise<SealedHubBlob> {
   assertVaultKey(vk)
+  assertVaultId(vaultId)
   const keys = await deriveHubKeys(vk)
   const nonce = (
     await hmacSha256(
@@ -226,6 +241,7 @@ export async function openHubBlob(
   envelope: Uint8Array,
 ): Promise<Uint8Array> {
   assertVaultKey(vk)
+  assertVaultId(vaultId)
   if (envelope.length < BLOB_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-blob-envelope')
   if (!bytesEqual(envelope.subarray(0, 4), BLOB_MAGIC)) throw new Error('bad-blob-envelope')
   if (envelope[4] !== BLOB_FLAG_NONE) throw new Error('bad-blob-flags')
@@ -237,4 +253,103 @@ export async function openHubBlob(
   } catch {
     throw new Error('blob-decrypt-failed')
   }
+}
+
+// ---------------------------------------------------------------------------
+// 条目伪名与 meta AEAD（hub-design §4.2 / §5.3）
+// ---------------------------------------------------------------------------
+
+/**
+ * 条目伪名：`base64url(HMAC-SHA256(K_key, "bz-sync/hub/v1/key" || logicalKey)).slice(0, 22)`。
+ * logicalKey 见 `hubFileLogicalKey` / `hubRecordLogicalKey`；hub 只把它当不透明主键。
+ */
+export async function hubEntryKey(vk: Uint8Array, logicalKey: string): Promise<string> {
+  assertVaultKey(vk)
+  const kKey = await deriveHubKey(vk, HUB_KEY_LABEL.key)
+  const mac = await hmacSha256(
+    kKey,
+    concatBytes([utf8Encode(HUB_KEY_LABEL.key), utf8Encode(logicalKey)]),
+  )
+  // design §4.2：base64url(HMAC) 取前 22 个字符（约 128 bit）作为不透明主键。
+  return toBase64Url(mac).slice(0, HUB_ENTRY_KEY_LENGTH)
+}
+
+export interface HubSealMetaInput {
+  vaultId: string
+  /** 条目伪名（base64url 22 字符或 `_vaultmeta`） */
+  key: string
+  /** 条目版本 = expectRev + 1，绑定进 AAD */
+  v: number
+  meta: HubEntryMeta
+}
+
+export interface HubOpenMetaInput {
+  vaultId: string
+  key: string
+  v: number
+  metaC: string
+}
+
+/** M1 容器：2B 魔数 + 12B 随机 nonce + cipher||tag（16B） */
+const META_MAGIC = utf8Encode('M1')
+const META_NONCE_LEN = 12
+const META_HEADER_LEN = 2 + META_NONCE_LEN
+
+function metaAad(vaultId: string, key: string, v: number): Uint8Array {
+  return utf8Encode(`bz-sync/hub/v1/meta|${vaultId}|${key}|${v}`)
+}
+
+function assertMetaInput(vaultId: string, key: string, v: number): void {
+  assertVaultId(vaultId)
+  if (!isHubEntryKey(key)) throw new Error('bad-entry-key')
+  if (!Number.isSafeInteger(v) || v < 1) throw new Error('bad-entry-v')
+}
+
+/**
+ * `metaC = base64url("M1" || nonce(12 随机) || AES-256-GCM(K_meta, nonce, JSON(meta),
+ *          AAD="bz-sync/hub/v1/meta|"||vaultId||"|"||key||"|"||v))`。
+ */
+export async function sealHubMeta(vk: Uint8Array, input: HubSealMetaInput): Promise<string> {
+  assertVaultKey(vk)
+  assertMetaInput(input.vaultId, input.key, input.v)
+  if (!isHubEntryMeta(input.meta)) throw new Error('bad-meta')
+  const plain = utf8Encode(JSON.stringify(input.meta))
+  const nonce = randomBytes(META_NONCE_LEN)
+  const keys = await deriveHubKeys(vk)
+  const cipher = await aesGcmSeal(
+    keys.meta,
+    nonce,
+    plain,
+    metaAad(input.vaultId, input.key, input.v),
+  )
+  return toBase64Url(concatBytes([META_MAGIC, nonce, cipher]))
+}
+
+/** 解开并校验 meta 形状；换 VK / vaultId / key / v 或改一个字节都会被 AEAD 拒绝。 */
+export async function openHubMeta(
+  vk: Uint8Array,
+  input: HubOpenMetaInput,
+): Promise<HubEntryMeta> {
+  assertVaultKey(vk)
+  assertMetaInput(input.vaultId, input.key, input.v)
+  const raw = fromBase64Url(input.metaC)
+  if (!raw || raw.length < META_HEADER_LEN + GCM_TAG_LEN) throw new Error('bad-meta-envelope')
+  if (!bytesEqual(raw.subarray(0, 2), META_MAGIC)) throw new Error('bad-meta-envelope')
+  const nonce = raw.subarray(2, META_HEADER_LEN)
+  const cipher = raw.subarray(META_HEADER_LEN)
+  const keys = await deriveHubKeys(vk)
+  let plain: Uint8Array
+  try {
+    plain = await aesGcmOpen(keys.meta, nonce, cipher, metaAad(input.vaultId, input.key, input.v))
+  } catch {
+    throw new Error('meta-decrypt-failed')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(utf8Decode(plain))
+  } catch {
+    throw new Error('bad-meta')
+  }
+  if (!isHubEntryMeta(parsed)) throw new Error('bad-meta')
+  return parsed
 }

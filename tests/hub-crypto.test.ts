@@ -1,4 +1,4 @@
-import { hkdfSync } from 'node:crypto'
+import { createCipheriv, createDecipheriv, hkdfSync } from 'node:crypto'
 
 import { describe, expect, it } from 'vitest'
 
@@ -8,9 +8,17 @@ import {
   deriveHubKeys,
   hkdfSha256,
   hubBlobId,
+  hubEntryKey,
   openHubBlob,
+  openHubMeta,
   sealHubBlob,
+  sealHubMeta,
 } from '../src/core/hub-crypto'
+import {
+  hubFileLogicalKey,
+  hubRecordLogicalKey,
+  type HubEntryMeta,
+} from '../src/core/hub-protocol'
 
 /** 独立期望值：Node 自带 hkdf / base64url，不调用被测实现。 */
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
@@ -163,5 +171,202 @@ describe('hub blob envelope', () => {
     await expect(openHubBlob(new Uint8Array(33), vaultId, new Uint8Array(40))).rejects.toThrow(
       'bad-vault-key',
     )
+  })
+
+  it('rejects a malformed vault id on both seal and open', async () => {
+    await expect(sealHubBlob(vk, 'not-a-vault-id', plain)).rejects.toThrow('bad-vault-id')
+    await expect(openHubBlob(vk, 'not-a-vault-id', new Uint8Array(40))).rejects.toThrow(
+      'bad-vault-id',
+    )
+  })
+})
+
+function nodeHkdf(label: string, length = 32): Buffer {
+  return Buffer.from(
+    hkdfSync('sha256', Buffer.from(vk), Buffer.alloc(0), Buffer.from(label), length),
+  )
+}
+
+/** 独立构造 metaC（Node AES-GCM），用来验证格式互通与形状校验。 */
+function nodeSealMeta(key: string, v: number, json: string): string {
+  const nonce = Buffer.alloc(12, 9)
+  const cipher = createCipheriv('aes-256-gcm', nodeHkdf('bz-sync/hub/v1/meta'), nonce)
+  cipher.setAAD(Buffer.from(`bz-sync/hub/v1/meta|${vaultId}|${key}|${v}`))
+  const ct = Buffer.concat([
+    cipher.update(Buffer.from(json, 'utf8')),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ])
+  return Buffer.concat([Buffer.from('M1'), nonce, ct]).toString('base64url')
+}
+
+describe('hub entry pseudo-names', () => {
+  it('matches the independently precomputed label + logical-key vectors', async () => {
+    expect(await hubEntryKey(vk, hubFileLogicalKey('notes/a.md'))).toBe('3wS4MNttNlXkvgPNdq87hH')
+    expect(await hubEntryKey(vk, hubRecordLogicalKey('bz-bill:transactions', 'rec-1'))).toBe(
+      'VawTBgBV21aemp9-4QIdus',
+    )
+    expect(await hubEntryKey(vk, hubFileLogicalKey('空.md'))).toBe('yiae6NsIGrudhVohlllhK2')
+  })
+
+  it('is 22 base64url chars, deterministic, and differs by vk and logical key', async () => {
+    const a = await hubEntryKey(vk, 'f\0a.md')
+    expect(a).toMatch(/^[A-Za-z0-9_-]{22}$/)
+    expect(await hubEntryKey(vk, 'f\0a.md')).toBe(a)
+    expect(await hubEntryKey(vk, 'f\0b.md')).not.toBe(a)
+    expect(await hubEntryKey(vk, 'd\0a.md')).not.toBe(a)
+    const wrongVk = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
+    expect(await hubEntryKey(wrongVk, 'f\0a.md')).not.toBe(a)
+    await expect(hubEntryKey(new Uint8Array(31), 'f\0a.md')).rejects.toThrow('bad-vault-key')
+  })
+})
+
+const metaKey = 'A'.repeat(22)
+const fileMeta: HubEntryMeta = {
+  k: 'f',
+  p: 'notes/a.md',
+  h: 'a'.repeat(64),
+  s: 12,
+  m: 1_800_000_000_000,
+}
+const recordMeta: HubEntryMeta = {
+  k: 'd',
+  c: 'bz-bill:transactions',
+  i: 'rec-1',
+  h: 'b'.repeat(64),
+  t: 1_800_000_000_001,
+}
+
+describe('hub entry meta AEAD', () => {
+  it('round-trips file and record meta as base64url "M1" containers and interops with Node AES-GCM', async () => {
+    const metaC = await sealHubMeta(vk, { vaultId, key: metaKey, v: 7, meta: fileMeta })
+    expect(metaC).toMatch(/^[A-Za-z0-9_-]+$/)
+    const raw = Buffer.from(metaC, 'base64url')
+    expect(raw.subarray(0, 2).toString('latin1')).toBe('M1')
+    expect(raw.subarray(2, 14).length).toBe(12)
+    expect(raw.byteLength).toBe(2 + 12 + Buffer.byteLength(JSON.stringify(fileMeta)) + 16)
+    // Plaintext path must not appear in the container.
+    expect(raw.includes(Buffer.from('notes/a.md', 'utf8'))).toBe(false)
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 7, metaC })).toEqual(fileMeta)
+
+    // Independent decrypt with Node's AES-GCM using the nonce carried in the container.
+    const nonce = raw.subarray(2, 14)
+    const cipherAndTag = raw.subarray(14)
+    const decipher = createDecipheriv('aes-256-gcm', nodeHkdf('bz-sync/hub/v1/meta'), nonce)
+    decipher.setAAD(Buffer.from(`bz-sync/hub/v1/meta|${vaultId}|${metaKey}|7`))
+    decipher.setAuthTag(cipherAndTag.subarray(cipherAndTag.length - 16))
+    const json = Buffer.concat([
+      decipher.update(cipherAndTag.subarray(0, cipherAndTag.length - 16)),
+      decipher.final(),
+    ]).toString('utf8')
+    expect(JSON.parse(json)).toEqual(fileMeta)
+
+    const rec = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: recordMeta })
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: rec })).toEqual(recordMeta)
+
+    // A container built entirely by Node opens through the implementation.
+    const nodeC = nodeSealMeta(metaKey, 3, JSON.stringify(fileMeta))
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 3, metaC: nodeC })).toEqual(fileMeta)
+  })
+
+  it('uses a fresh random nonce: same input seals differently and both open', async () => {
+    const a = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta })
+    const b = await sealHubMeta(vk, { vaultId, key: metaKey, v: 1, meta: fileMeta })
+    expect(a).not.toBe(b)
+    expect(Buffer.from(a, 'base64url').subarray(2, 14)).not.toEqual(
+      Buffer.from(b, 'base64url').subarray(2, 14),
+    )
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: a })).toEqual(fileMeta)
+    expect(await openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: b })).toEqual(fileMeta)
+  })
+
+  it('rejects wrong vk, entry key, v, vaultId and 1-byte tampering', async () => {
+    const metaC = await sealHubMeta(vk, { vaultId, key: metaKey, v: 7, meta: fileMeta })
+    const wrongVk = Uint8Array.from({ length: 32 }, (_, i) => 255 - i)
+    await expect(openHubMeta(wrongVk, { vaultId, key: metaKey, v: 7, metaC })).rejects.toThrow(
+      'meta-decrypt-failed',
+    )
+    await expect(
+      openHubMeta(vk, { vaultId, key: 'B'.repeat(22), v: 7, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+    await expect(openHubMeta(vk, { vaultId, key: metaKey, v: 8, metaC })).rejects.toThrow(
+      'meta-decrypt-failed',
+    )
+    await expect(
+      openHubMeta(vk, { vaultId: otherVaultId, key: metaKey, v: 7, metaC }),
+    ).rejects.toThrow('meta-decrypt-failed')
+
+    const raw = Buffer.from(metaC, 'base64url')
+    for (const pos of [2, 6, 13, 15, raw.length - 1]) {
+      const tampered = Buffer.from(raw)
+      tampered[pos] = tampered[pos]! ^ 1
+      await expect(
+        openHubMeta(vk, {
+          vaultId,
+          key: metaKey,
+          v: 7,
+          metaC: tampered.toString('base64url'),
+        }),
+      ).rejects.toThrow('meta-decrypt-failed')
+    }
+  })
+
+  it('rejects malformed containers and invalid meta / AAD inputs', async () => {
+    const bad = (bytes: Buffer | string): string =>
+      typeof bytes === 'string' ? bytes : bytes.toString('base64url')
+    await expect(openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: '' })).rejects.toThrow(
+      'bad-meta-envelope',
+    )
+    await expect(
+      openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: 'not base64url!' }),
+    ).rejects.toThrow('bad-meta-envelope')
+    await expect(
+      openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: bad(Buffer.from('M1')) }),
+    ).rejects.toThrow('bad-meta-envelope')
+    await expect(
+      openHubMeta(vk, {
+        vaultId,
+        key: metaKey,
+        v: 1,
+        metaC: bad(Buffer.concat([Buffer.from('M2'), Buffer.alloc(40)])),
+      }),
+    ).rejects.toThrow('bad-meta-envelope')
+    // AEAD-valid JSON but the wrong shape → bad-meta
+    await expect(
+      openHubMeta(vk, {
+        vaultId,
+        key: metaKey,
+        v: 1,
+        metaC: nodeSealMeta(metaKey, 1, JSON.stringify({ k: 'x', p: 'a' })),
+      }),
+    ).rejects.toThrow('bad-meta')
+    // AEAD-valid but not JSON → bad-meta
+    await expect(
+      openHubMeta(vk, { vaultId, key: metaKey, v: 1, metaC: nodeSealMeta(metaKey, 1, 'not json') }),
+    ).rejects.toThrow('bad-meta')
+
+    await expect(
+      sealHubMeta(vk, {
+        vaultId,
+        key: metaKey,
+        v: 1,
+        meta: { ...fileMeta, h: 'xyz' } as HubEntryMeta,
+      }),
+    ).rejects.toThrow('bad-meta')
+    await expect(
+      sealHubMeta(vk, { vaultId, key: 'not-an-entry-key', v: 1, meta: fileMeta }),
+    ).rejects.toThrow('bad-entry-key')
+    await expect(
+      sealHubMeta(vk, { vaultId, key: metaKey, v: 0, meta: fileMeta }),
+    ).rejects.toThrow('bad-entry-v')
+    await expect(
+      sealHubMeta(vk, { vaultId: 'not-a-vault-id', key: metaKey, v: 1, meta: fileMeta }),
+    ).rejects.toThrow('bad-vault-id')
+    await expect(
+      sealHubMeta(new Uint8Array(31), { vaultId, key: metaKey, v: 1, meta: fileMeta }),
+    ).rejects.toThrow('bad-vault-key')
+    // `_vaultmeta` is a valid reserved key shape for the meta AEAD.
+    const vm = await sealHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, meta: fileMeta })
+    expect(await openHubMeta(vk, { vaultId, key: '_vaultmeta', v: 1, metaC: vm })).toEqual(fileMeta)
   })
 })
