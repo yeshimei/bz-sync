@@ -2,7 +2,7 @@
 import { Modal } from 'obsidian'
 
 import type { VersionEntry } from '../core/types'
-import { groupVersionEntries } from '../core/version-groups'
+import { groupVersionEntries, planGroupRestore, versionPeerKey } from '../core/version-groups'
 import type { VersionPreview } from '../core/version-preview'
 import { formatBytes, formatDateTime, formatRelative, makeButton, makeCard, type T } from './common'
 import { ConfirmModal } from './center'
@@ -32,12 +32,18 @@ function sourceLabel(t: T, version: VersionEntry): string {
 
 function peerLabel(t: T, version: VersionEntry): string {
   const name = version.peerName?.trim() || version.peerId?.trim()
-  return name ? t('versions.peer.from', { name }) : t('versions.peer.local')
+  return name ? t(versionPeerKey(version.source), { name }) : t('versions.peer.local')
+}
+
+function roleLabel(t: T, version: VersionEntry): string {
+  if (version.role === 'before') return ` · ${t('versions.role.before')}`
+  if (version.role === 'after') return ` · ${t('versions.role.after')}`
+  return ''
 }
 
 function versionMeta(t: T, version: VersionEntry, relative = false): string {
   const when = relative ? formatRelative(version.at, t) : formatDateTime(version.at)
-  return `${when} · ${formatBytes(version.size)} · ${version.hash.slice(0, 8)} · ${sourceLabel(t, version)} · ${peerLabel(t, version)}`
+  return `${when} · ${formatBytes(version.size)} · ${version.hash.slice(0, 8)} · ${sourceLabel(t, version)} · ${peerLabel(t, version)}${roleLabel(t, version)}`
 }
 
 function errorText(t: T, code: string | undefined): string {
@@ -227,10 +233,12 @@ export class RestoreCenterModal extends Modal {
         text: t('versions.batchResult', { ok: okCount, fail: this.report.length - okCount }),
         cls: 'bz-sync-version-report-summary',
       })
-      for (const item of this.report.filter((entry) => !entry.ok)) {
+      for (const item of this.report) {
         reportBox.createDiv({
-          text: t('versions.batchFailedItem', { path: item.path, e: errorText(t, item.error) }),
-          cls: 'bz-sync-error',
+          text: item.ok
+            ? t('versions.batchItemOk', { path: item.path })
+            : t('versions.batchFailedItem', { path: item.path, e: errorText(t, item.error) }),
+          cls: item.ok ? 'bz-sync-version-report-item' : 'bz-sync-error',
         })
       }
       const footer = reportBox.createDiv('bz-sync-footer')
@@ -256,14 +264,17 @@ export class RestoreCenterModal extends Modal {
       const head = card.createDiv('bz-sync-version-group-head')
       const device = group.isLocal
         ? t('versions.peer.local')
-        : t('versions.peer.from', { name: group.peerName ?? group.peerId ?? t('versions.peer.remote') })
+        : t(versionPeerKey(group.entries[0]?.version.source), {
+            name: group.peerName ?? group.peerId ?? t('versions.peer.remote'),
+          })
       head.createDiv({ text: device, cls: 'bz-sync-version-group-device' })
       const countText = group.legacy
         ? t('versions.group.legacy', { n: group.entries.length })
         : t('versions.group.batch', { n: group.entries.length })
       head.createDiv({ text: countText, cls: 'bz-sync-muted bz-sync-version-group-meta' })
       makeButton(head, t('versions.restoreAll'), () => {
-        const items = group.entries.map((entry) => ({ path: entry.path, hash: entry.version.hash }))
+        // H1：同组同路径只恢复该批最终结果态（after 优先/最新），确认数量为实际路径数
+        const items = planGroupRestore(group).map((entry) => ({ path: entry.path, hash: entry.version.hash }))
         new ConfirmModal(
           this.host,
           t('versions.confirmBatch', { n: items.length }),

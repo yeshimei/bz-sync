@@ -346,15 +346,20 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   private async undoLast(): Promise<void> {
-    const entries = await this.engine.undo.list()
-    const last = entries[0]
-    if (!last) {
-      this.notify(this.t('toast.undoEmpty'))
-      return
+    try {
+      const result = await this.engine.undoLatest()
+      if (!result.ok || result.count === 0) {
+        this.notify(this.t('toast.undoEmpty'))
+        return
+      }
+      if (result.count === 1 && result.paths.length === 1) {
+        this.notify(this.t('toast.undone', { path: result.paths[0]! }))
+      } else {
+        this.notify(this.t('toast.undoneBatch', { n: result.count }))
+      }
+    } catch {
+      this.notify(this.t('toast.undoMissing'))
     }
-    const ok = await this.engine.undoEntry(last.id)
-    if (ok) this.notify(this.t('toast.undone', { path: last.path }))
-    else this.notify(this.t('toast.undoMissing'))
   }
 
   // ───────────────────────────── 同步调度 ─────────────────────────────
