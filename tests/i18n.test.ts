@@ -105,6 +105,24 @@ describe('i18n packs', () => {
     expect(deleteBatchNoticeKey(false)).toBe('center.deleteBatch.stale')
   })
 
+  it('S8 review 响应：来源语义/角色/逐项报告/批量撤销提示中英同键同占位', () => {
+    expect(zh['versions.peer.to']).toContain('{name}')
+    expect(zh['versions.peer.to']).toContain('发给')
+    expect(en['versions.peer.to']).toContain('Sent to')
+    expect(zh['versions.peer.sync']).toContain('同步')
+    expect(en['versions.peer.sync']).toContain('Synced')
+    expect(zh['versions.peer.triggered']).toContain('触发')
+    expect(en['versions.peer.triggered']).toContain('Triggered')
+    expect(zh['versions.role.before']).toBe('变更前')
+    expect(zh['versions.role.after']).toBe('变更后')
+    expect(en['versions.role.before']).toBe('Before')
+    expect(en['versions.role.after']).toBe('After')
+    expect(zh['versions.batchItemOk']).toContain('{path}')
+    expect(en['versions.batchItemOk']).toContain('{path}')
+    expect(zh['toast.undoneBatch']).toContain('{n}')
+    expect(en['toast.undoneBatch']).toContain('{n}')
+  })
+
   it('S7 review H2/M2 修订：目标屏幕确认码输入/安全披露/需要确认码中英同键', () => {
     expect(zh['lanPair.targetDesc']).toContain('对方设备本机生成')
     expect(en['lanPair.targetDesc']).toContain('generated on that device')
