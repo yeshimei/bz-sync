@@ -1,8 +1,8 @@
 /**
- * WebSocket 客户端：手机端主用长连接，桌面端也可用。
+ * WebSocket 客户端：同步时优先走的 WebSocket 传输，桌面端与移动端都可用；每轮同步建立、随轮关闭。
  *
  * 和 HTTP 客户端共享 BasePeerClient 的全部方法，只把「一问一答」换成帧。
- * 断线自动重连，重连后未完成的调用会明确失败，不会悄悄挂住。
+ * 不保持常驻连接；单轮内失败由调用方回退 HTTP，下一轮仍先试 WebSocket。
  */
 import { keyFromToken, openValue, randomHex, sealValue } from '../core/crypto'
 import {

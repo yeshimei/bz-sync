@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { normalizeSettings } from '../src/core/settings'
+import { connectionSignature, defaultSettings, normalizeSettings } from '../src/core/settings'
+import type { Settings } from '../src/core/types'
 
 describe('settings peer diagnostics', () => {
   it('重载后保留每台设备的上次失败分类与时间、上次成功时间', () => {
@@ -55,5 +56,75 @@ describe('settings peer diagnostics', () => {
     expect(settings.peers[1]?.lastFailure).toEqual({ code: 'timeout', at: 7 })
     expect(settings.peers[1]?.lastSuccessAt).toBeUndefined()
     expect(settings.peers[2]?.lastFailure).toEqual({ code: 'unknown', at: 8 })
+  })
+
+  it('设置签名只在设置/配对真正变化时改变，不因引擎写入的诊断时间戳变化', () => {
+    const base = defaultSettings()
+    base.peers = [
+      {
+        id: 'a',
+        name: 'A',
+        address: '192.168.1.2:8747',
+        token: 't',
+        platform: 'desktop',
+        hasServer: true,
+        autoSync: true,
+        transport: 'ws',
+      },
+    ]
+    const sig = connectionSignature(base)
+    expect(sig).not.toBe('')
+    const clone = (): Settings => ({ ...base, peers: base.peers.map((peer) => ({ ...peer })) })
+
+    const diagnosticOnly = clone()
+    diagnosticOnly.peers[0]!.lastFailure = { code: 'unauthorized', at: 1 }
+    diagnosticOnly.peers[0]!.lastSuccessAt = 5
+    diagnosticOnly.peers[0]!.lastSyncAt = 9
+    diagnosticOnly.peers[0]!.lastSeenAt = 11
+    expect(connectionSignature(diagnosticOnly)).toBe(sig)
+
+    const mutations: Array<(settings: Settings) => void> = [
+      (settings) => {
+        settings.encryption = false
+      },
+      (settings) => {
+        settings.peers[0]!.address = '192.168.1.9:8747'
+      },
+      (settings) => {
+        settings.peers[0]!.token = 't2'
+      },
+      (settings) => {
+        settings.peers[0]!.transport = 'http'
+      },
+      (settings) => {
+        settings.peers[0]!.hasServer = false
+      },
+      (settings) => {
+        settings.peers[0]!.autoSync = false
+      },
+      (settings) => {
+        settings.peers[0]!.name = 'Renamed'
+      },
+      (settings) => {
+        settings.peers.push({ ...settings.peers[0]!, id: 'b' })
+      },
+      (settings) => {
+        settings.deviceName = 'other'
+      },
+      (settings) => {
+        settings.showStatusBar = false
+      },
+      (settings) => {
+        settings.syncIntervalSec = 60
+      },
+      (settings) => {
+        settings.discoveryEnabled = false
+      },
+    ]
+    for (const mutate of mutations) {
+      const changed = clone()
+      mutate(changed)
+      expect(connectionSignature(changed)).not.toBe(sig)
+    }
   })
 })

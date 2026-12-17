@@ -12,7 +12,7 @@ import {
 } from 'obsidian'
 
 import { emptyState } from './core/state'
-import { newDeviceId, normalizeSettings, defaultSettings, DEFAULT_PORT } from './core/settings'
+import { newDeviceId, normalizeSettings, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
 import { toBase64, utf8Encode } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
@@ -70,6 +70,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private engineReady = false
   private starting = false
   private lang: Lang = 'zh'
+  private lastConnectionKey = ''
+  private networkSignature = ''
 
   override async onload(): Promise<void> {
     await this.loadSettings()
@@ -112,6 +114,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       onStatus: () => this.updateStatus(),
       log: (message) => console.debug(`[bz sync] ${message}`),
     })
+    this.lastConnectionKey = connectionSignature(this.settings)
 
     this.setupStatusBar()
     this.setupRibbon()
@@ -123,9 +126,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       void this.initEngine()
     })
 
-    this.registerDomEvent(window, 'online', () => {
-      if (this.settings.autoSync) void this.engine.syncAll(false)
+    // 前台可见、窗口聚焦、联网恢复后立即重试此前失败的设备（隐藏时由引擎拒绝发起）
+    this.registerDomEvent(window, 'online', () => this.engine.resumeRetries())
+    this.registerDomEvent(window, 'focus', () => this.engine.resumeRetries())
+    this.registerDomEvent(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.engine.resumeRetries()
     })
+    this.watchNetworkChanges()
   }
 
   override onunload(): void {
@@ -158,7 +165,32 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   async saveSettings(): Promise<void> {
     await this.saveData({ version: 1, settings: this.settings })
+    const key = connectionSignature(this.settings)
+    if (key !== this.lastConnectionKey) {
+      this.lastConnectionKey = key
+      this.engine?.settingsChanged()
+    }
     this.updateStatus()
+  }
+
+  /** 每 2s 轻量比较网卡快照；地址变化后立即让失败设备重试（整体 ≤3s）。 */
+  private watchNetworkChanges(): void {
+    this.networkSignature = this.networkSignatureOf()
+    this.registerInterval(
+      window.setInterval(() => {
+        const next = this.networkSignatureOf()
+        if (next === this.networkSignature) return
+        this.networkSignature = next
+        this.engine.resumeRetries()
+      }, 2000),
+    )
+  }
+
+  private networkSignatureOf(): string {
+    return this.addressViews()
+      .map((view) => `${view.name}|${view.address}|${view.usable}`)
+      .sort()
+      .join(';')
   }
 
   private async saveState(): Promise<void> {
@@ -346,6 +378,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     })
     recordPeerDiagnosis(peer, result)
     await this.saveSettings()
+    this.engine.noteManualTest(id, result)
     const message = result.ok
       ? this.t('center.testOk', {
           name: result.deviceName || peer.name,

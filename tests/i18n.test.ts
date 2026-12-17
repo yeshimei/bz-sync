@@ -18,4 +18,13 @@ describe('i18n packs', () => {
       expect(varsOf(en[key]), key).toEqual(varsOf(zh[key]))
     }
   })
+
+  it('WebSocket 文案改成「同步时优先」并说明当轮回退，不再声称保持一条连接', () => {
+    expect(`${zh['settings.server.ws']} ${zh['settings.server.wsDesc']}`).not.toMatch(/保持一条连接|长连接/)
+    expect(zh['settings.server.ws']).toContain('优先使用 WebSocket')
+    expect(zh['settings.server.wsDesc']).toContain('HTTP')
+    expect(`${en['settings.server.ws']} ${en['settings.server.wsDesc']}`).not.toMatch(/keep one connection|long-lived/i)
+    expect(en['settings.server.ws']).toContain('Prefer WebSocket')
+    expect(en['settings.server.wsDesc']).toContain('HTTP')
+  })
 })

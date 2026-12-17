@@ -1,5 +1,5 @@
 /**
- * 桌面端 WebSocket 长连接服务：挂到已有的 http.Server 上，走 /ws 升级，和 /api 共用端口。
+ * 桌面端 WebSocket 服务：挂到已有的 http.Server 上，走 /ws 升级，和 /api 共用端口；按需建立、随轮关闭。
  *
  * 不依赖 ws：社区版只下发 main.js，多一个 ws-server.js 用户在商店装不到。
  * 这里只实现同步需要的子集：RFC6455 握手、文本帧、close/ping/pong、掩码与 16/64 位长度。

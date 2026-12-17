@@ -509,20 +509,24 @@ export class SyncEngine {
       if (isUnrecoverableCode(code)) {
         state.stopped = true
         this.clearRetryTimer(state)
+        this.deps.onStatus()
         return
       }
       state.stopped = false
       // 手动失败不增加失败计数；仍排下一次自动重试（按已有档位，否则第一档）
       this.armRetry(peerId, Math.max(1, state.failures))
+      this.deps.onStatus()
       return
     }
     state.failures = Math.min(state.failures + 1, 30)
     if (isUnrecoverableCode(code)) {
       state.stopped = true
       this.clearRetryTimer(state)
+      this.deps.onStatus()
       return
     }
     this.armRetry(peerId, state.failures)
+    this.deps.onStatus()
   }
 
   async drainRetryQueue(): Promise<void> {
