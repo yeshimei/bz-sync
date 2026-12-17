@@ -4,11 +4,12 @@ import { Modal, Setting } from 'obsidian'
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
 import { classifyFailure, normalizeAddress, peerConnectionState, type Diagnosis } from '../core/diagnosis'
-import type { PeerConfig } from '../core/types'
+import type { DeletionBatch, PeerConfig } from '../core/types'
 import {
   diagnosisText,
   dot,
   formatLanAddress,
+  formatDateTime,
   formatRelative,
   makeButton,
   syncErrorReason,
@@ -164,6 +165,53 @@ export class SyncCenterModal extends Modal {
       }
     }
 
+    for (const batch of this.host.engine.listDeletionBatches()) {
+      const card = makeCard(el, 'bz-sync-delete-card')
+      const title = batch.direction === 'remote'
+        ? t('center.deleteBatch.remote', { name: batch.peerName, n: batch.count, p: batch.percent })
+        : t('center.deleteBatch.local', { n: batch.count })
+      card.createDiv({ text: title, cls: 'bz-sync-delete-title' })
+      if (batch.direction === 'remote') {
+        card.createDiv({
+          text: `${t('center.deleteBatch.summary', { n: batch.count, p: batch.percent })} · ${formatDateTime(batch.createdAt)}`,
+          cls: 'bz-sync-muted',
+        })
+      }
+      const actions = card.createDiv('bz-sync-actions')
+      makeButton(actions, t('center.deleteBatch.view'), () => new DeletionBatchModal(this.host, batch).open(), 'bz-sync-btn bz-sync-btn-ghost')
+      if (batch.direction === 'remote') {
+        makeButton(actions, t('center.deleteBatch.keepLocal'), () => {
+          void this.host.engine.keepDeletionBatch(batch.id).then((ok) => {
+            if (!ok) return
+            this.render()
+            if (this.host.settings.peers.some((peer) => peer.id === batch.peerId)) void this.host.syncPeer(batch.peerId)
+          })
+        }, 'bz-sync-btn')
+        makeButton(actions, t('center.deleteBatch.confirm'), () => {
+          void this.host.engine.confirmDeletionBatch(batch.id).then((ok) => {
+            if (!ok) return
+            this.render()
+            if (this.host.settings.peers.some((peer) => peer.id === batch.peerId)) void this.host.syncPeer(batch.peerId)
+          })
+        }, 'bz-sync-btn bz-sync-btn-primary')
+      } else {
+        makeButton(actions, t('center.deleteBatch.keep'), () => {
+          void this.host.engine.keepDeletionBatch(batch.id).then((ok) => {
+            if (!ok) return
+            this.render()
+            void this.host.syncAll()
+          })
+        }, 'bz-sync-btn')
+        makeButton(actions, t('center.deleteBatch.deleteSync'), () => {
+          void this.host.engine.confirmDeletionBatch(batch.id).then((ok) => {
+            if (!ok) return
+            this.render()
+            void this.host.syncAll()
+          })
+        }, 'bz-sync-btn bz-sync-btn-primary')
+      }
+    }
+
     const conflictCard = makeCard(el, 'bz-sync-conflict-summary')
     const left = conflictCard.createDiv()
     left.createDiv({ text: t('center.conflicts'), cls: 'bz-sync-section-title' })
@@ -188,6 +236,47 @@ export class SyncCenterModal extends Modal {
       this.close()
       this.host.openSettings()
     }, 'bz-sync-btn bz-sync-btn-ghost')
+  }
+}
+
+/** 待确认删除清单：可滚动，长路径换行显示。 */
+export class DeletionBatchModal extends Modal {
+  private host: SyncHost
+  private batch: DeletionBatch
+
+  constructor(host: SyncHost, batch: DeletionBatch) {
+    super(host.app)
+    this.host = host
+    this.batch = batch
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.render()
+  }
+
+  override onClose(): void {
+    this.contentEl.empty()
+  }
+
+  private render(): void {
+    const t = this.host.t
+    const el = this.contentEl
+    el.empty()
+    const title = this.batch.direction === 'remote'
+      ? t('center.deleteBatch.listTitleRemote', { name: this.batch.peerName })
+      : t('center.deleteBatch.listTitleLocal')
+    el.createEl('h2', { text: title, cls: 'bz-sync-title' })
+    el.createDiv({
+      text: `${t('center.deleteBatch.summary', { n: this.batch.count, p: this.batch.percent })} · ${formatDateTime(this.batch.createdAt)}`,
+      cls: 'bz-sync-muted',
+    })
+    const list = el.createDiv('bz-sync-delete-list')
+    for (const file of this.batch.files) {
+      list.createDiv({ text: file.path, cls: 'bz-sync-delete-path' })
+    }
+    const footer = el.createDiv('bz-sync-footer')
+    makeButton(footer, t('center.deleteBatch.close'), () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
   }
 }
 
