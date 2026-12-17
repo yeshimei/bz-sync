@@ -34,6 +34,8 @@ export interface RemoteStore {
   put(key: string, bytes: Uint8Array, opts?: { contentType?: string }): Promise<void>
   /** 幂等：对象不存在也视为成功 */
   delete(key: string): Promise<void>
+  /** 可选：需要显式建目录的存储（WebDAV）实现；S3 无目录概念可省略 */
+  ensureCollection?(key: string): Promise<void>
 }
 
 export type RemoteErrorCode =
