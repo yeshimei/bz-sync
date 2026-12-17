@@ -458,7 +458,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async removePeer(id: string): Promise<void> {
     this.settings.peers = this.settings.peers.filter((peer) => peer.id !== id)
     delete this.state.peers[id]
-    this.engine.forgetPeer(id)
+    await this.engine.forgetPeer(id)
     await this.saveSettings()
     await this.saveState()
     this.notify(this.t('toast.removePeer'))

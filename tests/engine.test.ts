@@ -2702,6 +2702,459 @@ describe('S6 deletion protection', () => {
       w2.engine.dispose()
     }
   })
+
+  it('R1: keeping a local batch clears file pendingPush for all peers; remote keep dedupes existing push', async () => {
+    const seed = seedFiles(30)
+    const paths = Object.keys(seed)
+    const port = new MemoryPort(seed)
+    const repo = remoteHarness(paths, port)
+    const w = new Node('device-b', {}, { port, clock: new ManualClock(), createWsClient: () => repo.transport })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, baseHashes(w, paths))
+      const missing = paths.slice(0, 21)
+      for (const path of missing) await port.remove(path)
+      await w.engine.scanAll()
+      const batch = w.engine.listDeletionBatches()[0]!
+      expect(batch.direction).toBe('local')
+      w.state.pendingPush.push(
+        { peerId: 'device-a', kind: 'file', path: missing[0]! },
+        { peerId: 'ghost-peer', kind: 'file', path: missing[0]! },
+        { peerId: 'device-a', kind: 'file', path: paths[29]! },
+      )
+      expect(await w.engine.keepDeletionBatch(batch.id)).toBe(true)
+      expect(w.state.pendingPush.some((entry) => entry.kind === 'file' && entry.path === missing[0])).toBe(false)
+      expect(w.state.pendingPush.some((entry) => entry.peerId === 'device-a' && entry.path === paths[29])).toBe(true)
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(repo.calls.deleteFile).toBe(0)
+      for (const path of missing) {
+        expect(port.files.has(path), path).toBe(true)
+        expect(repo.files[path], path).toBeTruthy()
+      }
+    } finally {
+      w.engine.dispose()
+    }
+
+    const seed2 = seedFiles(6, 'q')
+    const paths2 = Object.keys(seed2)
+    const port2 = new MemoryPort(seed2)
+    const repo2 = remoteHarness(paths2, port2)
+    const w2 = new Node('device-b', {}, { port: port2, clock: new ManualClock(), createWsClient: () => repo2.transport })
+    try {
+      await w2.init()
+      addTestPeer(w2)
+      setBase(w2, baseHashes(w2, paths2))
+      for (const path of paths2) delete repo2.files[path]
+      expect((await w2.engine.syncPeer('device-a', false)).error).toBe('delete-guard')
+      const batch = w2.engine.listDeletionBatches()[0]!
+      w2.state.pendingPush.push({ peerId: 'device-a', kind: 'file', path: paths2[0]! })
+      expect(await w2.engine.keepDeletionBatch(batch.id)).toBe(true)
+      const pushes = w2.state.pendingPush.filter((entry) => entry.peerId === 'device-a' && entry.kind === 'file')
+      expect(pushes).toHaveLength(6)
+      expect(pushes.filter((entry) => entry.path === paths2[0])).toHaveLength(1)
+    } finally {
+      w2.engine.dispose()
+    }
+  })
+
+  it('R2: confirming a remote batch re-fetches peer state; restored files close the batch without deleting and unreachable peer fails closed', async () => {
+    const seed = seedFiles(8)
+    const paths = Object.keys(seed)
+    const port = new MemoryPort(seed)
+    const repo = remoteHarness(paths, port)
+    const w = new Node('device-b', {}, { port, clock: new ManualClock(), createWsClient: () => repo.transport })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, baseHashes(w, paths))
+      const originalFiles = { ...repo.files }
+      for (const path of paths) delete repo.files[path]
+      expect((await w.engine.syncPeer('device-a', false)).error).toBe('delete-guard')
+      const batch = w.engine.listDeletionBatches()[0]!
+      expect(batch.direction).toBe('remote')
+
+      // 对端已经恢复文件，但本地未重新同步：confirm 必须自校验并关闭批次，不能删除本地/远端恢复内容
+      for (const [path, item] of Object.entries(originalFiles)) repo.files[path] = item
+      expect(await w.engine.confirmDeletionBatch(batch.id)).toBe(false)
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      for (const path of paths) {
+        expect(port.files.has(path), path).toBe(true)
+        expect(w.state.files[path]?.deleted, path).toBeFalsy()
+        expect(repo.files[path], path).toBeTruthy()
+      }
+      const after = await w.engine.syncPeer('device-a', true)
+      expect(after.ok).toBe(true)
+      expect(repo.calls.deleteFile).toBe(0)
+      for (const path of paths) expect(repo.files[path], path).toBeTruthy()
+    } finally {
+      w.engine.dispose()
+    }
+
+    const seed2 = seedFiles(6, 'z')
+    const paths2 = Object.keys(seed2)
+    const port2 = new MemoryPort(seed2)
+    const repo2 = remoteHarness(paths2, port2)
+    const w2 = new Node('device-b', {}, {
+      port: port2,
+      clock: new ManualClock(),
+      createWsClient: () => repo2.transport,
+      http: async () => {
+        throw new SyncHttpError('network')
+      },
+    })
+    try {
+      await w2.init()
+      addTestPeer(w2)
+      setBase(w2, baseHashes(w2, paths2))
+      for (const path of paths2) delete repo2.files[path]
+      expect((await w2.engine.syncPeer('device-a', false)).error).toBe('delete-guard')
+      const batch = w2.engine.listDeletionBatches()[0]!
+      w2.settings.peers.find((peer) => peer.id === 'device-a')!.transport = 'http'
+      expect(await w2.engine.confirmDeletionBatch(batch.id)).toBe(false)
+      expect(w2.engine.listDeletionBatches()).toHaveLength(1)
+      for (const path of paths2) {
+        expect(port2.files.has(path), path).toBe(true)
+        expect(w2.state.files[path]?.deleted, path).toBeFalsy()
+      }
+    } finally {
+      w2.engine.dispose()
+    }
+  })
+
+  it('R3: keep/confirm wait behind the LocalWriteGate and repeated calls are idempotent (only one succeeds)', async () => {
+    const seed = seedFiles(2)
+    const [p1, p2] = Object.keys(seed) as [string, string]
+    const port = new MemoryPort(seed)
+    const hashOf = (text: string) => sha256(new TextEncoder().encode(text))
+    let releaseState: () => void = () => {}
+    let stateStarted: () => void = () => {}
+    const stateStartedPromise = new Promise<void>((resolve) => {
+      stateStarted = resolve
+    })
+    const stateGate = new Promise<void>((resolve) => {
+      releaseState = resolve
+    })
+    const remote = manifestFor('device-a', {
+      [p1]: { hash: hashOf(seed[p1]!), size: seed[p1]!.length, mtime: 1 },
+      [p2]: { hash: hashOf(seed[p2]!), size: seed[p2]!.length, mtime: 1 },
+    })
+    const w = new Node('device-b', {}, {
+      port,
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            stateStarted()
+            await stateGate
+            return remote
+          },
+        }),
+    })
+    try {
+      await w.init()
+      addTestPeer(w)
+      const syncing = w.engine.syncPeer('device-a', true)
+      await stateStartedPromise
+      await port.remove(p1)
+      await port.remove(p2)
+      await w.engine.deletionBatches.add({
+        id: 'local-keep',
+        direction: 'local',
+        peerId: '',
+        peerName: '',
+        createdAt: 1,
+        files: [{ path: p1, hash: hashOf(seed[p1]!) }],
+        count: 1,
+        total: 2,
+        percent: 50,
+      })
+      await w.engine.deletionBatches.add({
+        id: 'local-confirm',
+        direction: 'local',
+        peerId: '',
+        peerName: '',
+        createdAt: 2,
+        files: [{ path: p2, hash: hashOf(seed[p2]!) }],
+        count: 1,
+        total: 2,
+        percent: 50,
+      })
+      let keepSettled = false
+      let confirmSettled = false
+      const keep = w.engine.keepDeletionBatch('local-keep').then((value) => {
+        keepSettled = true
+        return value
+      })
+      const confirm = w.engine.confirmDeletionBatch('local-confirm').then((value) => {
+        confirmSettled = true
+        return value
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(keepSettled).toBe(false)
+      expect(confirmSettled).toBe(false)
+      expect(w.engine.listDeletionBatches()).toHaveLength(2)
+      expect(w.state.files[p1] && !w.state.files[p1]!.deleted).toBeTruthy()
+      expect(w.state.files[p2] && !w.state.files[p2]!.deleted).toBeTruthy()
+      releaseState()
+      await syncing
+      expect(await keep).toBe(true)
+      expect(await confirm).toBe(true)
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      expect(w.state.files[p1]).toBeUndefined()
+      expect(w.state.files[p2]?.deleted).toBe(true)
+    } finally {
+      w.engine.dispose()
+    }
+
+    // 同一批次并发/重复 keep 与 confirm：只生效一次
+    const seed3 = seedFiles(2, 'd')
+    const [d1, d2] = Object.keys(seed3) as [string, string]
+    const port3 = new MemoryPort(seed3)
+    const hash3 = (text: string) => sha256(new TextEncoder().encode(text))
+    const w3 = new Node('device-b', {}, { port: port3, clock: new ManualClock() })
+    try {
+      await w3.init()
+      await port3.remove(d1)
+      await port3.remove(d2)
+      await w3.engine.deletionBatches.add({
+        id: 'double-keep',
+        direction: 'local',
+        peerId: '',
+        peerName: '',
+        createdAt: 1,
+        files: [{ path: d1, hash: hash3(seed3[d1]!) }],
+        count: 1,
+        total: 2,
+        percent: 50,
+      })
+      await w3.engine.deletionBatches.add({
+        id: 'double-confirm',
+        direction: 'local',
+        peerId: '',
+        peerName: '',
+        createdAt: 2,
+        files: [{ path: d2, hash: hash3(seed3[d2]!) }],
+        count: 1,
+        total: 2,
+        percent: 50,
+      })
+      expect(await Promise.all([w3.engine.keepDeletionBatch('double-keep'), w3.engine.keepDeletionBatch('double-keep')])).toEqual([true, false])
+      expect(await Promise.all([w3.engine.confirmDeletionBatch('double-confirm'), w3.engine.confirmDeletionBatch('double-confirm')])).toEqual([true, false])
+      expect(w3.engine.listDeletionBatches()).toEqual([])
+    } finally {
+      w3.engine.dispose()
+    }
+  })
+
+  it('R3: confirm hashes the same bytes it snapshots/trashes (no second-read TOCTOU)', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    const original = 'AAA'
+    const changed = 'BBB'
+    const hashA = sha256(enc(original))
+    class FlipReadPort extends MemoryPort {
+      armed = false
+      reads = 0
+      override async read(path: string): Promise<Uint8Array> {
+        if (this.armed && path === 'notes/a.md') {
+          this.reads += 1
+          if (this.reads >= 2) return enc(changed)
+        }
+        return await super.read(path)
+      }
+    }
+    const port = new FlipReadPort({ 'notes/a.md': original })
+    const repo = remoteHarness(['notes/a.md'], port)
+    const w = new Node('device-b', {}, { port, clock: new ManualClock(), createWsClient: () => repo.transport })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, { 'notes/a.md': hashA })
+      delete repo.files['notes/a.md']
+      await w.engine.deletionBatches.add({
+        id: 'remote-toctou',
+        direction: 'remote',
+        peerId: 'device-a',
+        peerName: 'A',
+        createdAt: 1,
+        files: [{ path: 'notes/a.md', hash: hashA }],
+        count: 1,
+        total: 1,
+        percent: 100,
+      })
+      port.armed = true
+      expect(await w.engine.confirmDeletionBatch('remote-toctou')).toBe(true)
+      expect(port.reads).toBe(1)
+      expect(port.files.has('notes/a.md')).toBe(false)
+      const trash = await w.engine.listTrash()
+      expect(trash).toHaveLength(1)
+      const trashBytes = await w.engine.deps.store.readBinary(trash[0]!.name)
+      expect(new TextDecoder().decode(trashBytes!)).toBe(original)
+      const deleted = w.engine.fileVersions('notes/a.md').filter((item) => item.source === 'delete')
+      expect(deleted[0]?.hash).toBe(hashA)
+      expect(deleted.some((item) => item.hash === sha256(enc(changed)))).toBe(false)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R8: read failures abort confirm/delete/tombstone without marking success or losing the batch', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    const original = 'AAA'
+    const hashA = sha256(enc(original))
+    class ThrowReadPort extends MemoryPort {
+      armed = false
+      override async read(path: string): Promise<Uint8Array> {
+        if (this.armed && (path === 'notes/a.md' || path === 'notes/b.md')) throw new Error('io-fail')
+        return await super.read(path)
+      }
+    }
+    const port = new ThrowReadPort({ 'notes/a.md': original, 'notes/b.md': 'BBB' })
+    const repo = remoteHarness(['notes/a.md'], port)
+    const w = new Node('device-b', {}, { port, clock: new ManualClock(), createWsClient: () => repo.transport })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, { 'notes/a.md': hashA })
+      delete repo.files['notes/a.md']
+      await w.engine.deletionBatches.add({
+        id: 'remote-read-fail',
+        direction: 'remote',
+        peerId: 'device-a',
+        peerName: 'A',
+        createdAt: 1,
+        files: [{ path: 'notes/a.md', hash: hashA }],
+        count: 1,
+        total: 1,
+        percent: 100,
+      })
+      port.armed = true
+      await expect(w.engine.confirmDeletionBatch('remote-read-fail')).rejects.toThrow('io-fail')
+      expect(w.engine.listDeletionBatches().map((batch) => batch.id)).toEqual(['remote-read-fail'])
+      expect(port.files.has('notes/a.md')).toBe(true)
+      expect(w.state.files['notes/a.md']?.deleted).toBeFalsy()
+      const ledger = await w.engine.ledger.tail(20)
+      expect(ledger.some((entry) => entry.action === 'delete-local' && entry.path === 'notes/a.md' && entry.result === 'ok')).toBe(false)
+      expect(await w.engine.listTrash()).toEqual([])
+
+      await expect(w.engine.applyIncomingDelete('notes/b.md', 'device-a')).rejects.toThrow('io-fail')
+      expect(port.files.has('notes/b.md')).toBe(true)
+      expect(w.state.files['notes/b.md']?.deleted).toBeFalsy()
+      // 同批次可重试：解除读失败后确认成功，之前不会因误记“已删除”丢文件
+      port.armed = false
+      expect(await w.engine.confirmDeletionBatch('remote-read-fail')).toBe(true)
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      expect(port.files.has('notes/a.md')).toBe(false)
+      expect((await w.engine.listTrash()).length).toBe(1)
+      expect(w.engine.fileVersions('notes/a.md').some((item) => item.source === 'delete' && item.hash === hashA)).toBe(true)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R4: deleteGuardPercent=0 clears existing local batches and tombstones missing files normally', async () => {
+    const seed = seedFiles(30)
+    const paths = Object.keys(seed)
+    const port = new MemoryPort(seed)
+    const w = new Node('device-b', {}, { port, clock: new ManualClock() })
+    try {
+      await w.init()
+      const first = paths.slice(0, 21)
+      for (const path of first) await port.remove(path)
+      await w.engine.scanAll()
+      expect(w.engine.listDeletionBatches()).toHaveLength(1)
+      expect(w.engine.listDeletionBatches()[0]!.direction).toBe('local')
+      w.settings.deleteGuardPercent = 0
+      const extra = paths[21]!
+      await port.remove(extra)
+      await w.engine.scanAll()
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      for (const path of [...first, extra]) {
+        expect(w.state.files[path]?.deleted, path).toBe(true)
+      }
+      for (const path of paths.slice(22)) {
+        expect(w.state.files[path]?.deleted, path).toBeFalsy()
+      }
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R5: remote rename pairs when local already has the same-hash new path copies (no batch)', async () => {
+    const oldSeed: Record<string, string> = {}
+    const allSeed: Record<string, string> = {}
+    for (let i = 1; i <= 10; i += 1) {
+      const content = `rename-content-${i}`
+      oldSeed[`notes/old-${i}.md`] = content
+      allSeed[`notes/old-${i}.md`] = content
+      allSeed[`notes/new-${i}.md`] = content
+    }
+    const oldPaths = Object.keys(oldSeed)
+    const newPaths = oldPaths.map((path) => path.replace('/old-', '/new-'))
+    const port = new MemoryPort(allSeed)
+    const repo = remoteHarness(oldPaths, port)
+    for (const [index, oldPath] of oldPaths.entries()) {
+      const item = repo.files[oldPath]
+      if (!item) continue
+      repo.files[newPaths[index]!] = item
+      delete repo.files[oldPath]
+    }
+    const w = new Node('device-b', {}, { port, clock: new ManualClock(), createWsClient: () => repo.transport })
+    try {
+      await w.init()
+      addTestPeer(w)
+      setBase(w, Object.fromEntries(oldPaths.map((path) => [path, sha256(new TextEncoder().encode(oldSeed[path]!))])))
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(w.engine.listDeletionBatches()).toEqual([])
+      expect(report.error).toBeUndefined()
+      for (const path of oldPaths) {
+        expect(port.files.has(path), path).toBe(false)
+        expect(w.state.files[path]?.deleted, path).toBe(true)
+      }
+      for (const path of newPaths) {
+        expect(port.files.has(path), path).toBe(true)
+        expect(w.state.files[path]?.deleted, path).toBeFalsy()
+      }
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('R6: forgetPeer removes that peer remote batches and pendingPush while leaving other peers/local batches', async () => {
+    const w = new Node('device-b', {}, { clock: new ManualClock() })
+    try {
+      await w.init()
+      const hash = 'hash'
+      const remoteA = {
+        id: 'remote-a', direction: 'remote' as const, peerId: 'peer-a', peerName: 'A', createdAt: 1,
+        files: [{ path: 'a.md', hash }], count: 1, total: 1, percent: 100,
+      }
+      const remoteB = {
+        id: 'remote-b', direction: 'remote' as const, peerId: 'peer-b', peerName: 'B', createdAt: 2,
+        files: [{ path: 'b.md', hash }], count: 1, total: 1, percent: 100,
+      }
+      const local = {
+        id: 'local-c', direction: 'local' as const, peerId: '', peerName: '', createdAt: 3,
+        files: [{ path: 'c.md', hash }], count: 1, total: 1, percent: 100,
+      }
+      await w.engine.deletionBatches.add(remoteA)
+      await w.engine.deletionBatches.add(remoteB)
+      await w.engine.deletionBatches.add(local)
+      w.state.pendingPush.push(
+        { peerId: 'peer-a', kind: 'file', path: 'a.md' },
+        { peerId: 'peer-b', kind: 'file', path: 'b.md' },
+      )
+      await w.engine.forgetPeer('peer-a')
+      expect(w.engine.listDeletionBatches().map((batch) => batch.id).sort()).toEqual(['local-c', 'remote-b'])
+      expect(w.state.pendingPush).toEqual([{ peerId: 'peer-b', kind: 'file', path: 'b.md' }])
+    } finally {
+      w.engine.dispose()
+    }
+  })
 })
 
 describe('S5 review response G1-G3', () => {
