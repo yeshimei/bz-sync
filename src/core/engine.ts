@@ -1003,6 +1003,69 @@ export class SyncEngine {
     return report
   }
 
+  /**
+   * H3 接缝：用调用方提供的 PeerTransport（如设备端 hub transport）跑一轮与 LAN peer 完全相同的
+   * runPeerSync（规划/合并/冲突/删除保护/基线更新语义都不变）。
+   * - hub peer 不写入 settings.peers；基线仍存 state.peers[peer.id]（与 LAN 相同，靠 setPeerBase）。
+   * - 成功才由 runPeerSync 更新基线；stale/401/网络错误在 commit/同步抛错时本轮不更新基线。
+   * - peer 配置由 H6 调用方构造（id 必须等于 transport.state() 的 deviceId；建议 hubPeerId(vaultId)）。
+   * - 不接入 syncAll/自动重试队列（H6 再驱）；LAN 的 syncPeer/attemptPeerSync/runPeerSync 未改动。
+   */
+  async syncHubPeer(
+    peer: PeerConfig,
+    transport: PeerTransport,
+    manual = false,
+  ): Promise<SyncReport> {
+    const settings = this.deps.settings()
+    const at = Date.now()
+    const report: SyncReport = {
+      peerId: peer.id,
+      ok: false,
+      pulled: 0,
+      pushed: 0,
+      deletedLocal: 0,
+      deletedRemote: 0,
+      merged: 0,
+      conflicts: 0,
+      at,
+    }
+    if (this.syncingPeers.has(peer.id)) {
+      report.error = 'busy'
+      return report
+    }
+    if (manual) this.beginManualSync(peer.id)
+    this.syncingPeers.add(peer.id)
+    this.deps.onStatus()
+    let holdingLocalWrite = false
+    try {
+      const acquired = await this.localWrite.enterOutbound()
+      if (!acquired || this.disposed) {
+        report.error = 'disposed'
+        return report
+      }
+      holdingLocalWrite = true
+      await this.scanAll({ recover: true })
+      await this.runPeerSync(peer, transport, report, settings, at, manual)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      report.error = message
+      this.lastError = message
+      await this.ledger.append({
+        at,
+        peerId: peer.id,
+        peerName: peer.name,
+        action: 'error',
+        result: 'fail',
+        detail: message,
+      })
+    } finally {
+      if (holdingLocalWrite) this.localWrite.leave('outbound')
+      this.syncingPeers.delete(peer.id)
+      this.deps.onStatus()
+    }
+    return report
+  }
+
   /** 在一个地址上完成一轮同步：WS 优先，传输失败只对当轮回退 HTTP（不写回 transport）。 */
   private async attemptPeerSync(
     peer: PeerConfig,
