@@ -1,18 +1,30 @@
 /**
- * 局域网 UDP 发现：桌面端广播自己、监听同网段的其他 bz sync。
- * 只负责“看见彼此”，配对仍然要六位码/二维码，避免同网段随便一台机器就能连。
- *
- * 手机端没有 dgram，不加载本文件；手机靠二维码或手输地址。
+ * 局域网 UDP 发现（仅桌面端）：广播自己、监听同网段其他 bz sync。
+ * 不静态加载 Node 内置：dgram 与 os 网卡枚举由 main 在桌面动态传入；手机端不启动本模块。
+ * UDP 发现内容只作候补/提示，绝不写已配对地址、不当可信身份。
  */
 import { utf8Decode, utf8Encode } from '../core/bytes'
+import { discoveryBroadcastTargets, type RawNetworkInterface } from '../core/broadcast'
+import {
+  DISCOVERY_INTERVAL_MS,
+  DISCOVERY_PORT,
+  DISCOVERY_TTL_MS,
+  MAX_DISCOVERY_PACKET_BYTES,
+  DiscoveryRegistry,
+  parseDiscoveryPacket,
+  type DiscoveredPeer,
+  type ParsedDiscoveryPacket,
+} from '../core/discovery-registry'
 
-export interface DiscoveredPeer {
-  deviceId: string
-  deviceName: string
-  address: string
-  port: number
-  platform: 'desktop' | 'mobile'
-  lastSeenAt: number
+export {
+  DISCOVERY_INTERVAL_MS,
+  DISCOVERY_PORT,
+  DISCOVERY_TTL_MS,
+  MAX_DISCOVERY_PACKET_BYTES,
+  DiscoveryRegistry,
+  parseDiscoveryPacket,
+  type DiscoveredPeer,
+  type ParsedDiscoveryPacket,
 }
 
 export interface DiscoveryOptions {
@@ -24,6 +36,9 @@ export interface DiscoveryOptions {
   /** 默认 8749，避开同步端口 */
   port?: number
   intervalMs?: number
+  /** 桌面动态注入 os.networkInterfaces；每次广播重新取样以适配网卡变化 */
+  networkInterfaces?: () => Record<string, RawNetworkInterface[] | undefined> | RawNetworkInterface[] | undefined
+  now?: () => number
   onPeer: (peer: DiscoveredPeer) => void
   log?: (message: string) => void
 }
@@ -54,34 +69,15 @@ interface DiscoveryPacket {
   platform: 'desktop' | 'mobile'
 }
 
-export const DISCOVERY_PORT = 8749
-export const DISCOVERY_INTERVAL_MS = 3_000
-
-function parsePacket(text: string): DiscoveryPacket | null {
-  try {
-    const value = JSON.parse(text) as Partial<DiscoveryPacket>
-    if (value.t !== 'bz-sync' || value.v !== 1) return null
-    if (!value.id || !Number.isFinite(Number(value.port))) return null
-    return {
-      v: 1,
-      t: 'bz-sync',
-      id: String(value.id).slice(0, 128),
-      name: String(value.name ?? 'device').slice(0, 128),
-      port: Number(value.port),
-      platform: value.platform === 'mobile' ? 'mobile' : 'desktop',
-    }
-  } catch {
-    return null
-  }
-}
-
 export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
   const dgram = opts.dgram as DgramModuleLike
   if (!dgram || typeof dgram.createSocket !== 'function') throw new Error('dgram-unavailable')
 
   const port = opts.port ?? DISCOVERY_PORT
   const intervalMs = opts.intervalMs ?? DISCOVERY_INTERVAL_MS
+  const now = opts.now ?? (() => Date.now())
   const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true })
+  const registry = new DiscoveryRegistry(opts.deviceId)
   let closed = false
   let timer: ReturnType<typeof setInterval> | null = null
 
@@ -95,25 +91,42 @@ export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
   }
   const payload = utf8Encode(JSON.stringify(packet))
 
+  const targetsNow = (): string[] => {
+    if (!opts.networkInterfaces) return discoveryBroadcastTargets(undefined)
+    try {
+      return discoveryBroadcastTargets(opts.networkInterfaces())
+    } catch {
+      // 枚举网卡失败不应阻断广播；至少保留全局广播与回环
+      return discoveryBroadcastTargets(undefined)
+    }
+  }
+
   const announce = (): void => {
     if (closed) return
-    // 广播到同网段；再补一条本机回环，方便同一台机器开两个库测试。
-    socket.send(payload, 0, payload.length, port, '255.255.255.255', () => undefined)
-    socket.send(payload, 0, payload.length, port, '127.0.0.1', () => undefined)
+    for (const address of targetsNow()) {
+      try {
+        socket.send(payload, 0, payload.length, port, address, () => undefined)
+      } catch (error) {
+        // 单网卡/单地址发送失败不中断其他目标
+        opts.log?.(`discovery send failed: ${String(error)}`)
+      }
+    }
   }
 
   socket.on('message', (msg, rinfo) => {
-    const parsed = parsePacket(utf8Decode(msg))
-    if (!parsed || parsed.id === opts.deviceId) return
-    if (!Number.isFinite(parsed.port) || parsed.port <= 0 || parsed.port > 65535) return
-    opts.onPeer({
-      deviceId: parsed.id,
-      deviceName: parsed.name,
+    if (msg.length > MAX_DISCOVERY_PACKET_BYTES) return
+    const parsed = parseDiscoveryPacket(utf8Decode(msg), opts.deviceId)
+    if (!parsed) return
+    const peer: DiscoveredPeer = {
+      deviceId: parsed.deviceId,
+      deviceName: parsed.deviceName,
       address: `${rinfo.address}:${parsed.port}`,
       port: parsed.port,
       platform: parsed.platform,
-      lastSeenAt: Date.now(),
-    })
+      lastSeenAt: now(),
+    }
+    registry.add(peer)
+    opts.onPeer(peer)
   })
 
   socket.on('error', (error) => {
