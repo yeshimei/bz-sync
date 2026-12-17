@@ -1,4 +1,5 @@
 /** UI 公共小件：按钮、卡片、时间格式。 */
+import type { DiagnosisCode } from '../core/diagnosis'
 import type { I18nKey } from '../i18n/strings'
 import type { LanAddressReason, LanAddressView } from '../platform/lan-address'
 
@@ -19,6 +20,28 @@ export function formatLanAddress(view: LanAddressView, port: number): string {
 
 export function addressReasonText(t: T, reason: LanAddressReason): string {
   return t(ADDRESS_REASON_KEYS[reason])
+}
+
+const DIAGNOSIS_KEYS: Record<string, I18nKey> = {
+  ok: 'diag.code.ok',
+  'address-invalid': 'diag.code.address-invalid',
+  timeout: 'diag.code.timeout',
+  unreachable: 'diag.code.unreachable',
+  'not-bz-sync': 'diag.code.not-bz-sync',
+  'protocol-mismatch': 'diag.code.protocol-mismatch',
+  'device-mismatch': 'diag.code.device-mismatch',
+  'pair-code-wrong': 'diag.code.pair-code-wrong',
+  'pair-code-expired': 'diag.code.pair-code-expired',
+  'too-many-attempts': 'diag.code.too-many-attempts',
+  unauthorized: 'diag.code.unauthorized',
+  'encryption-failed': 'diag.code.encryption-failed',
+  unknown: 'diag.code.unknown',
+}
+
+/** 诊断分类码 → 中文/英文文案；HTTP 非 200 把状态码带进文案。 */
+export function diagnosisText(t: T, code: DiagnosisCode): string {
+  if (code.startsWith('http-')) return t('diag.code.http', { status: code.slice(5) })
+  return t(DIAGNOSIS_KEYS[code] ?? 'diag.code.unknown')
 }
 
 export function makeButton(
