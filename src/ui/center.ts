@@ -3,8 +3,9 @@ import { Modal, Setting } from 'obsidian'
 
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
+import { classifyFailure, normalizeAddress } from '../core/diagnosis'
 import type { PeerConfig } from '../core/types'
-import { dot, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
+import { diagnosisText, dot, formatLanAddress, formatRelative, makeButton, makeCard } from './common'
 import type { SyncHost } from './host'
 
 export class SyncCenterModal extends Modal {
@@ -209,9 +210,14 @@ export class PairModal extends Modal {
   private async connect(): Promise<void> {
     const t = this.host.t
     if (this.busy) return
-    const address = this.address.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')
-    if (!address) {
+    const rawAddress = this.address.trim()
+    if (!rawAddress) {
       this.setStatus(t('pair.needAddress'), 'error')
+      return
+    }
+    const address = normalizeAddress(rawAddress)
+    if (!address) {
+      this.setStatus(diagnosisText(t, 'address-invalid'), 'error')
       return
     }
     if (!/^\d{6}$/.test(this.code)) {
@@ -275,10 +281,7 @@ export class PairModal extends Modal {
       this.host.notify(t('pair.success', { name: paired.deviceName }))
       this.close()
     } catch (error) {
-      const code = error instanceof SyncHttpError ? error.code : String(error)
-      if (code === 'pair-code-wrong') this.setStatus(t('pair.wrongCode'), 'error')
-      else if (code === 'pair-code-expired') this.setStatus(t('pair.expired'), 'error')
-      else this.setStatus(t('pair.fail', { e: code }), 'error')
+      this.setStatus(diagnosisText(t, classifyFailure(error)), 'error')
     } finally {
       this.busy = false
     }

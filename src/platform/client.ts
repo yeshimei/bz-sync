@@ -14,6 +14,7 @@ import {
   pairTranscript,
 } from '../core/pair-crypto'
 import { sha256 } from '../core/hash'
+import { normalizeErrorCode } from '../core/diagnosis'
 import { CHUNK_BYTES, type Manifest, type Platform } from '../core/types'
 import type { PairHelloResponse, PairRequest, PairResponse } from '../core/protocol'
 
@@ -88,6 +89,19 @@ function endpoint(address: string): string {
   return `http://${base}/api`
 }
 
+/** 非 2xx 响应优先保留对端 JSON 里的 error 码；没有错误体才退回 HTTP 状态。 */
+function errorFromResponse(res: { status: number; text: string }, fallback: string): SyncHttpError {
+  let code = ''
+  try {
+    const parsed = JSON.parse(res.text) as { error?: unknown }
+    if (typeof parsed.error === 'string' && parsed.error) code = parsed.error
+  } catch {
+    /* 不是 JSON：按状态归类 */
+  }
+  if (!code) code = res.status === 403 ? fallback : `http-${res.status}`
+  return new SyncHttpError(code, res.status)
+}
+
 /** 配对：ECDH 保护令牌，六位码/二维码秘密只做 HMAC 证明。 */
 export async function pairWithPeer(opts: {
   address: string
@@ -116,9 +130,15 @@ export async function pairWithPeer(opts: {
     JSON.stringify({ op: 'pair-hello', protocol: 2 }),
     timeout,
   )
-  if (helloText.status >= 400) throw new SyncHttpError(`http-${helloText.status}`, helloText.status)
-  const hello = JSON.parse(helloText.text) as PairHelloResponse & { error?: string }
-  if (!hello.ok || hello.protocol !== 2) throw new SyncHttpError(hello.error || 'pair-hello-failed')
+  if (helloText.status !== 200) throw errorFromResponse(helloText, 'pair-failed')
+  let hello: PairHelloResponse & { error?: string }
+  try {
+    hello = JSON.parse(helloText.text) as PairHelloResponse & { error?: string }
+  } catch {
+    throw new SyncHttpError('not-bz-sync', helloText.status)
+  }
+  if (!hello.ok) throw new SyncHttpError(hello.error || 'pair-hello-failed')
+  if (hello.protocol !== 2) throw new SyncHttpError('protocol-mismatch')
   if (opts.expectedDeviceId && hello.deviceId && hello.deviceId !== opts.expectedDeviceId) {
     throw new SyncHttpError('pair-device-mismatch')
   }
@@ -153,17 +173,7 @@ export async function pairWithPeer(opts: {
     JSON.stringify(request),
     timeout,
   )
-  if (res.status === 403) {
-    let codeKey = 'pair-failed'
-    try {
-      const parsed = JSON.parse(res.text) as { error?: string }
-      if (parsed.error) codeKey = parsed.error
-    } catch {
-      /* 保持默认 */
-    }
-    throw new SyncHttpError(codeKey, 403)
-  }
-  if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
+  if (res.status !== 200) throw errorFromResponse(res, 'pair-failed')
   const shared = await derivePairSecret(keys.privateKey, hello.publicKey)
   const sessionKey = await pairSessionKey(shared, transcript)
   const parsed = await openValue<PairResponse>(res.text, sessionKey)
@@ -177,11 +187,13 @@ export async function pairWithPeer(opts: {
   }
 }
 
-/** 先确认对面是不是 bz sync（不鉴权） */
+/** 先确认对面是不是 bz sync（不鉴权）；协议版本与期望设备身份也在这里判。 */
 export async function helloPeer(opts: {
   address: string
   http: HttpFn
   timeoutMs?: number
+  /** 传了就要求 hello 回来的 deviceId 一致（配对预检 / 已配对设备测试用） */
+  expectedDeviceId?: string
 }): Promise<{ deviceId: string; deviceName: string; platform: Platform }> {
   const body = JSON.stringify({ op: 'hello', protocol: 1 })
   const res = await postJson(
@@ -191,15 +203,34 @@ export async function helloPeer(opts: {
     body,
     opts.timeoutMs ?? 5_000,
   )
-  if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
-  const parsed = JSON.parse(res.text) as {
-    ok: boolean
-    deviceId: string
-    deviceName: string
-    platform: Platform
+  if (res.status !== 200) {
+    let code = ''
+    try {
+      const parsed = JSON.parse(res.text) as { error?: unknown }
+      if (typeof parsed.error === 'string') code = parsed.error
+    } catch {
+      /* 不是 JSON：按 HTTP 状态归类 */
+    }
+    const mapped = code ? normalizeErrorCode(code) : 'unknown'
+    throw new SyncHttpError(mapped === 'unknown' ? `http-${res.status}` : mapped, res.status)
   }
-  if (!parsed.ok) throw new SyncHttpError('not-bz-sync')
-  return { deviceId: parsed.deviceId, deviceName: parsed.deviceName, platform: parsed.platform }
+  let parsed: { ok?: unknown; protocol?: unknown; deviceId?: unknown; deviceName?: unknown; platform?: unknown }
+  try {
+    parsed = JSON.parse(res.text) as typeof parsed
+  } catch {
+    throw new SyncHttpError('not-bz-sync', res.status)
+  }
+  if (!parsed || parsed.ok !== true) throw new SyncHttpError('not-bz-sync', res.status)
+  if (parsed.protocol !== 1) throw new SyncHttpError('protocol-mismatch', res.status)
+  if (typeof parsed.deviceId !== 'string' || !parsed.deviceId) throw new SyncHttpError('not-bz-sync', res.status)
+  if (opts.expectedDeviceId && parsed.deviceId !== opts.expectedDeviceId) {
+    throw new SyncHttpError('device-mismatch', res.status)
+  }
+  return {
+    deviceId: parsed.deviceId,
+    deviceName: typeof parsed.deviceName === 'string' ? parsed.deviceName : '',
+    platform: parsed.platform === 'mobile' ? 'mobile' : 'desktop',
+  }
 }
 
 export interface CommitPayload {
@@ -373,8 +404,18 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
       body,
       this.opts.timeoutMs ?? 30_000,
     )
-    if (res.status === 401) throw new SyncHttpError('unauthorized', 401)
-    if (res.status >= 400) throw new SyncHttpError(`http-${res.status}`, res.status)
+    if (res.status === 401) {
+      // 401 的响应体仍是明文错误码：区分令牌失效（unauthorized）与加密信封打不开（bad-envelope）
+      let code = 'unauthorized'
+      try {
+        const parsed = JSON.parse(res.text) as { error?: unknown }
+        if (parsed.error === 'bad-envelope') code = 'bad-envelope'
+      } catch {
+        /* 非 JSON 就按令牌失效 */
+      }
+      throw new SyncHttpError(code, 401)
+    }
+    if (res.status !== 200) throw new SyncHttpError(`http-${res.status}`, res.status)
     const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
     if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error')
     return parsed as T

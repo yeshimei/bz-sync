@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest'
+
+import { classifyFailure, isValidAddress, normalizeAddress, normalizeErrorCode } from '../src/core/diagnosis'
+
+describe('diagnosis codes', () => {
+  it('把传输/HTTP/配对错误归到稳定分类码，HTTP 状态码保留', () => {
+    expect(normalizeErrorCode('timeout')).toBe('timeout')
+    expect(normalizeErrorCode('network')).toBe('unreachable')
+    expect(normalizeErrorCode('closed')).toBe('unreachable')
+    expect(normalizeErrorCode('http-404')).toBe('http-404')
+    expect(normalizeErrorCode('http-502')).toBe('http-502')
+    expect(normalizeErrorCode('not-bz-sync')).toBe('not-bz-sync')
+    expect(normalizeErrorCode('protocol-mismatch')).toBe('protocol-mismatch')
+    expect(normalizeErrorCode('pair-protocol-mismatch')).toBe('protocol-mismatch')
+    expect(normalizeErrorCode('device-mismatch')).toBe('device-mismatch')
+    expect(normalizeErrorCode('pair-device-mismatch')).toBe('device-mismatch')
+    expect(normalizeErrorCode('pair-code-wrong')).toBe('pair-code-wrong')
+    expect(normalizeErrorCode('pair-code-expired')).toBe('pair-code-expired')
+    expect(normalizeErrorCode('pair-session-expired')).toBe('pair-code-expired')
+    expect(normalizeErrorCode('too-many-attempts')).toBe('too-many-attempts')
+    expect(normalizeErrorCode('unauthorized')).toBe('unauthorized')
+    expect(normalizeErrorCode('bad-envelope')).toBe('encryption-failed')
+    expect(normalizeErrorCode('encryption-mismatch')).toBe('encryption-failed')
+    expect(normalizeErrorCode(new Error('timeout'))).toBe('timeout')
+    expect(classifyFailure({ code: 'http-405', message: 'whatever' })).toBe('http-405')
+    expect(classifyFailure(new Error('EACCES /private/note.md'))).toBe('unknown')
+    expect(classifyFailure('token-abc-secret /Users/me/note.md')).toBe('unknown')
+  })
+
+  it('地址必须是 host:port（IPv4 严格 / 主机名兼容），去掉协议头与尾斜杠后归一', () => {
+    for (const good of ['192.168.1.5:8747', '10.0.0.1:1024', '127.0.0.1:8747', 'example.local:8747', 'my-pc:8747', 'http://192.168.1.5:8747/', ' 192.168.1.5:8747 ']) {
+      expect(isValidAddress(good), good).toBe(true)
+    }
+    for (const bad of ['', '192.168.1.5', ':8747', '192.168.1.5:', '192.168.1.5:0', '192.168.1.5:65536', '192.168.1.5:abc', '192.168.1.256:8747', '192.168.1.05:8747', '192.168.1.5:8747/api', 'http://[::1]:8747', '::1:8747', 'example..local:8747', '-bad.local:8747']) {
+      expect(isValidAddress(bad), bad).toBe(false)
+    }
+    expect(normalizeAddress(' http://192.168.1.5:8747/ ')).toBe('192.168.1.5:8747')
+    expect(normalizeAddress('not an address')).toBe('')
+  })
+})
