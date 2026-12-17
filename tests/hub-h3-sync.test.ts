@@ -1323,3 +1323,141 @@ describe('H4 hub deletion guard confirm / keep', () => {
     expect(st.devices.find((d: { deviceId: string }) => d.deviceId === 'device-b').cursor).toBe(st.seq)
   })
 })
+
+describe('H4 multi-device convergence', () => {
+  async function addDeviceC(env: Env): Promise<{
+    C: Device
+    cT: HubPeerTransport
+    peerC: PeerConfig
+  }> {
+    const reg = await fetch(`${env.baseUrl}/bz/v1/admin/vaults/${env.vaultId}/devices`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'device-c', platform: 'mobile' }),
+    })
+    expect(reg.status).toBe(200)
+    const tokenC = ((await reg.json()) as { deviceToken: string }).deviceToken
+    const cT = makeTransport(env, tokenC, countingFetch().fetchImpl)
+    const C = makeDevice('device-c', {})
+    await C.engine.init()
+    return { C, cT, peerC: peer(env, tokenC) }
+  }
+
+  const enc = (text: string): Uint8Array => new TextEncoder().encode(text)
+
+  it('A/B/C concurrently create different files: every commit succeeds and each device converges on all edits', async () => {
+    const setup = await setupSynced({ 'notes/base.md': 'base\n' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    const { C, cT, peerC } = await addDeviceC(env)
+    expect((await C.engine.syncHubPeer(peerC, cT, true)).ok).toBe(true)
+
+    for (const [device, path, text] of [
+      [A, 'notes/a.md', 'A edit\n'],
+      [B, 'notes/b.md', 'B edit\n'],
+      [C, 'notes/c.md', 'C edit\n'],
+    ] as const) {
+      device.port.set(path, enc(text))
+    }
+    const beforeSeq = (await headJson(env, env.tokenA)).seq
+    const reports = await Promise.all([
+      A.engine.syncHubPeer(peerA, aT, true),
+      B.engine.syncHubPeer(peerB, bT, true),
+      C.engine.syncHubPeer(peerC, cT, true),
+    ])
+    for (const report of reports) {
+      expect(report.ok, report.error).toBe(true)
+      expect(report.conflicts).toBe(0)
+    }
+    expect((await headJson(env, env.tokenA)).seq).toBe(beforeSeq + 3)
+
+    for (const [device, transport, peerCfg] of [
+      [A, aT, peerA],
+      [B, bT, peerB],
+      [C, cT, peerC],
+    ] as const) {
+      expect((await device.engine.syncHubPeer(peerCfg, transport, true)).ok).toBe(true)
+    }
+    for (const device of [A, B, C]) {
+      for (const [path, text] of [
+        ['notes/base.md', 'base\n'],
+        ['notes/a.md', 'A edit\n'],
+        ['notes/b.md', 'B edit\n'],
+        ['notes/c.md', 'C edit\n'],
+      ] as const) {
+        expect(device.port.text(path), `${device.id}:${path}`).toBe(text)
+      }
+    }
+    const st = (await (
+      await fetch(`${env.baseUrl}/bz/v1/admin/vaults/${env.vaultId}/status`, {
+        headers: { authorization: `Bearer ${ADMIN}` },
+      })
+    ).json()) as { seq: number; devices: Array<{ deviceId: string; cursor: number }> }
+    const headSeq = (await headJson(env, env.tokenA)).seq
+    expect(st.seq).toBe(headSeq)
+    for (const deviceId of ['device-a', 'device-b', 'device-c']) {
+      expect(st.devices.find((d) => d.deviceId === deviceId)?.cursor, deviceId).toBe(headSeq)
+    }
+  })
+
+  it('offline B keeps its edit and merges it with A/C changes when it returns; all three devices converge', async () => {
+    const shared = 'line one\nline two\nline three\nline four\nline five\n'
+    const setup = await setupSynced({ 'notes/shared.md': shared })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    const { C, cT, peerC } = await addDeviceC(env)
+    expect((await C.engine.syncHubPeer(peerC, cT, true)).ok).toBe(true)
+
+    // B edits line five while offline.
+    B.port.set('notes/shared.md', enc(shared.replace('line five', 'B offline edit five')))
+    // A edits a different line and adds a file; C pulls and adds its own file.
+    A.port.set('notes/shared.md', enc(shared.replace('line one', 'A edit one')))
+    A.port.set('notes/a-new.md', enc('A new\n'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await C.engine.syncHubPeer(peerC, cT, true)).ok).toBe(true)
+    C.port.set('notes/c-new.md', enc('C new\n'))
+    expect((await C.engine.syncHubPeer(peerC, cT, true)).ok).toBe(true)
+
+    // B comes back: its local edit is preserved, A's edit is merged, C's file is pulled,
+    // and the merged shared file is committed for A/C to pick up.
+    const bBack = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bBack.ok, bBack.error).toBe(true)
+    expect(bBack.conflicts).toBe(0)
+    expect(B.port.text('notes/shared.md')).toContain('A edit one')
+    expect(B.port.text('notes/shared.md')).toContain('B offline edit five')
+    expect(B.port.text('notes/a-new.md')).toBe('A new\n')
+    expect(B.port.text('notes/c-new.md')).toBe('C new\n')
+
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await C.engine.syncHubPeer(peerC, cT, true)).ok).toBe(true)
+    for (const device of [A, B, C]) {
+      expect(device.port.text('notes/shared.md')).toBe(B.port.text('notes/shared.md'))
+      expect(device.port.text('notes/a-new.md')).toBe('A new\n')
+      expect(device.port.text('notes/c-new.md')).toBe('C new\n')
+    }
+  })
+
+  it('both devices delete the same file: the second sync converges without conflict or resurrection', async () => {
+    const setup = await setupSynced({ 'notes/both.md': 'same base\n' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.files.delete('notes/both.md')
+    B.port.files.delete('notes/both.md')
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    const bDel = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bDel.ok, bDel.error).toBe(true)
+    expect(bDel.conflicts).toBe(0)
+    expect(A.port.files.has('notes/both.md')).toBe(false)
+    expect(B.port.files.has('notes/both.md')).toBe(false)
+    const aAgain = await A.engine.syncHubPeer(peerA, aT, true)
+    const bAgain = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(aAgain.ok, aAgain.error).toBe(true)
+    expect(bAgain.ok, bAgain.error).toBe(true)
+    expect(aAgain.conflicts + bAgain.conflicts).toBe(0)
+    const hd = await headJson(env, env.tokenA)
+    expect(hd.entries.filter((e: { key: string; deleted: boolean }) => e.key !== '_vaultmeta' && e.deleted)).toHaveLength(1)
+  })
+})
