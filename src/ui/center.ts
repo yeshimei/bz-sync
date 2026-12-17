@@ -27,6 +27,7 @@ export class SyncCenterModal extends Modal {
   private timer: number | null = null
   private testing = new Set<string>()
   private results = new Map<string, Diagnosis>()
+  private deleteBatchBusy = false
 
   constructor(host: SyncHost) {
     super(host.app)
@@ -42,7 +43,33 @@ export class SyncCenterModal extends Modal {
   override onClose(): void {
     if (this.timer) window.clearInterval(this.timer)
     this.timer = null
+    this.deleteBatchBusy = false
     this.contentEl.empty()
+  }
+
+  /** 删除批次操作：期间禁用/loading 所有批次按钮；!ok 提示批次已处理或不存在并刷新（R3/R9）。 */
+  private async runDeleteBatchAction(batch: DeletionBatch, kind: 'keep' | 'confirm'): Promise<void> {
+    if (this.deleteBatchBusy) return
+    this.deleteBatchBusy = true
+    this.render()
+    try {
+      const ok = kind === 'keep'
+        ? await this.host.engine.keepDeletionBatch(batch.id)
+        : await this.host.engine.confirmDeletionBatch(batch.id)
+      if (!ok) this.host.notify(this.host.t('center.deleteBatch.stale'), 5000)
+      this.deleteBatchBusy = false
+      this.render()
+      if (!ok) return
+      if (batch.direction === 'remote') {
+        if (this.host.settings.peers.some((peer) => peer.id === batch.peerId)) void this.host.syncPeer(batch.peerId)
+      } else {
+        void this.host.syncAll()
+      }
+    } catch (error) {
+      this.deleteBatchBusy = false
+      this.host.notify(this.host.t('center.deleteBatch.failed', { e: error instanceof Error ? error.message : String(error) }), 7000)
+      this.render()
+    }
   }
 
   private render(): void {
@@ -202,37 +229,18 @@ export class SyncCenterModal extends Modal {
         })
       }
       const actions = card.createDiv('bz-sync-actions')
-      makeButton(actions, t('center.deleteBatch.view'), () => new DeletionBatchModal(this.host, batch).open(), 'bz-sync-btn bz-sync-btn-ghost')
+      const viewBtn = makeButton(actions, t('center.deleteBatch.view'), () => new DeletionBatchModal(this.host, batch).open(), 'bz-sync-btn bz-sync-btn-ghost')
+      viewBtn.disabled = this.deleteBatchBusy
       if (batch.direction === 'remote') {
-        makeButton(actions, t('center.deleteBatch.keepLocal'), () => {
-          void this.host.engine.keepDeletionBatch(batch.id).then((ok) => {
-            if (!ok) return
-            this.render()
-            if (this.host.settings.peers.some((peer) => peer.id === batch.peerId)) void this.host.syncPeer(batch.peerId)
-          })
-        }, 'bz-sync-btn')
-        makeButton(actions, t('center.deleteBatch.confirm'), () => {
-          void this.host.engine.confirmDeletionBatch(batch.id).then((ok) => {
-            if (!ok) return
-            this.render()
-            if (this.host.settings.peers.some((peer) => peer.id === batch.peerId)) void this.host.syncPeer(batch.peerId)
-          })
-        }, 'bz-sync-btn bz-sync-btn-primary')
+        const keepBtn = makeButton(actions, this.deleteBatchBusy ? t('center.deleteBatch.working') : t('center.deleteBatch.keepLocal'), () => void this.runDeleteBatchAction(batch, 'keep'), 'bz-sync-btn')
+        const confirmBtn = makeButton(actions, this.deleteBatchBusy ? t('center.deleteBatch.working') : t('center.deleteBatch.confirm'), () => void this.runDeleteBatchAction(batch, 'confirm'), 'bz-sync-btn bz-sync-btn-primary')
+        keepBtn.disabled = this.deleteBatchBusy
+        confirmBtn.disabled = this.deleteBatchBusy
       } else {
-        makeButton(actions, t('center.deleteBatch.keep'), () => {
-          void this.host.engine.keepDeletionBatch(batch.id).then((ok) => {
-            if (!ok) return
-            this.render()
-            void this.host.syncAll()
-          })
-        }, 'bz-sync-btn')
-        makeButton(actions, t('center.deleteBatch.deleteSync'), () => {
-          void this.host.engine.confirmDeletionBatch(batch.id).then((ok) => {
-            if (!ok) return
-            this.render()
-            void this.host.syncAll()
-          })
-        }, 'bz-sync-btn bz-sync-btn-primary')
+        const keepBtn = makeButton(actions, this.deleteBatchBusy ? t('center.deleteBatch.working') : t('center.deleteBatch.keep'), () => void this.runDeleteBatchAction(batch, 'keep'), 'bz-sync-btn')
+        const confirmBtn = makeButton(actions, this.deleteBatchBusy ? t('center.deleteBatch.working') : t('center.deleteBatch.deleteSync'), () => void this.runDeleteBatchAction(batch, 'confirm'), 'bz-sync-btn bz-sync-btn-primary')
+        keepBtn.disabled = this.deleteBatchBusy
+        confirmBtn.disabled = this.deleteBatchBusy
       }
     }
 
@@ -291,6 +299,14 @@ export class DeletionBatchModal extends Modal {
     const t = this.host.t
     const el = this.contentEl
     el.empty()
+    const current = this.host.engine.listDeletionBatches().find((item) => item.id === this.batch.id)
+    if (!current) {
+      el.createEl('h2', { text: t('center.deleteBatch.gone'), cls: 'bz-sync-title' })
+      const footer = el.createDiv('bz-sync-footer')
+      makeButton(footer, t('center.deleteBatch.close'), () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
+      return
+    }
+    this.batch = current
     const title = this.batch.direction === 'remote'
       ? t('center.deleteBatch.listTitleRemote', { name: this.batch.peerName })
       : t('center.deleteBatch.listTitleLocal')
