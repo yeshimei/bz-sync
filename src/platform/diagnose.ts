@@ -20,19 +20,20 @@ export interface TestPeerOptions {
 }
 
 export async function testPeerConnection(opts: TestPeerOptions): Promise<Diagnosis> {
-  const at = opts.now?.() ?? Date.now()
+  const startedAt = opts.now?.() ?? Date.now()
+  const doneAt = (): number => opts.now?.() ?? Date.now()
   const address = normalizeAddress(opts.address)
-  if (!address) return { ok: false, code: 'address-invalid', at }
+  if (!address) return { ok: false, code: 'address-invalid', at: startedAt }
   let hello: { deviceId: string; deviceName: string; platform: Platform }
   try {
     hello = await helloPeer({ address, http: opts.http, timeoutMs: opts.timeoutMs ?? 5000 })
   } catch (error) {
-    return { ok: false, code: classifyFailure(error), at: opts.now?.() ?? Date.now() }
+    return { ok: false, code: classifyFailure(error), at: doneAt() }
   }
   if (opts.expectedDeviceId && hello.deviceId !== opts.expectedDeviceId) {
-    return { ok: false, code: 'device-mismatch', at: opts.now?.() ?? Date.now() }
+    return { ok: false, code: 'device-mismatch', at: doneAt() }
   }
-  if (!opts.token) return { ok: true, code: 'ok', at, deviceName: hello.deviceName, platform: hello.platform }
+  if (!opts.token) return { ok: true, code: 'ok', at: doneAt(), deviceName: hello.deviceName, platform: hello.platform }
   try {
     const client = new PeerClient({
       address,
@@ -46,7 +47,8 @@ export async function testPeerConnection(opts: TestPeerOptions): Promise<Diagnos
     })
     await client.ping()
   } catch (error) {
-    return { ok: false, code: classifyFailure(error), at: opts.now?.() ?? Date.now() }
+    return { ok: false, code: classifyFailure(error), at: doneAt() }
   }
-  return { ok: true, code: 'ok', at, deviceName: hello.deviceName, platform: hello.platform }
+  // 成功结果的时间戳取完成时刻，避免慢测试的开始时间被并发同步的失败记录压过
+  return { ok: true, code: 'ok', at: doneAt(), deviceName: hello.deviceName, platform: hello.platform }
 }

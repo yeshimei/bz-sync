@@ -55,6 +55,31 @@ describe('lanAddresses', () => {
     expect(lanAddresses({ vmnet8: nets.vmnet8 })).toEqual([])
   })
 
+  it('Linux 可预测网卡名：wlp/wlx/wlo 归 Wi‑Fi，enp/eno/ens/enx/eth 归以太网并参与优先排序', () => {
+    const nets: NetworkInterfaceMap = {
+      enp0s3: [{ family: 'IPv4', address: '172.16.5.6', internal: false }],
+      wlp2s0: [{ family: 'IPv4', address: '192.168.10.20', internal: false }],
+      wlx001122334455: [{ family: 'IPv4', address: '10.20.30.40', internal: false }],
+      ens33: [{ family: 'IPv4', address: '172.20.1.2', internal: false }],
+      mybridge: [{ family: 'IPv4', address: '192.168.99.9', internal: false }],
+      wlo1: [{ family: 'IPv4', address: '192.168.10.21', internal: false }],
+      eno1: [{ family: 'IPv4', address: '10.1.2.3', internal: false }],
+      enx001122334455: [{ family: 'IPv4', address: '192.168.50.60', internal: false }],
+      eth0: [{ family: 'IPv4', address: '192.168.60.7', internal: false }],
+    }
+    expect(lanAddresses(nets)).toEqual([
+      { name: 'wlp2s0', address: '192.168.10.20', kind: 'wifi' },
+      { name: 'wlx001122334455', address: '10.20.30.40', kind: 'wifi' },
+      { name: 'wlo1', address: '192.168.10.21', kind: 'wifi' },
+      { name: 'enp0s3', address: '172.16.5.6', kind: 'ethernet' },
+      { name: 'ens33', address: '172.20.1.2', kind: 'ethernet' },
+      { name: 'eno1', address: '10.1.2.3', kind: 'ethernet' },
+      { name: 'enx001122334455', address: '192.168.50.60', kind: 'ethernet' },
+      { name: 'eth0', address: '192.168.60.7', kind: 'ethernet' },
+      { name: 'mybridge', address: '192.168.99.9', kind: 'other' },
+    ])
+  })
+
   it('私有段边界严格，空网卡不给可用地址，host 解析兼容 host:port', () => {
     for (const good of ['10.0.0.1', '10.255.255.255', '172.16.0.1', '172.31.255.254', '192.168.0.1', '192.168.255.255']) {
       expect(isPrivateLanIPv4(good), good).toBe(true)

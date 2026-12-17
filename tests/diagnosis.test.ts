@@ -70,6 +70,34 @@ describe('diagnosis codes', () => {
     expect(other.lastSuccessAt).toBeUndefined()
   })
 
+  it('所有静态规范分类码 normalize 往返幂等（包含 encryption-failed）', () => {
+    const codes = [
+      'ok',
+      'address-invalid',
+      'timeout',
+      'unreachable',
+      'not-bz-sync',
+      'protocol-mismatch',
+      'device-mismatch',
+      'pair-code-wrong',
+      'pair-code-expired',
+      'too-many-attempts',
+      'unauthorized',
+      'encryption-failed',
+      'unknown',
+    ] as const
+    for (const code of codes) {
+      expect(normalizeErrorCode(code), code).toBe(code)
+      expect(normalizeErrorCode(normalizeErrorCode(code)), code).toBe(code)
+    }
+    // 原始错误仍归一到规范码，且二次归一不再降级
+    expect(normalizeErrorCode('bad-envelope')).toBe('encryption-failed')
+    expect(normalizeErrorCode(normalizeErrorCode('bad-envelope'))).toBe('encryption-failed')
+    expect(normalizeErrorCode(normalizeErrorCode('encryption-mismatch'))).toBe('encryption-failed')
+    expect(normalizeErrorCode('http-405')).toBe('http-405')
+    expect(normalizeErrorCode(normalizeErrorCode('http-405'))).toBe('http-405')
+  })
+
   it('诊断文案不裸出内部错误码，HTTP 状态码带进用户文案', () => {
     const t = createT('zh')
     const unreachable = diagnosisText(t, classifyFailure(new Error('network')))

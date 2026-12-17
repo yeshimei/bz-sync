@@ -28,6 +28,32 @@ describe('testPeerConnection', () => {
     expect(result).toMatchObject({ ok: false, code: 'address-invalid', at: 123 })
   })
 
+  it('成功结果的 at 取测试完成时刻，而不是开始时刻', async () => {
+    let tick = 100
+    const http: HttpFn = async (req) => {
+      const body = JSON.parse(req.body) as { op: string }
+      if (body.op === 'hello') {
+        tick = 200
+        return helloResponse()
+      }
+      if (body.op === 'ping') {
+        tick = 350
+        return { status: 200, text: JSON.stringify({ ok: true }) }
+      }
+      return { status: 500, text: 'unexpected' }
+    }
+    const result = await testPeerConnection({
+      address: '192.168.1.20:8747',
+      http,
+      token: 'test-token',
+      deviceId: 'me',
+      encryption: false,
+      expectedDeviceId: 'peer-1',
+      now: () => tick,
+    })
+    expect(result).toMatchObject({ ok: true, code: 'ok', at: 350 })
+  })
+
   it('已配对设备测试成功：hello 后带令牌 ping，返回对端设备名与平台', async () => {
     const ops: string[] = []
     const http: HttpFn = async (req) => {

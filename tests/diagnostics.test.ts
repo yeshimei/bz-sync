@@ -69,6 +69,29 @@ describe('diagnostics export', () => {
     expect(snapshot.recentErrors).toEqual([{ at: 1700000000000, peer: '我的手机', code: 'timeout' }])
   })
 
+  it('加密失败规范码在设备结果与错误摘要里不被改写成 unknown', () => {
+    const input = sampleInput({
+      peers: [
+        {
+          name: '我的手机',
+          platform: 'mobile',
+          address: '192.168.1.30:8747',
+          lastFailure: { code: 'encryption-failed', at: 1700000000000 },
+        },
+      ],
+      errors: [{ at: 1700000000001, peerName: '我的手机', detail: 'bad-envelope' }],
+    })
+    const out = buildDiagnostics(input)
+    const snapshot = JSON.parse(out.json) as {
+      peers: Array<{ lastFailure?: { code: string } }>
+      recentErrors: Array<{ code: string }>
+    }
+    expect(snapshot.peers[0]?.lastFailure?.code).toBe('encryption-failed')
+    expect(snapshot.recentErrors[0]?.code).toBe('encryption-failed')
+    expect(out.markdown).toContain('encryption-failed')
+    expect(out.json).not.toContain('"code": "unknown"')
+  })
+
   it('导出文件名用本地时间戳到毫秒，同名 md/json 共用', () => {
     const ts = new Date(2026, 11, 17, 12, 30, 5, 42).getTime()
     expect(diagnosticsBaseName(ts)).toBe('bz-sync-diagnostics-20261217-123005-042')
