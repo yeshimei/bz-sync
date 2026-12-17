@@ -1,10 +1,10 @@
-# bz-sync-hub（`bz-hub/1` · H1+H2+H3+H4）
+# bz-sync-hub（`bz-hub/1` · H1+H2+H3+H4+H5）
 
 bz sync 的自托管在线同步 Hub：一个**独立 Node 进程**，只保存密文 blob、加密条目（entry）与设备/邀请元数据，不做解密、不做合并。
 本目录是独立包，**不会被打进 Obsidian 插件的 `main.js`**；设备端插件将来通过 `HubPeerTransport` 连接它（H3+）。
 
 > **当前实现范围：H0 的客户端密码学原语 + H1 的 Hub 进程（建库 / 邀请 / 入网 / 设备鉴权与吊销 / FS 原子存储 / healthz）+ H2 的 blob 上传/下载/续传（服务端路由 + 会话/TTL/GC/配额/字节限速，设备端 `src/platform/hub-blob-client.ts`）+ H3 的 head/commit/entries/tombstones（`GET /bz/v1/head`、`POST /bz/v1/commit`）与设备端 `HubPeerTransport implements PeerTransport`，以及 `SyncEngine.syncHubPeer(peer, transport, manual)` 最小接缝（复用现有 `runPeerSync` 规划/合并/冲突/基线逻辑；**hub peer 不写进 `settings.peers`**，基线仍走 `state.peers[hubPeerId]`）。**
-> H4 已做：`POST /bz/v1/cursor` 设备游标确认、`HubPeerTransport.confirmCursor`、`confirmDeletionBatch(id, hubTransport?)`/`keepDeletionBatch(id, hubTransport?)` 及 A/B/C/离线/双删测试（见 H4 节）。尚未做：WebSocket 通知/设置 UI/真机接线（H6）、云端历史/版本/恢复/导出/Docker（H7）、完整 bz-bill/reader 数据适配测试（H5）。服务端仍**不做服务器端解密/合并**；`seq` 现在是真实 commit 序号，`tombstoneFloor` 仍恒为 0（tombstone GC 未做）。`src/main.ts` 未 import hub 客户端/服务端代码；`src/platform/hub-transport.ts` 未进 `main.js`，但 `SyncEngine` 的 `syncHubPeer` 接缝与 H3 复核的两处 engine 最小改动（agreed conflict tombstone、resolved-gated commitPending）会进入 bundle：`main.js` 从 2,014,843 → **2,036,707** 字节（H4 最终 HEAD fresh；无 hub 服务端/transport 代码）。`hub/dist/cli.mjs` fresh 构建约 **101.4 KB**（H4 本 checkout 实测 103,865 B；临时 worktree 可能因 checkout 行尾/构建环境相差十几字节；fresh build 可运行/可 `--help`）。
+> H4 已做：`POST /bz/v1/cursor` 设备游标确认、`HubPeerTransport.confirmCursor`、`confirmDeletionBatch(id, hubTransport?)`/`keepDeletionBatch(id, hubTransport?)` 及 A/B/C/离线/双删测试（见 H4 节）。H5 已做：空设备从 hub data entries 按 adapter 规则发现并写回 bz-bill/reader 集合、记录合并/冲突路径；部分覆盖见 H5 节。尚未做：WebSocket 通知/设置 UI/真机接线（H6）、云端历史/版本/恢复/导出/Docker（H7）。服务端仍**不做服务器端解密/合并**；`seq` 现在是真实 commit 序号，`tombstoneFloor` 仍恒为 0（tombstone GC 未做）。`src/main.ts` 未 import hub 客户端/服务端代码；`src/platform/hub-transport.ts` 未进 `main.js`，但 `SyncEngine` 的 `syncHubPeer` 接缝与 H3 复核的两处 engine 最小改动（agreed conflict tombstone、resolved-gated commitPending）会进入 bundle：`main.js` 从 2,014,843 → **2,045,365** 字节（H5 当前 HEAD fresh；无 hub 服务端/transport 代码）。`hub/dist/cli.mjs` fresh 约 101.4 KB（H4 本 checkout 实测 103,865 B；临时 worktree 可能因行尾/构建环境相差约 17B；fresh build 可运行/可 `--help`）。
 
 ---
 
@@ -174,6 +174,13 @@ H3 在 **同一 `vault.json`** 里新增可选字段：`entries{key → {key, re
 - **设备端 `PeerTransport.confirmCursor?(seq)`（可选）**：`runPeerSync` 在成功、`report.conflicts===0`、基线/state 已保存后 best-effort 调用，参数为本轮观察到的 `remote.rev`；失败只记日志、不影响本轮成功、不回滚基线、不自动循环重试（下一轮成功再审）。`HubPeerTransport.confirmCursor` 只在 `seq > lastConfirmedSeq` 时 POST `/cursor`；`commit` 成功时由服务端更新 cursor 并把 `lastConfirmedSeq` 记为响应 seq，随后 `confirmCursor(旧 observedSeq)` 本地短路不发请求。只读 0-op 同步因此会让 server device cursor 追平；有 ops 的 commit 已由 server 设 cursor；冲突/409/401/网络/delete-guard 不确认。`lastConfirmedSeq` 仅内存（H6 才接持久 cursor）；state 仍每次全量 head（不用 since=cursor），不要求本地 cursor 持久化。
 - **删除保护的 Hub 适配**：`SyncEngine.confirmDeletionBatch(id, hubTransport?)` 与 `keepDeletionBatch(id, hubTransport?)` 增加可选 transport 参数（hub peer 不在 `settings.peers`）。`confirmDeletionBatch` 用 `hubTransport.state()` 重读远端并校验 protocol/deviceId（失败 fail-safe 保留批次），按既有重算/哈希核对/回收站/台账语义删除获批本地文件；`keepDeletionBatch` 保留本地文件、为仍被远端删除的路径排入 `pendingPush` 并标 `resolved:true`（经 H3 `commitPending` 复活 hub 条目并重置该 peer 基线）；若远端已不再是删除/已是同内容，不强行覆盖，交下一轮正常规划。缺少 transport 或身份不符时 fail-closed 保留批次。
 - **并发/离线口径**：A/B/C 三个真实引擎多设备用例覆盖：不同文件并发提交都成功；离线设备保留本地编辑，回归后与 A/C 变更三方合并、拉取他人文件并提交合并结果；双删收敛；同文件不同段落 409 stale→下一轮 clean merge、同一行进冲突、resolve local/remote/merge 收敛（H3 已验）；add-add/delete-modify 不覆盖；删除保护超阈值→`delete-guard` remote batch→confirm/keep 两条路径。**本轮不实现 tombstone 清理/floor>0/强制全量对齐（H7）**，`tombstoneFloor` 仍 0；不做 WS/自动调度/UI（H6）、不做 H5 完整 bz-bill/reader 数据矩阵。
+
+### H5：bz-bill / bz-reader 记录级数据经 Hub 同步
+
+- Hub head 中逻辑 key 为 `d\\0<collection>\\0<recordId>` 的记录（meta 类型 `k:'d'`）经 `HubPeerTransport.putData/getData` 与 `SyncEngine.syncData` 同步，和普通文件同样加密、校验、提交、走 dataDeleted 墓碑；不把记录计入 `Manifest.files`。
+- **空设备集合发现（H5 新增）**：设备本地还没有 bz-bill/reader 数据文件时，`syncData` 从 hub head 的 data 记录集合建一个 adapter 规则的空 `DataRecordSet`（账单：`bz-bill:` 的 `rules/categories/accounts/budgets/batches/changes`、`txns/YYYY-MM.jsonl`、`dropped/*.jsonl`；reader：`bz-reader:books`，路径按各自插件配置的 dataRoot/dataDir 解析），拉取记录后由 `adapter.write` 写回本地文件并 rescan，之后继续按记录 diff/合并。未知/非法 collection 不建集，安全跳过。
+- **合并/冲突**：复用既有 `mergeRecord`/`mergeReaderBook`/`resolveRecord` 与 `syncData` 语义，不改 record/planner/merge3；同一账单记录不同字段自动合并，同字段冲突进冲突中心，`resolveRecordConflict` 后提交；reader 书条目按记录合并、`notes.highlights` 按 id 并集；删除/墓碑与恢复由既有 engine 路径处理（H3/H4 已有记录冲突/删除测试）。
+- 已测：空设备从 hub 发现 bz-bill JSONL 并写盘、再新增记录 A 可拉回；空设备发现 bz-reader 书架并写回、两端各自新增 highlight 后合并保留；bz-bill 同一记录 A 改 amount、B 改 note 自动合并无冲突；H3 的 record field-conflict/delete-modify/pendingPush 冲突解决测试仍保留。**未声称**覆盖所有 bz-bill/reader 版本/全部 collection；H6/H7 UI/真机另轮。
 
 ### 错误与状态码
 
