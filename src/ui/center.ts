@@ -150,6 +150,7 @@ export class SyncCenterModal extends Modal {
         }, 'bz-sync-btn bz-sync-btn-ghost')
         testBtn.disabled = testing
       }
+      makeButton(right, t('center.editAddress'), () => new PeerAddressModal(this.host, peer).open(), 'bz-sync-btn bz-sync-btn-ghost')
       if (peer.hasServer) {
         const syncBtn = makeButton(right, syncing ? t('center.syncing') : t('center.syncNow'), () => {
           if (!syncing) void this.host.syncPeer(peer.id)
@@ -385,5 +386,137 @@ export class ConfirmModal extends Modal {
 
   override onClose(): void {
     this.contentEl.empty()
+  }
+}
+
+/** 设备行「修改地址」弹层：合法 host:port 保存后立即只测新地址；失败行内显示分类提示，成功后刷新行。 */
+export class PeerAddressModal extends Modal {
+  private host: SyncHost
+  private peerId: string
+  private peerName: string
+  private address: string
+  private statusEl: HTMLElement | null = null
+  private busy = false
+  private changed = false
+  private closed = false
+  private closeTimer: number | null = null
+  private onDone?: () => void
+
+  constructor(host: SyncHost, peer: { id: string; name: string; address: string }, onDone?: () => void) {
+    super(host.app)
+    this.host = host
+    this.peerId = peer.id
+    this.peerName = peer.name
+    this.address = peer.address
+    this.onDone = onDone
+  }
+
+  override onOpen(): void {
+    this.modalEl.addClass('bz-sync-modal')
+    this.render()
+  }
+
+  override onClose(): void {
+    this.closed = true
+    if (this.closeTimer !== null) {
+      window.clearTimeout(this.closeTimer)
+      this.closeTimer = null
+    }
+    this.contentEl.empty()
+    if (this.changed) {
+      this.changed = false
+      this.onDone?.()
+    }
+  }
+
+  private render(): void {
+    const t = this.host.t
+    const el = this.contentEl
+    el.empty()
+    el.createEl('h2', { text: t('center.editAddressTitle'), cls: 'bz-sync-title' })
+    el.createDiv({ text: this.peerName, cls: 'bz-sync-muted' })
+    el.createDiv({ text: t('center.editAddressDesc'), cls: 'bz-sync-muted bz-sync-note' })
+
+    new Setting(el)
+      .setName(t('pair.address'))
+      .addText((text) => {
+        text.setPlaceholder('192.168.1.5:8747')
+        text.setValue(this.address)
+        text.inputEl.addClass('bz-sync-mono')
+        text.inputEl.disabled = this.busy
+        text.onChange((value) => {
+          this.address = value
+        })
+        text.inputEl.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            void this.submit()
+          }
+        })
+      })
+
+    this.statusEl = el.createDiv({ cls: 'bz-sync-status' })
+    const footer = el.createDiv('bz-sync-footer')
+    const submit = makeButton(
+      footer,
+      this.busy ? t('center.testing') : t('center.saveAndTest'),
+      () => void this.submit(),
+      'bz-sync-btn bz-sync-btn-primary',
+    )
+    submit.disabled = this.busy
+    makeButton(footer, t('resolver.cancel'), () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
+  }
+
+  private setStatus(text: string, kind: 'error' | 'ok' | 'muted' = 'muted'): void {
+    if (!this.statusEl) return
+    this.statusEl.setText(text)
+    this.statusEl.toggleClass('bz-sync-error', kind === 'error')
+    this.statusEl.toggleClass('bz-sync-ok', kind === 'ok')
+  }
+
+  private async submit(): Promise<void> {
+    const t = this.host.t
+    if (this.busy) return
+    const raw = this.address.trim()
+    if (!raw) {
+      this.setStatus(t('pair.needAddress'), 'error')
+      return
+    }
+    const address = normalizeAddress(raw)
+    if (!address) {
+      this.setStatus(diagnosisText(t, 'address-invalid'), 'error')
+      return
+    }
+    this.address = address
+    this.busy = true
+    this.changed = true
+    this.render()
+    this.setStatus(t('center.testing'), 'muted')
+    try {
+      const result = await this.host.changePeerAddress(this.peerId, address)
+      if (this.closed) return
+      if (result.ok) {
+        this.setStatus(
+          t('center.testOk', {
+            name: result.deviceName || this.peerName,
+            platform: platformLabel(t, result.platform),
+          }),
+          'ok',
+        )
+        this.closeTimer = window.setTimeout(() => {
+          this.closeTimer = null
+          this.close()
+        }, 900)
+      } else {
+        this.busy = false
+        this.render()
+        this.setStatus(t('center.testFailed', { e: diagnosisText(t, result.code) }), 'error')
+      }
+    } catch {
+      if (this.closed) return
+      this.busy = false
+      this.render()
+      this.setStatus(t('center.testFailed', { e: diagnosisText(t, 'unknown') }), 'error')
+    }
   }
 }

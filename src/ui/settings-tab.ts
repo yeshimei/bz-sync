@@ -5,7 +5,7 @@ import { hasWebCrypto } from '../core/crypto'
 import { peerConnectionState } from '../core/diagnosis'
 import { hostOfAddress, isPrivateLanIPv4 } from '../platform/lan-address'
 import { addressReasonText, diagnosisText, formatLanAddress, formatRelative, makeButton, makeCard, peerStateText } from './common'
-import { ConfirmModal, PairModal } from './center'
+import { ConfirmModal, PairModal, PeerAddressModal } from './center'
 import { TrashModal } from './trash'
 import type { SyncHost } from './host'
 
@@ -223,6 +223,9 @@ export class SyncSettingTab extends PluginSettingTab {
         }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
         testBtn.disabled = testing
       }
+      makeButton(actions, t('center.editAddress'), () => {
+        new PeerAddressModal(this.host, peer, () => this.display()).open()
+      }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
       if (peer.hasServer) {
         makeButton(actions, t('settings.peers.sync'), () => void this.host.syncPeer(peer.id), 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
       } else {
