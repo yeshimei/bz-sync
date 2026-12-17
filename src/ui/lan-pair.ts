@@ -39,6 +39,8 @@ export function lanPairErrorText(t: T, error: unknown): string {
       return t('lanPair.error.wrongCode')
     case 'pair-code-required':
       return t('lanPair.error.codeRequired')
+    case 'pair-server-unverified':
+      return t('lanPair.error.serverUnverified')
     case 'too-many-attempts':
       return t('lanPair.error.rateLimited')
     default:
@@ -82,6 +84,7 @@ export class LanPairModal extends Modal {
     const resolve = this.resolveCode
     this.resolveCode = null
     this.awaitingCode = false
+    this.codeInput = ''
     resolve?.('')
     this.contentEl.empty()
   }
@@ -104,11 +107,13 @@ export class LanPairModal extends Modal {
       this.render()
       return
     }
+    const code = this.codeInput
+    this.codeInput = ''
     const resolve = this.resolveCode
     this.resolveCode = null
     this.awaitingCode = false
     this.codeError = ''
-    resolve?.(this.codeInput)
+    resolve?.(code)
     this.render()
   }
 
@@ -125,6 +130,7 @@ export class LanPairModal extends Modal {
         },
       })
       this.finished = true
+      this.codeInput = ''
       if (!this.closed) this.close()
       // 配对成功后立即刷新来源页设备区（设置页/中心）；弹层已先关闭，不重建/重开配对弹层
       try {
@@ -136,6 +142,7 @@ export class LanPairModal extends Modal {
       if (this.closed) return
       this.finished = true
       this.awaitingCode = false
+      this.codeInput = ''
       this.error = lanPairErrorText(t, error)
       this.status = 'error'
       this.render()
