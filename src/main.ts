@@ -337,7 +337,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   async rescan(): Promise<void> {
-    await this.engine.scanAll()
+    await this.engine.rescan()
     this.notify(this.t('toast.rescanDone'))
     this.updateStatus()
   }

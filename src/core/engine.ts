@@ -172,7 +172,7 @@ export class SyncEngine {
     await this.deletionBatches.load()
     await this.conflicts.load()
     await this.versions.load()
-    await this.scanAll()
+    await this.scanAll({ recover: true })
     await this.gcBlobs()
     this.startInterval()
   }
@@ -207,6 +207,7 @@ export class SyncEngine {
 
   dispose(): void {
     this.disposed = true
+    this.localWrite.dispose()
     this.retryQueue.clear()
     for (const state of this.retries.values()) this.clearRetryTimer(state)
     if (this.refreshTimer) window.clearTimeout(this.refreshTimer)
@@ -260,9 +261,28 @@ export class SyncEngine {
 
   // ───────────────────────────── 扫描 ─────────────────────────────
 
-  async scanAll(): Promise<void> {
-    // 启动/扫描前先恢复遗留备份（目标缺失时还原旧文件，避免扫描把它记成删除并传播）
-    await recoverAtomicBackups(this.deps.port)
+  /**
+   * 重新扫描（受本机写互斥保护）：等待出站/本地写入结束后才扫描并恢复遗留备份；
+   * 与在飞原子写/同步串行，不让恢复循环删掉正在替换的 temp/backup。
+   */
+  async rescan(): Promise<void> {
+    if (this.disposed) return
+    const acquired = await this.localWrite.enterOutbound()
+    if (!acquired) return
+    try {
+      if (this.disposed) return
+      await this.scanAll({ recover: true })
+    } finally {
+      this.localWrite.leave('outbound')
+    }
+  }
+
+  /**
+   * 扫描本机文件。默认不执行崩溃恢复清理；只有 init（尚无并发写）、syncPeer（已持本机写权）与
+   * 受 gate 保护的 rescan 才传 recover:true，避免通用扫描并发删掉在飞原子写的 temp/backup。
+   */
+  async scanAll(options: { recover?: boolean } = {}): Promise<void> {
+    if (options.recover) await recoverAtomicBackups(this.deps.port)
     await this.deletionBatches.load()
     await this.scanData()
     const settings = this.deps.settings()
@@ -473,51 +493,59 @@ export class SyncEngine {
   }
 
   private async flushRefresh(): Promise<void> {
-    const paths = [...this.pendingPaths]
-    this.pendingPaths.clear()
-    if (paths.length === 0) return
-    const settings = this.deps.settings()
-    let changed = false
-    let dataChanged = false
-    // 任一已知文件消失都走全量 scanAll：统一做改名配对与本机批量删除拦截，绝不逐条直接写墓碑
-    for (const path of paths) {
-      if (!path) continue
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
-      const st = await this.deps.port.stat(path)
-      if (!st && this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
-        await this.scanAll()
-        this.deps.onStatus()
-        this.scheduleSync()
-        return
-      }
-    }
-    for (const path of paths) {
-      if (!path) continue
-      if (this.dataPaths.has(path)) dataChanged = true
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
-      const st = await this.deps.port.stat(path)
-      if (!st) {
-        if (this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
-          setLocalFile(this.deps.state, path, null)
-          changed = true
+    if (this.disposed) return
+    const acquired = await this.localWrite.enterOutbound()
+    if (!acquired) return
+    try {
+      if (this.disposed) return
+      const paths = [...this.pendingPaths]
+      this.pendingPaths.clear()
+      if (paths.length === 0) return
+      const settings = this.deps.settings()
+      let changed = false
+      let dataChanged = false
+      // 任一已知文件消失都走全量 scanAll：统一做改名配对与本机批量删除拦截，绝不逐条直接写墓碑
+      for (const path of paths) {
+        if (!path) continue
+        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+        const st = await this.deps.port.stat(path)
+        if (!st && this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
+          await this.scanAll()
+          this.deps.onStatus()
+          this.scheduleSync()
+          return
         }
-        continue
       }
-      try {
-        const bytes = await this.deps.port.read(path)
-        setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: st.mtime })
-        await this.rememberText(path, bytes)
-        changed = true
-      } catch {
-        /* 文件又没了 */
+      for (const path of paths) {
+        if (!path) continue
+        if (this.dataPaths.has(path)) dataChanged = true
+        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+        const st = await this.deps.port.stat(path)
+        if (!st) {
+          if (this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
+            setLocalFile(this.deps.state, path, null)
+            changed = true
+          }
+          continue
+        }
+        try {
+          const bytes = await this.deps.port.read(path)
+          setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: st.mtime })
+          await this.rememberText(path, bytes)
+          changed = true
+        } catch {
+          /* 文件又没了 */
+        }
       }
+      if (dataChanged) {
+        await this.scanData()
+      }
+      if (changed) await this.deps.saveState()
+      this.deps.onStatus()
+      this.scheduleSync()
+    } finally {
+      this.localWrite.leave('outbound')
     }
-    if (dataChanged) {
-      await this.scanData()
-    }
-    if (changed) await this.deps.saveState()
-    this.deps.onStatus()
-    this.scheduleSync()
   }
 
   scheduleSync(delay = 1600): void {
@@ -822,10 +850,14 @@ export class SyncEngine {
     this.deps.onStatus()
     let holdingLocalWrite = false
     try {
-      // 本机写互斥：与入站写请求串行（入站遇此忙返回 busy）；整轮同步/候补/回退/异常都由 finally 释放
-      await this.localWrite.enterOutbound()
+      // 本机写互斥：与入站写请求、受保护 rescan、本地 UI 写串行；排队期间 dispose 则退出不开始同步
+      const acquired = await this.localWrite.enterOutbound()
+      if (!acquired || this.disposed) {
+        report.error = 'disposed'
+        return report
+      }
       holdingLocalWrite = true
-      await this.scanAll()
+      await this.scanAll({ recover: true })
       // F3a：进入候选循环时快照加密开关并贯穿预检/同步/客户端工厂；在飞切换设置不能改变本轮传输安全口径
       const encryption = settings.encryption
       const allCandidates = peerAddressCandidates(peer)
@@ -925,6 +957,8 @@ export class SyncEngine {
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
     }
+    // dispose 时排队者被唤醒退出：不再调度重试/写回旧结果
+    if (this.disposed) return report
     // 在飞期间用户改了设置/重新配对：旧结果仍写 S1 诊断，但不得用旧 epoch 的失败/成功去重建或停止新的重试状态
     if (this.settingsEpoch === epoch) {
       if (report.ok || report.error === 'delete-guard') {
@@ -1745,11 +1779,23 @@ export class SyncEngine {
 
   // ───────────────────────────── 冲突解决 ─────────────────────────────
 
+  private async runLocalWrite<T>(work: () => Promise<T>): Promise<T> {
+    if (this.disposed) throw new Error('disposed')
+    const acquired = await this.localWrite.enterOutbound()
+    if (!acquired || this.disposed) throw new Error('disposed')
+    try {
+      return await work()
+    } finally {
+      this.localWrite.leave('outbound')
+    }
+  }
+
   async resolveFileConflict(
     id: string,
     choice: 'local' | 'remote' | 'merge',
     merged?: Uint8Array,
   ): Promise<void> {
+    return this.runLocalWrite(async () => {
     const item = this.conflicts.find(id)
     if (!item || item.kind !== 'file') return
     const localBytes = await this.readIfExists(item.path)
@@ -1785,6 +1831,7 @@ export class SyncEngine {
     })
     this.deps.onStatus()
     void this.syncPeer(item.peerId, false)
+    })
   }
 
   async resolveRecordConflict(
@@ -1792,6 +1839,7 @@ export class SyncEngine {
     choices: Record<string, 'local' | 'remote'>,
     side?: 'local' | 'remote',
   ): Promise<void> {
+    return this.runLocalWrite(async () => {
     const item = this.conflicts.find(id)
     if (!item || item.kind !== 'record' || !item.recordId) return
     const baseBytes = await this.conflicts.content(id, 'base')
@@ -1874,6 +1922,7 @@ export class SyncEngine {
     }
     this.deps.onStatus()
     void this.syncPeer(item.peerId, false)
+    })
   }
 
   async ignoreConflict(id: string): Promise<void> {
@@ -1892,6 +1941,7 @@ export class SyncEngine {
    * - 本机批次：不传播删除；把缺失路径从本地清单/各 peer 基线移除并安排从对端拉回（若对端有）；批次关闭。
    */
   async keepDeletionBatch(id: string): Promise<boolean> {
+    return this.runLocalWrite(async () => {
     await this.deletionBatches.load()
     const batch = this.deletionBatches.find(id)
     if (!batch) return false
@@ -1925,6 +1975,7 @@ export class SyncEngine {
     await this.deps.saveState()
     this.deps.onStatus()
     return true
+    })
   }
 
   /**
@@ -1933,6 +1984,7 @@ export class SyncEngine {
    * - 本机批次：对仍缺的路径建立墓碑（删除并同步），已恢复的跳过。
    */
   async confirmDeletionBatch(id: string): Promise<boolean> {
+    return this.runLocalWrite(async () => {
     await this.deletionBatches.load()
     const batch = this.deletionBatches.find(id)
     if (!batch) return false
@@ -2000,9 +2052,11 @@ export class SyncEngine {
     await this.deps.saveState()
     this.deps.onStatus()
     return true
+    })
   }
 
   async undoEntry(id: string): Promise<boolean> {
+    return this.runLocalWrite(async () => {
     const entry = await this.undo.get(id)
     if (!entry) return false
     const before = this.undo.beforeBytes(entry)
@@ -2020,6 +2074,7 @@ export class SyncEngine {
     this.deps.onStatus()
     void this.syncAll(false)
     return true
+    })
   }
 
   // ───────────────────────────── 服务端入口 ─────────────────────────────
@@ -2031,6 +2086,7 @@ export class SyncEngine {
 
   /** 从历史版本恢复：先给当前内容留一份快照，再写回，下一次同步会当成普通本地修改推出去。 */
   async restoreVersion(path: string, hash: string): Promise<void> {
+    return this.runLocalWrite(async () => {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
@@ -2064,6 +2120,7 @@ export class SyncEngine {
     setLocalFile(this.deps.state, clean, { hash, size: bytes.length, mtime: Date.now() })
     this.noteChange('modify', clean)
     await this.deps.saveState()
+    })
   }
 
   private async runInboundWrite<T>(work: () => Promise<T>): Promise<T> {
@@ -2197,6 +2254,7 @@ export class SyncEngine {
   }
 
   async restoreTrash(name: string): Promise<string | null> {
+    return this.runLocalWrite(async () => {
     const bytes = await this.deps.store.readBinary(name)
     if (!bytes) return null
     const rest = name.slice('trash/'.length)
@@ -2226,6 +2284,7 @@ export class SyncEngine {
     })
     this.deps.onStatus()
     return path
+    })
   }
 
   async clearTrash(): Promise<number> {
