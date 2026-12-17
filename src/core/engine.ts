@@ -42,6 +42,8 @@ import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
 import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../platform/client'
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerConnection } from '../platform/diagnose'
+import { DownloadResumeStore } from '../platform/download-resume'
+import { atomicWriteFile } from '../platform/atomic-file'
 
 /** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
 export interface EngineClock {
@@ -70,6 +72,7 @@ export interface EngineDeps {
     encryption: boolean
     timeoutMs: number
     reconnect: false
+    downloadSessions?: DownloadResumeStore
   }) => PeerTransport
   isMobile: boolean
   platform: 'desktop' | 'mobile'
@@ -134,6 +137,7 @@ export class SyncEngine {
   private drainingRetries = false
   private pendingForegroundSync = false
   private settingsEpoch = 0
+  private readonly downloadStores = new Map<string, DownloadResumeStore>()
 
   constructor(deps: EngineDeps) {
     this.deps = deps
@@ -189,6 +193,7 @@ export class SyncEngine {
     if (this.refreshTimer) window.clearTimeout(this.refreshTimer)
     if (this.syncTimer) window.clearTimeout(this.syncTimer)
     if (this.intervalTimer) window.clearInterval(this.intervalTimer)
+    this.downloadStores.clear()
   }
 
   status(): EngineStatus {
@@ -935,6 +940,16 @@ export class SyncEngine {
     }
   }
 
+  /** 同 peer 各轮/各传输共享下载断点缓存；换版本或完成/失败由客户端清，TTL 10min。 */
+  private downloadStoreFor(peerId: string): DownloadResumeStore {
+    let store = this.downloadStores.get(peerId)
+    if (!store) {
+      store = new DownloadResumeStore()
+      this.downloadStores.set(peerId, store)
+    }
+    return store
+  }
+
   /** 按 peer 配置选择传输：WS 失败时由调用方回退 HTTP。 */
   private makePeerClient(
     peer: PeerConfig,
@@ -950,6 +965,7 @@ export class SyncEngine {
       platform: this.deps.platform,
       encryption,
       timeoutMs: transport === 'ws' ? 20_000 : 30_000,
+      downloadSessions: this.downloadStoreFor(peer.id),
     }
     if (transport === 'ws') {
       if (!this.deps.createWsClient) throw new Error('ws-unavailable')
@@ -1019,7 +1035,7 @@ export class SyncEngine {
         const bytes = await client.download(item.path, item.remoteHash)
         const current = await this.deps.port.read(item.path).catch(() => null)
         await this.snapshotFile(item.path, current, 'pull')
-        await this.deps.port.write(item.path, bytes)
+        await atomicWriteFile(this.deps.port, item.path, bytes)
         await this.snapshotFile(item.path, bytes, 'pull')
         setLocalFile(state, item.path, { hash: item.remoteHash, size: bytes.length, mtime: Date.now() })
         await this.rememberText(item.path, bytes)
@@ -1085,7 +1101,7 @@ export class SyncEngine {
       const out = utf8Encode(result.text)
       await this.undo.push({ path: item.path, label: 'auto-merge', before: localBytes, after: out })
       await this.snapshotFile(item.path, localBytes, 'merge')
-      await this.deps.port.write(item.path, out)
+      await atomicWriteFile(this.deps.port, item.path, out)
       await this.snapshotFile(item.path, out, 'merge')
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
       await this.rememberText(item.path, out)
@@ -1516,7 +1532,7 @@ export class SyncEngine {
     }
     if (out) {
       await this.undo.push({ path: item.path, label: 'resolve', before, after: out })
-      await this.deps.port.write(item.path, out)
+      await atomicWriteFile(this.deps.port, item.path, out)
       setLocalFile(this.deps.state, item.path, { hash: sha256(out), size: out.length, mtime: Date.now() })
     } else {
       await this.undo.push({ path: item.path, label: 'resolve', before })
@@ -1637,7 +1653,7 @@ export class SyncEngine {
     const entry = await this.undo.get(id)
     if (!entry) return false
     const before = this.undo.beforeBytes(entry)
-    await this.deps.port.write(entry.path, before)
+    await atomicWriteFile(this.deps.port, entry.path, before)
     setLocalFile(this.deps.state, entry.path, {
       hash: sha256(before),
       size: before.length,
@@ -1682,7 +1698,7 @@ export class SyncEngine {
         source: 'snapshot',
       })
     }
-    await this.deps.port.write(clean, bytes)
+    await atomicWriteFile(this.deps.port, clean, bytes)
     await this.blobs.put(hash, bytes)
     await this.versions.record({
       path: clean,
@@ -1716,7 +1732,7 @@ export class SyncEngine {
         source: 'pull',
       })
     }
-    await this.deps.port.write(clean, bytes)
+    await atomicWriteFile(this.deps.port, clean, bytes)
     const hash = sha256(bytes)
     await this.blobs.put(hash, bytes)
     await this.versions.record({
@@ -1812,7 +1828,7 @@ export class SyncEngine {
     const path = normalizeVaultPath(rest.slice(slash + 1))
     if (!path) return null
     await this.deps.port.mkdir(parentDir(path))
-    await this.deps.port.write(path, bytes)
+    await atomicWriteFile(this.deps.port, path, bytes)
     setLocalFile(this.deps.state, path, { hash: sha256(bytes), size: bytes.length, mtime: Date.now() })
     await this.rememberText(path, bytes)
     for (const peer of this.deps.settings().peers) {

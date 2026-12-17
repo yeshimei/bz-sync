@@ -5,13 +5,15 @@ import { SyncEngine, type EngineClock, type EngineDeps } from '../src/core/engin
 import { ManualClock } from './helpers/manual-clock'
 import { defaultSettings } from '../src/core/settings'
 import { emptyState } from '../src/core/state'
-import type { Settings, SyncState } from '../src/core/types'
+import type { Manifest, Settings, SyncState } from '../src/core/types'
 import { MemoryPort } from './helpers/memory-port'
 import { PluginStore } from '../src/platform/storage'
 import { keyIdOf, startSyncServer, type SyncServer } from '../src/platform/server'
-import type { HttpFn, PeerTransport } from '../src/platform/client'
+import { BasePeerClient, type BaseClientOptions, type HttpFn, type PeerTransport } from '../src/platform/client'
 import { SyncHttpError } from '../src/platform/client'
 import { sha256 } from '../src/core/hash'
+import { toBase64 } from '../src/core/bytes'
+import { tempFilePathFor } from '../src/platform/atomic-file'
 
 const httpFn: HttpFn = async (req) => {
   const res = await fetch(req.url, { method: 'POST', headers: req.headers, body: req.body })
@@ -34,10 +36,11 @@ class Node {
       isForeground?: () => boolean
       createWsClient?: EngineDeps['createWsClient']
       http?: HttpFn
+      port?: MemoryPort
     } = {},
   ) {
     this.id = id
-    this.port = new MemoryPort(seed)
+    this.port = opts.port ?? new MemoryPort(seed)
     this.state = emptyState(id)
     this.settings = defaultSettings(id)
     this.settings.deviceName = id
@@ -1047,6 +1050,209 @@ describe('peer address self-healing', () => {
       expect(w.engine.status().peers.find((item) => item.peer.id === 'device-a')?.retry).toMatchObject({ stopped: true })
       expect(hosts.length).toBeGreaterThan(0)
       expect(hosts.every((host) => host === `127.0.0.1:${port}`)).toBe(true)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+})
+
+class RecordingPort extends MemoryPort {
+  events: string[] = []
+
+  override async write(path: string, data: Uint8Array): Promise<void> {
+    this.events.push(`write:${path}`)
+    await super.write(path, data)
+  }
+
+  override async rename(from: string, to: string): Promise<void> {
+    this.events.push(`rename:${from}->${to}`)
+    await super.rename(from, to)
+  }
+
+  override async remove(path: string): Promise<void> {
+    this.events.push(`remove:${path}`)
+    await super.remove(path)
+  }
+}
+
+class FakeRemote {
+  files = new Map<string, Uint8Array>()
+  manifestHashOverride = new Map<string, string>()
+  offsets: number[] = []
+  failOffset: number | null = null
+  failedOnce = false
+
+  manifest(): Manifest {
+    const files: Manifest['files'] = {}
+    for (const [path, bytes] of this.files) {
+      files[path] = {
+        hash: this.manifestHashOverride.get(path) ?? sha256(bytes),
+        size: bytes.length,
+        mtime: 1,
+      }
+    }
+    return {
+      protocol: 1,
+      deviceId: 'device-a',
+      deviceName: 'A',
+      platform: 'desktop',
+      hasServer: true,
+      rev: 1,
+      files,
+      data: {},
+      dataDeleted: {},
+    }
+  }
+}
+
+class FakeRemoteClient extends BasePeerClient<BaseClientOptions> {
+  private readonly remote: FakeRemote
+
+  constructor(opts: BaseClientOptions, remote: FakeRemote) {
+    super(opts)
+    this.remote = remote
+  }
+
+  protected async call<T>(payload: Record<string, unknown>): Promise<T> {
+    const op = String(payload.op)
+    if (op === 'lock' || op === 'unlock' || op === 'commit' || op === 'data-put' || op === 'ping') {
+      return { ok: true } as T
+    }
+    if (op === 'state') return { ok: true, manifest: this.remote.manifest() } as T
+    if (op === 'data-get') return { ok: true, records: {} } as T
+    if (op === 'file-get') {
+      const path = String(payload.path)
+      const offset = Number(payload.offset) || 0
+      this.remote.offsets.push(offset)
+      if (this.remote.failOffset === offset && !this.remote.failedOnce) {
+        this.remote.failedOnce = true
+        throw new SyncHttpError('http-502', 502)
+      }
+      const bytes = this.remote.files.get(path)
+      if (!bytes) throw new SyncHttpError('http-404', 404)
+      return {
+        ok: true,
+        data: toBase64(bytes.subarray(offset, Math.min(bytes.length, offset + 4))),
+        total: bytes.length,
+        hash: sha256(bytes),
+      } as T
+    }
+    throw new SyncHttpError('unknown-op')
+  }
+
+  close(): void {}
+}
+
+describe('S4 transfer resume and atomic writes', () => {
+  it('download resumes from received offset on the next sync round and writes via same-directory temp rename', async () => {
+    const remote = new FakeRemote()
+    const bytes = new TextEncoder().encode('0123456789ab')
+    remote.files.set('notes/remote.md', bytes)
+    remote.failOffset = 4
+    const port = new RecordingPort()
+    const clock = new ManualClock()
+    const w = new Node('device-b', {}, {
+      port,
+      clock,
+      createWsClient: (opts) => new FakeRemoteClient(opts, remote),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const first = await w.engine.syncPeer('device-a', true)
+      expect(first.ok).toBe(false)
+      expect(first.error).toBe('http-502')
+      expect(remote.offsets).toEqual([0, 4])
+      expect(port.files.has('notes/remote.md')).toBe(false)
+
+      remote.offsets = []
+      remote.failOffset = null
+      port.events = []
+      const second = await w.engine.syncPeer('device-a', true)
+      expect(second.ok).toBe(true)
+      expect(remote.offsets[0]).toBe(4)
+      expect(w.port.text('notes/remote.md')).toBe('0123456789ab')
+      expect(sha256(await w.port.read('notes/remote.md'))).toBe(sha256(bytes))
+      const tempWrite = port.events.find((event) => /^write:notes\/\.remote\.md\..*\.bz-sync-tmp$/.test(event))
+      expect(tempWrite).toBeDefined()
+      const tempName = tempWrite!.slice('write:'.length)
+      expect(port.events).toContain(`rename:${tempName}->notes/remote.md`)
+      expect([...port.files.keys()].some((path) => path.endsWith('.bz-sync-tmp'))).toBe(false)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('download hash mismatch does not overwrite the existing file or leave temp files', async () => {
+    const remote = new FakeRemote()
+    const newBytes = new TextEncoder().encode('NEW-REMOTE-CONTENT')
+    remote.files.set('notes/keep.md', newBytes)
+    remote.manifestHashOverride.set('notes/keep.md', 'f'.repeat(64))
+    const port = new RecordingPort({ 'notes/keep.md': 'OLD-LOCAL-CONTENT' })
+    const clock = new ManualClock()
+    const w = new Node('device-b', {}, {
+      port,
+      clock,
+      createWsClient: (opts) => new FakeRemoteClient(opts, remote),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      w.state.peers['device-a'] = {
+        name: 'A',
+        files: { 'notes/keep.md': sha256(new TextEncoder().encode('OLD-LOCAL-CONTENT')) },
+        data: {},
+        dataDeleted: {},
+      }
+      port.events = []
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('hash-mismatch')
+      expect(port.text('notes/keep.md')).toBe('OLD-LOCAL-CONTENT')
+      expect(port.events.some((event) => event.includes('notes/keep.md') || event.includes('.keep.md.'))).toBe(false)
+      expect([...port.files.keys()].some((path) => path.endsWith('.bz-sync-tmp'))).toBe(false)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('scanAll ignores atomic temp files and applyIncomingFile writes via same-directory temp rename', async () => {
+    const port = new RecordingPort({ 'notes/a.md': 'old' })
+    const clock = new ManualClock()
+    const w = new Node('device-b', {}, { port, clock })
+    try {
+      await w.init()
+      const temp = tempFilePathFor('notes/ghost.md', 'scan')
+      await port.write(temp, new TextEncoder().encode('temp'))
+      await w.engine.scanAll()
+      expect(w.state.files[temp]).toBeUndefined()
+      expect(w.engine.manifest().files[temp]).toBeUndefined()
+      await port.remove(temp)
+
+      port.events = []
+      await w.engine.applyIncomingFile('notes/a.md', new TextEncoder().encode('incoming'))
+      expect(port.text('notes/a.md')).toBe('incoming')
+      const atomicEvents = port.events.filter((event) => event.includes('notes/.a.md.'))
+      expect(atomicEvents).toHaveLength(2)
+      expect(atomicEvents[0]).toMatch(/^write:notes\/\.a\.md\..*\.bz-sync-tmp$/)
+      expect(atomicEvents[1]).toMatch(/^rename:notes\/\.a\.md\..*\.bz-sync-tmp->notes\/a\.md$/)
+      expect([...port.files.keys()].some((path) => path.endsWith('.bz-sync-tmp'))).toBe(false)
     } finally {
       w.engine.dispose()
     }
