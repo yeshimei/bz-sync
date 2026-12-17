@@ -132,6 +132,8 @@ export class SyncEngine {
   private retries = new Map<string, RetryState>()
   private retryQueue = new Set<string>()
   private drainingRetries = false
+  private pendingForegroundSync = false
+  private settingsEpoch = 0
 
   constructor(deps: EngineDeps) {
     this.deps = deps
@@ -479,8 +481,8 @@ export class SyncEngine {
     state.timer = this.clock.setTimeout(() => {
       state.timer = null
       state.nextAt = undefined
-      // 隐藏期间不发起同步；到点的退避不丢，恢复事件会用持久化的失败状态立刻重试
-      if (this.disposed || !this.foreground()) return
+      // 隐藏期间/全局自动同步关闭时不发起同步；到点的退避不丢，恢复事件会用持久化的失败状态立刻重试
+      if (this.disposed || !this.foreground() || !this.deps.settings().autoSync) return
       this.retryQueue.add(peerId)
       void this.drainRetryQueue()
     }, delay)
@@ -504,6 +506,7 @@ export class SyncEngine {
   private updateRetryAfterSync(peerId: string, ok: boolean, manual: boolean, code: DiagnosisCode): void {
     if (ok) {
       this.resetRetry(peerId)
+      this.deps.onStatus()
       return
     }
     const state = this.ensureRetry(peerId)
@@ -532,16 +535,25 @@ export class SyncEngine {
   }
 
   async drainRetryQueue(): Promise<void> {
+    const settings = this.deps.settings()
+    if (!settings.autoSync) {
+      this.clearRetryTriggers()
+      return
+    }
     if (this.drainingRetries || this.syncingAll || this.disposed) return
     if (!this.foreground()) return
     this.drainingRetries = true
     try {
-      while (this.retryQueue.size > 0 && !this.disposed && this.foreground()) {
+      while (this.retryQueue.size > 0 && !this.disposed && this.foreground() && this.deps.settings().autoSync) {
         const next = this.retryQueue.values().next()
         if (next.done) break
         const peerId = next.value
         this.retryQueue.delete(peerId)
-        if (this.retries.get(peerId)?.stopped) continue
+        const state = this.retries.get(peerId)
+        if (state?.stopped) continue
+        // 已有下一次定时（多为在飞期间被恢复事件重新入队）或在飞时，不得越过退避立即重复执行
+        if (state && state.timer !== null) continue
+        if (this.syncingPeers.has(peerId)) continue
         const peer = this.deps.settings().peers.find((item) => item.id === peerId)
         if (!peer || !peer.autoSync || !this.shouldInitiate(peer)) continue
         await this.syncPeer(peerId, false)
@@ -551,12 +563,19 @@ export class SyncEngine {
     }
   }
 
-  /** visibilitychange 可见 / focus / online / 网卡变化后调用：立即重试此前失败的设备（跳过已停止的）。 */
+  /** visibilitychange 可见 / focus / online / 网卡变化后调用：立即重试此前失败的设备（跳过已停止/在飞的）。 */
   resumeRetries(): void {
     if (this.disposed || !this.foreground()) return
+    const settings = this.deps.settings()
+    if (!settings.autoSync) {
+      this.pendingForegroundSync = false
+      this.clearRetryTriggers()
+      return
+    }
     let queued = false
-    for (const peer of this.deps.settings().peers) {
+    for (const peer of settings.peers) {
       if (!peer.autoSync || !this.shouldInitiate(peer)) continue
+      if (this.syncingPeers.has(peer.id)) continue
       const state = this.retries.get(peer.id)
       if (state?.stopped) continue
       const failed = (state?.failures ?? 0) > 0 || peerConnectionState(peer) === 'failed'
@@ -565,7 +584,23 @@ export class SyncEngine {
       this.retryQueue.add(peer.id)
       queued = true
     }
-    if (queued) void this.drainRetryQueue()
+    if (queued) {
+      void this.drainRetryQueue().finally(() => this.flushPendingForegroundSync())
+    } else {
+      this.flushPendingForegroundSync()
+    }
+  }
+
+  /** 回前台补一次隐藏期间被吞掉的自动同步需求（健康 peer 也要同步；退避/停止/全局关闭仍受 S2 守卫）。 */
+  private flushPendingForegroundSync(): void {
+    if (!this.pendingForegroundSync || this.disposed || !this.foreground()) return
+    if (!this.deps.settings().autoSync) {
+      this.pendingForegroundSync = false
+      return
+    }
+    if (this.syncingAll) return
+    this.pendingForegroundSync = false
+    void this.syncAll(false)
   }
 
   /** 手动「测试连接」结果：不改失败计数；成功归零并解除停止，失败按分类决定是否停止。 */
@@ -588,6 +623,7 @@ export class SyncEngine {
 
   /** 用户设置 / 配对变化：清掉计数、停止标记与定时，让自动同步重新评估。 */
   settingsChanged(): void {
+    this.settingsEpoch += 1
     this.clearRetryTriggers()
     this.retries.clear()
   }
@@ -596,8 +632,13 @@ export class SyncEngine {
 
   async syncAll(manual: boolean): Promise<SyncReport[]> {
     if (this.syncingAll) return []
-    // 隐藏期间不发起自动同步（定时 tick、note 去抖、恢复事件都走这里或受前台守卫）
-    if (!manual && !this.foreground()) return []
+    // 隐藏期间不发起自动同步（定时 tick、note 去抖、恢复事件都走这里或受前台守卫）；
+    // 记住被吞掉的自动同步需求，回前台由 resumeRetries 补一次（健康 peer 也要同步）。
+    if (!manual && !this.foreground()) {
+      this.pendingForegroundSync = true
+      return []
+    }
+    this.pendingForegroundSync = false
     this.syncingAll = true
     if (manual) this.clearRetryTriggers()
     this.deps.onStatus()
@@ -650,6 +691,7 @@ export class SyncEngine {
       return report
     }
     if (manual) this.beginManualSync(peerId)
+    const epoch = this.settingsEpoch
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
     try {
@@ -727,11 +769,14 @@ export class SyncEngine {
       this.syncingPeers.delete(peerId)
       this.deps.onStatus()
     }
-    if (report.ok || report.error === 'delete-guard') {
-      // 到达对端后仅被本机删除保护拦下，连接本身是通的
-      this.updateRetryAfterSync(peerId, true, manual, 'ok')
-    } else if (report.error) {
-      this.updateRetryAfterSync(peerId, false, manual, classifyFailure(report.error))
+    // 在飞期间用户改了设置/重新配对：旧结果仍写 S1 诊断，但不得用旧 epoch 的失败/成功去重建或停止新的重试状态
+    if (this.settingsEpoch === epoch) {
+      if (report.ok || report.error === 'delete-guard') {
+        // 到达对端后仅被本机删除保护拦下，连接本身是通的
+        this.updateRetryAfterSync(peerId, true, manual, 'ok')
+      } else if (report.error) {
+        this.updateRetryAfterSync(peerId, false, manual, classifyFailure(report.error))
+      }
     }
     return report
   }

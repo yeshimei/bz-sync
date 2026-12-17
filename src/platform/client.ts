@@ -415,6 +415,17 @@ export class PeerClient extends BasePeerClient<ClientOptions> {
       }
       throw new SyncHttpError(code, 401)
     }
+    if (res.status === 429) {
+      // 429 的响应体是明文错误码；读不到也按限流不可恢复处理，不能丢成可重试的 http-429
+      let code = 'too-many-attempts'
+      try {
+        const parsed = JSON.parse(res.text) as { error?: unknown }
+        if (parsed.error === 'too-many-attempts') code = parsed.error
+      } catch {
+        /* 非 JSON 仍按限流 */
+      }
+      throw new SyncHttpError(code, 429)
+    }
     if (res.status !== 200) throw new SyncHttpError(`http-${res.status}`, res.status)
     const parsed = await openValue<{ ok: boolean; error?: string } & Record<string, unknown>>(res.text, key)
     if (!parsed.ok) throw new SyncHttpError(parsed.error || 'server-error')
