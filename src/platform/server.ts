@@ -179,7 +179,9 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
         const keyHeader = String(req.headers['x-bz-key'] || '')
         const peer = deps.findPeerByKey(keyHeader, deps.encryption)
         if (!peer) {
-          send(res, 401, JSON.stringify({ ok: false, error: 'unauthorized' }))
+          // 按相反的加密模式再匹配一次：命中只说明两端「加密传输」开关不一致，不进入业务、不回显 token
+          const mismatched = keyHeader !== '' && Boolean(deps.findPeerByKey(keyHeader, !deps.encryption))
+          send(res, 401, JSON.stringify({ ok: false, error: mismatched ? 'encryption-mismatch' : 'unauthorized' }))
           return
         }
         const key = deps.encryption ? keyFromToken(peer.token) : null

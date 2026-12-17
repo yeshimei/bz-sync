@@ -460,10 +460,14 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
           conn.socket.send(encodeWsFrame({ t: 'error', code: 'already-authed' }))
           return
         }
-        const peer = deps.findPeerByKey(String(frame.key || ''), deps.encryption)
+        const key = String(frame.key || '')
+        const peer = deps.findPeerByKey(key, deps.encryption)
         if (!peer) {
-          conn.socket.send(encodeWsFrame({ t: 'error', code: 'unauthorized' }))
-          conn.socket.close(4001, 'unauthorized')
+          // 与 HTTP 相同：另一种加密模式能匹配到 peer → 两端加密开关不一致，而不是令牌失效
+          const mismatched = key !== '' && Boolean(deps.findPeerByKey(key, !deps.encryption))
+          const code = mismatched ? 'encryption-mismatch' : 'unauthorized'
+          conn.socket.send(encodeWsFrame({ t: 'error', code }))
+          conn.socket.close(mismatched ? 4003 : 4001, code)
           return
         }
         if (frame.enc !== deps.encryption) {
