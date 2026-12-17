@@ -22,6 +22,7 @@ import {
   type HubVaultMeta,
 } from '../src/core/hub-protocol'
 import { startHubServer, type HubLoggerEntry, type HubServer, type HubServerOptions } from '../hub/src/server'
+import { applyHubCommit, COMMIT_MAX_RECORDS } from '../hub/src/commit'
 
 const ADMIN = 'H3-admin-token-0123456789-abcdefghijkl'
 const running: HubServer[] = []
@@ -403,7 +404,10 @@ describe('hub H3 head pagination', () => {
     const { vaultId, token } = await createVault(h)
     const vk = randomBytes(32)
     await initVault(h, token, vaultId, vk)
-    for (const q of ['?since=-1', '?since=abc', '?since=1.5', '?limit=0', '?limit=501', '?limit=abc', '?since=', '?limit=']) {
+    for (const q of [
+      '?since=-1', '?since=abc', '?since=1.5', '?limit=0', '?limit=501', '?limit=abc', '?since=', '?limit=',
+      '?since=1&since=0', '?since=0&since=0', '?limit=10&limit=20', '?limit=1&limit=1',
+    ]) {
       const res = await head(h, token, q)
       expect(res.status, q).toBe(400)
       expect(res.json.error.code).toBe('bad-request')
@@ -417,6 +421,51 @@ describe('hub H3 head pagination', () => {
     const a = after.json.devices.find((d: { deviceId: string }) => d.deviceId === 'owner')
     expect(a.cursor).toBe(b.cursor)
     expect(a.lastSeenAt).toBe(b.lastSeenAt)
+  })
+})
+
+describe('hub H3 review low-item fixes', () => {
+  it('rejects invalid maxCommitBodyBytes option values instead of letting NaN/Infinity bypass the commit body limit', async () => {
+    for (const bad of [NaN, Infinity, -Infinity, -1, 0, 1.5]) {
+      await expect(startHub({ maxCommitBodyBytes: bad }), `bad=${String(bad)}`).rejects.toThrow('bad-max-commit-body-bytes')
+    }
+  })
+
+  it('keeps the commit idempotency table at <=10000 records: adding the 10001st evicts the oldest and keeps the new record', async () => {
+    const h = await startHub()
+    const { vaultId, token } = await createVault(h)
+    const vk = randomBytes(32)
+    await initVault(h, token, vaultId, vk)
+    const base = structuredClone(h.hub.store.getVault(vaultId)!) as any
+    const oldestId = `cap-${'0'.repeat(20)}`
+    const newId = `cap-new-${'0'.repeat(17)}1`
+    base.commits = {}
+    for (let i = 0; i < COMMIT_MAX_RECORDS; i++) {
+      const id = `cap-${String(i).padStart(20, '0')}`
+      base.commits[id] = {
+        commitId: id,
+        deviceId: 'owner',
+        seq: 1,
+        applied: 0,
+        opsHash: 'a'.repeat(64),
+        at: h.clock.now() - 100_000 + i,
+      }
+    }
+    expect(Object.keys(base.commits)).toHaveLength(COMMIT_MAX_RECORDS)
+    const devices = base.devices as Record<string, { deviceId: string; tokenHash: string }>
+    const tokenHash = Object.values(devices).find((d) => d.deviceId === 'owner')!.tokenHash
+    const applied = await applyHubCommit(base, { commitId: newId, ops: [] }, {
+      now: h.clock.now(),
+      tokenHash,
+      statBlob: async () => null,
+    })
+    expect(applied).toEqual({ seq: 1, applied: 0 })
+    const ids = Object.keys(base.commits)
+    expect(ids.length).toBeLessThanOrEqual(COMMIT_MAX_RECORDS)
+    expect(ids).toHaveLength(COMMIT_MAX_RECORDS)
+    expect(base.commits[oldestId]).toBeUndefined()
+    expect(base.commits[newId]).toBeDefined()
+    expect(base.commits[`cap-${String(1).padStart(20, '0')}`]).toBeDefined()
   })
 })
 
@@ -634,6 +683,76 @@ describe('hub H3 commit validation and atomicity', () => {
       headers: { 'content-type': 'application/json' },
     })
     expect(enrollTooBig.status).toBe(413)
+  })
+
+  it('treats re-creating an existing _vaultmeta with expectRev=0 as 409 stale (concurrent bootstrap), not 400', async () => {
+    const h = await startHub()
+    const { vaultId, token } = await createVault(h)
+    const vk = randomBytes(32)
+    const { boot } = await initVault(h, token, vaultId, vk)
+    const before = await head(h, token)
+    expect(before.json.seq).toBe(1)
+    const vmEntry = before.json.entries.find((e: { key: string }) => e.key === HUB_VAULT_META_KEY)
+    // Same valid create op (expectRev=0, v=1) sent again — e.g. a concurrent bootstrap loser.
+    const res = await commit(h, token, [boot])
+    expect(res.status).toBe(409)
+    expect(res.json.ok).toBe(false)
+    expect(res.json.error.code).toBe('stale')
+    expect(res.json.conflicts?.[0]).toMatchObject({
+      key: HUB_VAULT_META_KEY,
+      rev: 1,
+      v: 1,
+      deleted: false,
+      blobId: vmEntry.blobId,
+    })
+    // Whole batch rejected; seq/head unchanged.
+    const after = await head(h, token)
+    expect(after.json.seq).toBe(1)
+    expect(after.json.entries).toHaveLength(1)
+    expect(after.json.entries[0]).toMatchObject({ key: HUB_VAULT_META_KEY, rev: 1, v: 1, blobId: vmEntry.blobId, metaC: vmEntry.metaC })
+    // A later real update to _vaultmeta (expectRev>0) is still 400 bad-request, not stale.
+    const update = await commit(h, token, [{ ...boot, expectRev: 1, v: 2 }])
+    expect(update.status).toBe(400)
+    expect(update.json.error.code).toBe('bad-request')
+  })
+
+  it('replays the first _vaultmeta commit by commitId before state rules: same id/ops → 200 seq1 applied1 after restart; different ops → 409 replay-mismatch', async () => {
+    const h = await startHub()
+    const { vaultId, token } = await createVault(h)
+    const vk = randomBytes(32)
+    const boot = await bootstrapOp(h, token, vk, vaultId)
+    const id = await newCommitId()
+    const first = await commit(h, token, [boot], id)
+    expect(first.status, first.text).toBe(200)
+    expect(first.json).toEqual({ ok: true, seq: 1, applied: 1 })
+
+    // Response lost: same commitId + same ops is a replay, not a state-rule violation (first _vaultmeta put).
+    const replay = await commit(h, token, [boot], id)
+    expect(replay.status, replay.text).toBe(200)
+    expect(replay.json).toEqual({ ok: true, seq: 1, applied: 1 })
+    let hd = await head(h, token)
+    expect(hd.json.seq).toBe(1)
+    expect(hd.json.entries).toHaveLength(1)
+
+    // Same commitId with different (structurally valid) ops → replay mismatch, before any state checks.
+    const mismatch = await commit(h, token, [], id)
+    expect(mismatch.status).toBe(409)
+    expect(mismatch.json.error.code).toBe('commit-replay-mismatch')
+    hd = await head(h, token)
+    expect(hd.json.seq).toBe(1)
+
+    // Restart: idempotency table is persisted; the first-commit replay still returns the original result.
+    await h.hub.close()
+    const h2 = await startHub({}, { dataDir: h.dataDir, clock: h.clock })
+    const replayAfterRestart = await commit(h2, token, [boot], id)
+    expect(replayAfterRestart.status, replayAfterRestart.text).toBe(200)
+    expect(replayAfterRestart.json).toEqual({ ok: true, seq: 1, applied: 1 })
+    const mismatchAfterRestart = await commit(h2, token, [], id)
+    expect(mismatchAfterRestart.status).toBe(409)
+    expect(mismatchAfterRestart.json.error.code).toBe('commit-replay-mismatch')
+    hd = await head(h2, token)
+    expect(hd.json.seq).toBe(1)
+    expect(hd.json.entries).toHaveLength(1)
   })
 })
 

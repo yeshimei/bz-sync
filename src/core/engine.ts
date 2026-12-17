@@ -1242,10 +1242,15 @@ export class SyncEngine {
         }
       }
 
-      // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判
+      // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判。
+      // H3 复核修复：conflict（含 delete-modify）的本地 tombstone 不能记为 agreed[path]=''，否则 commit payload
+      // 会带上删除并覆盖远端修改（LAN/hub 共用）。这里只影响 agreed/基线汇总，不改 plans/applyFilePlan/合并。
+      const conflictPaths = new Set(
+        plans.filter((item) => item.action === 'conflict').map((item) => item.path),
+      )
       for (const [path, meta] of Object.entries(this.deps.state.files)) {
         if (meta.deleted) {
-          if (base[path]) agreed[path] = ''
+          if (base[path] && !conflictPaths.has(path)) agreed[path] = ''
           continue
         }
         const remoteMeta = remote.files[path]

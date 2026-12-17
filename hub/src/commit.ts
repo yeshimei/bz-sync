@@ -140,15 +140,15 @@ function toConflict(entry: HeadEntry): HubStaleConflict {
   }
 }
 
-/** 24h 过期 + 10000 条容量上限（超出淘汰 at 最早的）。 */
-function pruneCommits(vault: VaultRecord, now: number): void {
+/** 24h 过期 + 10000 条容量上限（超出淘汰 at 最早的）。reserveForNew=true 时为即将追加的新记录预留 1 个位置。 */
+function pruneCommits(vault: VaultRecord, now: number, reserveForNew = false): void {
   const commits = vault.commits
   if (!commits) return
   for (const [id, record] of Object.entries(commits)) {
     if (now - record.at >= COMMIT_TTL_MS) delete commits[id]
   }
   const ids = Object.keys(commits)
-  const overflow = ids.length - COMMIT_MAX_RECORDS
+  const overflow = ids.length - (COMMIT_MAX_RECORDS - (reserveForNew ? 1 : 0))
   if (overflow > 0) {
     ids.sort((a, b) => commits[a]!.at - commits[b]!.at)
     for (const id of ids.slice(0, overflow)) delete commits[id]
@@ -169,7 +169,8 @@ export interface CommitApplied {
 
 /**
  * 全量预检 → 原子应用：
- * 序：commitId/ops 结构校验 → prune/幂等重放 → 设备/吊销 → key 存在性与 rev（unknown-key / stale）
+ * 序：commitId/ops 结构校验 → 设备鉴权/吊销 → prune/幂等重放（任何状态规则之前）
+ *     → `_vaultmeta`/首条/重复 key → key 存在性与 rev（unknown-key / stale）
  *     → blob 存在/ctSize、quota → 应用 seq/entries/refs/commits/device cursor。
  * 空 ops：无操作；seq 不变、applied=0；记录幂等表（同 commitId 重放返回相同结果），不改 head/refs/cursor。
  */
@@ -187,12 +188,31 @@ export async function applyHubCommit(
   if (!device) throw new HubCommitError(401, 'unauthorized')
   if (device.revokedAt !== undefined) throw new HubCommitError(401, 'device-revoked')
 
+  // 幂等重放必须在任何状态相关校验（_vaultmeta/首条/重复 key/stale/blob）之前：
+  // 首条创建 `_vaultmeta` 的 commit 成功后，seq 已是 1；原样重发必须返回首次结果，而不是被「_vaultmeta 只能首条创建」拒绝。
+  pruneCommits(vault, ctx.now)
+  const existing =
+    vault.commits && Object.hasOwn(vault.commits, commitId) ? vault.commits[commitId] : undefined
+  if (existing) {
+    if (existing.opsHash !== opsHash) {
+      throw new HubCommitError(409, 'commit-replay-mismatch', 'commitId was used with different ops')
+    }
+    return { seq: existing.seq, applied: existing.applied }
+  }
+
   // _vaultmeta：仅允许「vault 还没有任何 commit（seq=0）」的首条 commit 以 expectRev=0/v=1 创建；
   // 之后不允许更新/删除（H3 v1 不做库名变更）。首条非空 commit 必须包含它，避免留下永远无法 bootstrap 的库。
+  // 例外：已有 commit 且 `_vaultmeta` 已存在时，再来一条 expectRev=0/v=1 的合法创建尝试（并发 bootstrap 的
+  // 后到者）不是 bad-request，而是普通乐观锁 stale（在下面语义预检产生 409 stale + conflicts），整批不应用。
+  // 已有 commit 但缺失 `_vaultmeta`（仅旧/H1 兼容的异常状态）仍 400，因为此时创建出来的 rev 不会是 1，违反状态约束。
   const hasVaultMeta = ops.some((op) => op.key === HUB_VAULT_META_KEY)
+  const hasExistingVaultMeta = Boolean(vault.entries && Object.hasOwn(vault.entries, HUB_VAULT_META_KEY))
   for (const op of ops) {
     if (op.key !== HUB_VAULT_META_KEY) continue
-    if (op.op !== 'put' || vault.seq !== 0 || op.expectRev !== 0 || op.v !== 1) {
+    if (op.op !== 'put' || op.expectRev !== 0 || op.v !== 1) {
+      throw bad('_vaultmeta is only allowed as the first put with expectRev=0 and v=1')
+    }
+    if (vault.seq !== 0 && !hasExistingVaultMeta) {
       throw bad('_vaultmeta is only allowed as the first put with expectRev=0 and v=1')
     }
   }
@@ -207,19 +227,8 @@ export async function applyHubCommit(
     seenKeys.add(op.key)
   }
 
-  pruneCommits(vault, ctx.now)
-
-  // 幂等重放：同 commitId + 相同规范 ops → 返回首次 seq/applied；不同 ops → 409 commit-replay-mismatch。
-  const existing =
-    vault.commits && Object.hasOwn(vault.commits, commitId) ? vault.commits[commitId] : undefined
-  if (existing) {
-    if (existing.opsHash !== opsHash) {
-      throw new HubCommitError(409, 'commit-replay-mismatch', 'commitId was used with different ops')
-    }
-    return { seq: existing.seq, applied: existing.applied }
-  }
-
   if (ops.length === 0) {
+    pruneCommits(vault, ctx.now, true)
     const record: CommitRecord = {
       commitId,
       deviceId: device.deviceId,
@@ -314,6 +323,7 @@ export async function applyHubCommit(
   if (Object.keys(nextRefs).length > 0) vault.blobRefs = nextRefs
   else delete vault.blobRefs
 
+  pruneCommits(vault, ctx.now, true)
   vault.commits ??= {}
   vault.commits[commitId] = {
     commitId,

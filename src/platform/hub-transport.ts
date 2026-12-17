@@ -591,7 +591,9 @@ export class HubPeerTransport implements PeerTransport {
   }
 
   /**
-   * 把引擎的 commit payload 与 staged put/delete 合并为 ops → 一次 POST /commit（不重试、不自动重放）。
+   * 仅提交本次 engine payload 明确陈述的 files/data/dataDeleted → 一次 POST /commit（不重试、不自动重放）。
+   * staged 只是被 payload 列出的 key 的 blob/内容来源；未被 payload 引用的 staged（例如 flushPending 为冲突路径
+   * 预先 put/delete 的内容）一律不进入 ops，避免静默覆盖远端或删除远端修改。无论成功失败，结束后清空本轮 staged。
    * 空 ops 不发送请求（服务端也接受空 commit 为 no-op，但正常路径不发）。
    * 409 stale / 401 / 429 / 5xx / 网络 → SyncHttpError；成功后清 staged 并丢弃 head 缓存（下次 state 重取）。
    */
@@ -599,7 +601,9 @@ export class HubPeerTransport implements PeerTransport {
     try {
       const head = await this.ensureHead()
       const derived = await this.keys()
-      const candidates = new Map<string, Staged>(this.staged)
+      // payload 是唯一权威：candidates 只能由 files/data/dataDeleted 显式列出的 key 填充。
+      // 不能以 this.staged 为起点，否则 pendingPush 经 flushPending 留下的 staged put/del 会绕过 agreed 语义被提交。
+      const candidates = new Map<string, Staged>()
 
       for (const [path, newHash] of Object.entries(payload.files ?? {})) {
         const key = await this.fileKey(path)
@@ -723,16 +727,17 @@ export class HubPeerTransport implements PeerTransport {
       }
 
       if (ops.length === 0) {
-        this.staged.clear()
         return
       }
       // 新 commitId 每次调用随机；不跨同步复用；不做自动重试/重放（stale 由引擎下一轮重新 state/规划）。
       const res = await this.requestJson('POST', '/commit', { commitId: randomHex(16), ops })
       if (res.ok !== true || typeof res.seq !== 'number') throw new SyncHttpError('bad-response')
-      this.staged.clear()
       this.head = undefined
     } catch (error) {
       throw toSyncError(error)
+    } finally {
+      // 本轮结束（成功/失败/stale/not-staged/0 op）都清空 staged；未 agreed 的绝不跨轮传播，下一轮 lock 也会清。
+      this.staged.clear()
     }
   }
 
@@ -792,6 +797,8 @@ export class HubPeerTransport implements PeerTransport {
           ],
         })
         if (res.ok !== true) throw new SyncHttpError('bad-response')
+        // 创建成功路径也要立即可读：此前只在 state()/buildHead 里赋值，create-only 后 getter 为 undefined。
+        this._vaultMeta = meta
         this.head = undefined
         return { created: true, meta }
       } catch (error) {
@@ -818,4 +825,3 @@ export async function bootstrapHubVaultMeta(
   const result = await transport.bootstrapVaultMeta(input)
   return { transport, ...result }
 }
-

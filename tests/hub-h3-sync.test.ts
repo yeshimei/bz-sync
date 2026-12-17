@@ -9,6 +9,9 @@ import { SyncEngine } from '../src/core/engine'
 import { defaultSettings } from '../src/core/settings'
 import { emptyState } from '../src/core/state'
 import { hashRecord } from '../src/core/record'
+import { sha256 } from '../src/core/hash'
+import { hubEntryKey } from '../src/core/hub-crypto'
+import { hubFileLogicalKey, hubRecordLogicalKey } from '../src/core/hub-protocol'
 import { ManualClock } from './helpers/manual-clock'
 import { MemoryPort } from './helpers/memory-port'
 import { PluginStore } from '../src/platform/storage'
@@ -531,3 +534,350 @@ describe('H3 hub peer sync via engine seam', () => {
     expect(A.port.text('notes/r.md')).toBe('restart changed')
   })
 })
+
+describe('H3 review A/B regressions: payload authority, pendingPush, concurrent bootstrap', () => {
+  it('a flushed pendingPush that hits a remote conflict is NOT committed: head/seq stay, remote content stays, local conflict stays', async () => {
+    const setup = await setupSynced({ 'notes/x.md': 'base line\n' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.set('notes/x.md', new TextEncoder().encode('A change\n'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+
+    B.port.set('notes/x.md', new TextEncoder().encode('B change\n'))
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'file', path: 'notes/x.md' })
+    const before = await headJson(env, env.tokenA)
+    const xKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/x.md'))
+    const beforeEntry = before.entries.find((e: { key: string }) => e.key === xKey)
+    expect(beforeEntry).toBeTruthy()
+    let captured: CommitPayload | undefined
+    const originalCommit = bT.commit.bind(bT)
+    bT.commit = async (payload: CommitPayload): Promise<void> => {
+      captured = payload
+      return originalCommit(payload)
+    }
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    bT.commit = originalCommit
+    expect(report.ok, report.error).toBe(true)
+    expect(report.conflicts).toBe(1)
+    // The engine does not include the conflicted path in its agreed payload.
+    expect(captured).toBeDefined()
+    expect(captured!.files['notes/x.md']).toBeUndefined()
+    // Unlike the buggy transport, the staged B blob must not leak into ops/head.
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq)
+    const afterEntry = after.entries.find((e: { key: string }) => e.key === xKey)
+    expect(afterEntry).toMatchObject({
+      blobId: beforeEntry.blobId,
+      ctSize: beforeEntry.ctSize,
+      rev: beforeEntry.rev,
+      v: beforeEntry.v,
+      metaC: beforeEntry.metaC,
+    })
+    expect(B.port.text('notes/x.md')).toBe('B change\n')
+    expect(B.engine.listConflicts().some((c) => c.path === 'notes/x.md' && c.peerId === peerB.id)).toBe(true)
+    // Hub still serves A's version (transport download reads the head, not B's local conflicted file).
+    expect(new TextDecoder().decode(await bT.download('notes/x.md'))).toBe('A change\n')
+  })
+
+  it('a flushed pendingPush that IS agreed (new local file) still commits and reaches the other device', async () => {
+    const setup = await setupSynced({ 'notes/base.md': 'base' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    B.port.set('notes/pending-new.md', new TextEncoder().encode('pending new'))
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'file', path: 'notes/pending-new.md' })
+    const before = await headJson(env, env.tokenA)
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(report.ok, report.error).toBe(true)
+    expect(report.pushed).toBe(1)
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq + 1)
+    const key = await hubEntryKey(env.vk, hubFileLogicalKey('notes/pending-new.md'))
+    expect(after.entries.some((e: { key: string; deleted: boolean }) => e.key === key && !e.deleted)).toBe(true)
+    const aReport = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aReport.ok, aReport.error).toBe(true)
+    expect(A.port.text('notes/pending-new.md')).toBe('pending new')
+  })
+
+  it('commit only submits keys explicitly listed in payload; unreferenced staged file/data puts and deletes never leak', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, fetch)
+    expect((await aT.bootstrapVaultMeta({ name: 'payload authority vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const enc = (s: string): Uint8Array => new TextEncoder().encode(s)
+    const emptyPayload = { peerId: 'device-a', files: {}, data: {}, dataDeleted: {} }
+    let hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(1)
+
+    // Staged file put, payload does not list it → ignored and cleared.
+    const ghost = enc('ghost')
+    await aT.putFile('ghost.md', ghost)
+    await aT.commit({ ...emptyPayload })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(1)
+    const ghostKey = await hubEntryKey(env.vk, hubFileLogicalKey('ghost.md'))
+    expect(hd.entries.some((e: { key: string }) => e.key === ghostKey)).toBe(false)
+
+    // Explicitly listed file put → commits (payload authority positive path).
+    const xBytes = enc('x')
+    const xHash = sha256(xBytes)
+    const xKey = await hubEntryKey(env.vk, hubFileLogicalKey('x.md'))
+    await aT.putFile('x.md', xBytes)
+    await aT.commit({ ...emptyPayload, files: { 'x.md': xHash } })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(2)
+    expect(hd.entries.find((e: { key: string }) => e.key === xKey)).toMatchObject({ rev: 2, v: 1, deleted: false })
+
+    // Staged file delete, payload files does not mention it → ignored; x stays live.
+    await aT.state()
+    await aT.deleteFile('x.md')
+    await aT.commit({ ...emptyPayload })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(2)
+    expect(hd.entries.find((e: { key: string }) => e.key === xKey)).toMatchObject({ deleted: false, rev: 2 })
+
+    // Explicitly listed file delete (agreed '') → tombstone commits.
+    await aT.state()
+    await aT.deleteFile('x.md')
+    await aT.commit({ ...emptyPayload, files: { 'x.md': '' } })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(3)
+    expect(hd.entries.find((e: { key: string }) => e.key === xKey)).toMatchObject({ deleted: true, rev: 3, blobId: null, ctSize: 0 })
+
+    // Staged data put, payload does not list it → ignored; state has no record.
+    const rec = { id: 'r1', amount: 42 }
+    const recHash = hashRecord(rec)
+    await aT.state()
+    await aT.putData('bz-bill:test', [{ id: 'r1', record: rec }])
+    await aT.commit({ ...emptyPayload })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(3)
+    expect((await aT.state()).data['bz-bill:test']).toBeUndefined()
+
+    // Explicitly listed data put → commits.
+    await aT.state()
+    await aT.putData('bz-bill:test', [{ id: 'r1', record: rec }])
+    await aT.commit({ ...emptyPayload, data: { 'bz-bill:test': { r1: recHash } } })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(4)
+    expect((await aT.state()).data['bz-bill:test']?.['r1']).toBe(recHash)
+
+    // Staged data delete (record:null), payload dataDeleted does not list it → ignored; record stays.
+    await aT.state()
+    await aT.putData('bz-bill:test', [{ id: 'r1', record: null }])
+    await aT.commit({ ...emptyPayload })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(4)
+    const still = await aT.state()
+    expect(still.data['bz-bill:test']?.['r1']).toBe(recHash)
+    expect(still.dataDeleted['bz-bill:test']?.['r1']).toBeUndefined()
+
+    // Explicitly listed dataDeleted → tombstone commits.
+    await aT.state()
+    await aT.putData('bz-bill:test', [{ id: 'r1', record: null }])
+    await aT.commit({ ...emptyPayload, dataDeleted: { 'bz-bill:test': { r1: 123 } } })
+    hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(5)
+    const afterDel = await aT.state()
+    expect(afterDel.data['bz-bill:test']?.['r1']).toBeUndefined()
+    expect(afterDel.dataDeleted['bz-bill:test']?.['r1']).toBeGreaterThan(0)
+    expect(await aT.getData('bz-bill:test', ['r1'])).toEqual({})
+  })
+
+  it('concurrent bootstrapVaultMeta: one creates, the stale loser re-reads/validates, both expose the right vaultMeta; state works after', async () => {
+    const env = await newEnv()
+    // Deterministic barrier: both bootstraps must have read the empty head and staged their blob before
+    // either create commit is forwarded — then send both commits concurrently.
+    let createCommits = 0
+    let releaseBoth!: () => void
+    const bothReached = new Promise<void>((resolve) => {
+      releaseBoth = resolve
+    })
+    const barrierFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const body = init?.body
+      const text = typeof body === 'string' ? body : body instanceof Uint8Array ? new TextDecoder().decode(body) : ''
+      if (url.endsWith('/bz/v1/commit') && text.includes('"_vaultmeta"')) {
+        createCommits += 1
+        if (createCommits === 2) releaseBoth()
+        await bothReached
+      }
+      return fetch(input, init)
+    }
+    const t1 = makeTransport(env, env.tokenA, barrierFetch)
+    const t2 = makeTransport(env, env.tokenB, barrierFetch)
+    const results = await Promise.all([
+      t1.bootstrapVaultMeta({ name: 'Race Vault', createdAt: 1_800_000_000_000 }),
+      t2.bootstrapVaultMeta({ name: 'Race Vault', createdAt: 1_800_000_000_000 }),
+    ])
+    expect(results.map((r) => r.created).sort()).toEqual([false, true])
+    // Both the creator and the stale loser set the vaultMeta getter and return the real existing meta.
+    expect(t1.vaultMeta).toMatchObject({ name: 'Race Vault', format: 'bz-hub/1' })
+    expect(t2.vaultMeta).toMatchObject({ name: 'Race Vault', format: 'bz-hub/1' })
+    expect(results[0]!.meta).toEqual(t1.vaultMeta)
+    expect(results[1]!.meta).toEqual(t2.vaultMeta)
+    expect(t1.vaultMeta).toEqual(t2.vaultMeta)
+    const m1 = await t1.state()
+    const m2 = await t2.state()
+    expect(m1.rev).toBe(1)
+    expect(m2.rev).toBe(1)
+    expect(Object.keys(m1.files)).toHaveLength(0)
+    expect(Object.keys(m2.files)).toHaveLength(0)
+    const hd = await headJson(env, env.tokenA)
+    expect(hd.seq).toBe(1)
+    expect(hd.entries.filter((e: { key: string }) => e.key === '_vaultmeta')).toHaveLength(1)
+  }, 15_000)
+})
+
+  it('a flushed pendingPush delete that conflicts with a remote modification does not delete the remote file', async () => {
+    const setup = await setupSynced({ 'notes/d.md': 'base' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.set('notes/d.md', new TextEncoder().encode('A edit'))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    B.port.files.delete('notes/d.md')
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'file', path: 'notes/d.md' })
+    const before = await headJson(env, env.tokenA)
+    const dKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/d.md'))
+    const beforeEntry = before.entries.find((e: { key: string }) => e.key === dKey)
+    expect(beforeEntry).toBeTruthy()
+    let capturedDel: CommitPayload | undefined
+    const originalDelCommit = bT.commit.bind(bT)
+    bT.commit = async (payload: CommitPayload): Promise<void> => {
+      capturedDel = payload
+      return originalDelCommit(payload)
+    }
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    bT.commit = originalDelCommit
+    expect(report.ok, report.error).toBe(true)
+    expect(report.conflicts).toBeGreaterThan(0)
+    // The engine's agreed payload must not list the conflicted tombstone (it was the old engine bug).
+    expect(capturedDel).toBeDefined()
+    expect(capturedDel!.files['notes/d.md']).toBeUndefined()
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq)
+    expect(after.entries.find((e: { key: string }) => e.key === dKey)).toMatchObject({
+      deleted: false,
+      blobId: beforeEntry.blobId,
+      rev: beforeEntry.rev,
+      metaC: beforeEntry.metaC,
+    })
+    expect(B.port.files.has('notes/d.md')).toBe(false)
+    const conflict = B.engine.listConflicts().find((c) => c.path === 'notes/d.md' && c.peerId === peerB.id)
+    expect(conflict).toMatchObject({ reason: 'delete-modify' })
+    expect(new TextDecoder().decode(await bT.download('notes/d.md'))).toBe('A edit')
+
+    // Resolve by keeping the remote edit: local file becomes A's content, pendingPush is flushed/agreed,
+    // resync succeeds and the hub head stays on A's edit (no resurrection of the local deletion).
+    await B.engine.resolveFileConflict(conflict!.id, 'remote')
+    const resync = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(resync.ok, resync.error).toBe(true)
+    expect(resync.error).toBeUndefined()
+    expect(B.port.text('notes/d.md')).toBe('A edit')
+    expect(B.engine.listConflicts().find((c) => c.id === conflict!.id)?.status).toBe('resolved')
+    const afterResolve = await headJson(env, env.tokenA)
+    expect(afterResolve.seq).toBe(before.seq)
+    expect(afterResolve.entries.find((e: { key: string }) => e.key === dKey)).toMatchObject({
+      deleted: false,
+      blobId: beforeEntry.blobId,
+    })
+  })
+
+  it('reverse delete-modify (local edit + remote delete + pendingPush put) stays a conflict: no resurrection, local bytes kept', async () => {
+    const setup = await setupSynced({ 'notes/r.md': 'base' })
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    A.port.files.delete('notes/r.md')
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    B.port.set('notes/r.md', new TextEncoder().encode('B edit'))
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'file', path: 'notes/r.md' })
+    const before = await headJson(env, env.tokenA)
+    const rKey = await hubEntryKey(env.vk, hubFileLogicalKey('notes/r.md'))
+    const beforeEntry = before.entries.find((e: { key: string }) => e.key === rKey)
+    expect(beforeEntry).toMatchObject({ deleted: true, blobId: null })
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(report.ok, report.error).toBe(true)
+    expect(report.conflicts).toBeGreaterThan(0)
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq)
+    expect(after.entries.find((e: { key: string }) => e.key === rKey)).toMatchObject({
+      deleted: true,
+      blobId: null,
+      rev: beforeEntry.rev,
+    })
+    expect(B.port.text('notes/r.md')).toBe('B edit')
+    expect(B.engine.listConflicts().some((c) => c.path === 'notes/r.md' && c.reason === 'delete-modify' && c.peerId === peerB.id)).toBe(true)
+  })
+
+  it('pendingPush record delete + remote modification: conflict is recorded, the record is not deleted on the hub, and remote data stays', async () => {
+    const ledger = 'bz-bill/txns/2026-12.jsonl'
+    const row = (note: string, updatedAt: number): string =>
+      JSON.stringify({ id: 't1', amount: -2350, note, updatedAt }) + '\n'
+    const collection = 'bz-bill:txns/2026-12.jsonl'
+    // Both devices already know this bill collection (so ensureDataSet can resolve its local dataFile).
+    const env = await newEnv()
+    const cA = countingFetch()
+    const cB = countingFetch()
+    const aT = makeTransport(env, env.tokenA, cA.fetchImpl)
+    const bT = makeTransport(env, env.tokenB, cB.fetchImpl)
+    expect((await aT.bootstrapVaultMeta({ name: 'record conflict vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const A = makeDevice('device-a', { [ledger]: row('base', 1) })
+    const B = makeDevice('device-b', { [ledger]: row('base', 1) })
+    await A.engine.init()
+    await B.engine.init()
+    const peerA = peer(env, env.tokenA)
+    const peerB = peer(env, env.tokenB)
+    const firstA = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(firstA.ok, firstA.error).toBe(true)
+    const firstB = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(firstB.ok, firstB.error).toBe(true)
+    expect(B.state.data[collection]?.['t1']).toBeTruthy()
+    A.port.set(ledger, new TextEncoder().encode(row('A edit', 2)))
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    B.port.files.delete(ledger)
+    B.state.pendingPush.push({ peerId: peerB.id, kind: 'record', path: collection, collection, id: 't1' })
+    const before = await headJson(env, env.tokenA)
+    const recKey = await hubEntryKey(env.vk, hubRecordLogicalKey(collection, 't1'))
+    const beforeEntry = before.entries.find((e: { key: string }) => e.key === recKey)
+    expect(beforeEntry).toMatchObject({ deleted: false })
+    const report = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(report.ok, report.error).toBe(true)
+    expect(report.conflicts).toBeGreaterThan(0)
+    const conflict = B.engine.listConflicts().find((c) => c.kind === 'record' && c.recordId === 't1')
+    expect(conflict).toMatchObject({ reason: 'delete-modify' })
+    const after = await headJson(env, env.tokenA)
+    expect(after.seq).toBe(before.seq)
+    expect(after.entries.find((e: { key: string }) => e.key === recKey)).toMatchObject({
+      deleted: false,
+      rev: beforeEntry.rev,
+      blobId: beforeEntry.blobId,
+    })
+    const remote = await bT.getData(collection, ['t1'])
+    expect(remote['t1']).toMatchObject({ id: 't1', note: 'A edit', updatedAt: 2 })
+  })
+
+  it('getFile clamps negative/out-of-range offsets and returns total + full sha256', async () => {
+    const env = await newEnv()
+    const aT = makeTransport(env, env.tokenA, fetch)
+    expect((await aT.bootstrapVaultMeta({ name: 'getfile vault', createdAt: 1_800_000_000_000 })).created).toBe(true)
+    const bytes = new TextEncoder().encode('abcdef')
+    const hash = sha256(bytes)
+    await aT.putFile('g.md', bytes)
+    await aT.commit({ peerId: 'device-a', files: { 'g.md': hash }, data: {}, dataDeleted: {} })
+    const mid = await aT.getFile('g.md', 2, 3)
+    expect(new TextDecoder().decode(mid.data)).toBe('cde')
+    expect(mid.total).toBe(6)
+    expect(mid.hash).toBe(hash)
+    const neg = await aT.getFile('g.md', -5, 2)
+    expect(new TextDecoder().decode(neg.data)).toBe('ab')
+    expect(neg.total).toBe(6)
+    const zero = await aT.getFile('g.md', 0, 0)
+    expect(zero.data.length).toBe(0)
+    expect(zero.total).toBe(6)
+    const past = await aT.getFile('g.md', 99, 5)
+    expect(past.data.length).toBe(0)
+    expect(past.total).toBe(6)
+    expect(past.hash).toBe(hash)
+  })

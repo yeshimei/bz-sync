@@ -382,6 +382,10 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new Error('bad-max-body-bytes')
   }
+  if (!Number.isSafeInteger(maxCommitBodyBytes) || maxCommitBodyBytes < 1) {
+    // NaN/Infinity/负数/0/小数都会让 body 上限比较失效或误拒；与 maxBodyBytes 同一口径 fail-fast。
+    throw new Error('bad-max-commit-body-bytes')
+  }
 
   const storeOptions: HubStoreOptions = {
     dataDir: options.dataDir,
@@ -992,8 +996,14 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
   const headHandler: Handler = async ({ req }) => {
     const auth = authenticateBlobDevice(req)
     const url = new URL(req.url ?? '/', 'http://hub.invalid')
-    const since = parseHeadQueryInt(url.searchParams.get('since'), 0, 0, Number.MAX_SAFE_INTEGER)
-    const limit = parseHeadQueryInt(url.searchParams.get('limit'), 500, 1, 500)
+    // 重复 query 参数有歧义（HTTP 层/代理可能拼接）：明确 400，而不是静默取第一个。
+    const sinceValues = url.searchParams.getAll('since')
+    const limitValues = url.searchParams.getAll('limit')
+    if (sinceValues.length > 1 || limitValues.length > 1) {
+      throw new HttpError(400, 'bad-request', 'duplicate query parameter')
+    }
+    const since = parseHeadQueryInt(sinceValues[0] ?? null, 0, 0, Number.MAX_SAFE_INTEGER)
+    const limit = parseHeadQueryInt(limitValues[0] ?? null, 500, 1, 500)
     const snapshot = store.getVault(auth.vaultId)
     if (!snapshot) throw new HttpError(401, 'unauthorized')
     const all = Object.values(snapshot.entries ?? {}).sort(
