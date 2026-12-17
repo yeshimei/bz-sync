@@ -70,7 +70,7 @@ export interface DiagnosticsSnapshot {
   format: typeof DIAGNOSTICS_FORMAT
   schemaVersion: number
   generatedAt: number
-  plugin: { version: string; platform: Platform; os?: string }
+  plugin: { version: string; platform: Platform; os?: string; deviceName?: string }
   server: {
     serverEnabled: boolean
     serverRunning: boolean
@@ -87,8 +87,25 @@ export interface DiagnosticsSnapshot {
   serverError?: DiagnosisCode
 }
 
+/** 只接受字符串/数字/布尔，避免任意对象被 [object Object] 字符串化。 */
+function rawText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return ''
+}
+
+/** 把控制字符换成空格（不用含控制字符的正则，避免 lint 报 no-control-regex）。 */
+function stripControls(text: string): string {
+  let out = ''
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    out += code < 32 || code === 127 ? ' ' : char
+  }
+  return out
+}
+
 export function sanitizeText(value: unknown, max = MAX_NAME_LENGTH): string {
-  return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+  return stripControls(rawText(value)).replace(/\s+/g, ' ').trim().slice(0, max)
 }
 
 /** bz-sync-diagnostics-YYYYMMDD-HHMMSS-mmm（本地时间；md/json 共用） */
@@ -112,7 +129,7 @@ function safeErrorCode(value: unknown): DiagnosisCode {
 
 /** 地址只保留 host:port 形状；带空白/控制字符/路径/杂项的整条丢弃，避免夹带 token。 */
 function safeAddress(value: unknown): string {
-  const raw = String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  const raw = stripControls(rawText(value)).trim()
   if (!raw || raw.length > 80) return ''
   return /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:\d{1,5}$/.test(raw) ? raw : ''
 }
@@ -129,6 +146,7 @@ function renderMarkdown(snapshot: DiagnosticsSnapshot): string {
   lines.push(`- Plugin version: ${plugin.version}`)
   lines.push(`- Platform: ${plugin.platform}`)
   if (plugin.os) lines.push(`- OS: ${plugin.os}`)
+  if (plugin.deviceName) lines.push(`- Device name: ${plugin.deviceName}`)
   lines.push('', '## Server', '')
   lines.push(`- Server enabled: ${server.serverEnabled ? 'yes' : 'no'}`)
   lines.push(`- Server running: ${server.serverRunning ? 'yes' : 'no'}`)
@@ -173,6 +191,7 @@ export function buildDiagnostics(input: DiagnosticsInput): DiagnosticsOutput {
       version: sanitizeText(input.version, 32),
       platform: input.platform === 'mobile' ? 'mobile' : 'desktop',
       ...(input.os ? { os: sanitizeText(input.os, 24) } : {}),
+      ...(input.deviceName ? { deviceName: sanitizeText(input.deviceName, MAX_NAME_LENGTH) } : {}),
     },
     server: {
       serverEnabled: input.serverEnabled,

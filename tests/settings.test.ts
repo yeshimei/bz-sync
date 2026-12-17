@@ -33,6 +33,15 @@ describe('settings peer diagnostics', () => {
     expect(settings.peers[1]?.lastSuccessAt).toBe(50)
   })
 
+  it('旧配置没有 lastSuccessAt 时从 lastSyncAt 迁移，不把已同步过的设备显示成从未连上', () => {
+    const settings = normalizeSettings({
+      peers: [{ id: 'a', token: 't', address: '192.168.1.2:8747', lastSyncAt: 500 }],
+    })
+    expect(settings.peers[0]?.lastSuccessAt).toBe(500)
+    const noSuccess = normalizeSettings({ peers: [{ id: 'b', token: 't' }] })
+    expect(noSuccess.peers[0]?.lastSuccessAt).toBeUndefined()
+  })
+
   it('坏记录不炸，非数值时间丢弃，分类码归一（不原样保留任意长文）', () => {
     const settings = normalizeSettings({
       peers: [

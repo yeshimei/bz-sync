@@ -156,7 +156,7 @@ export class SyncSettingTab extends PluginSettingTab {
     const nearby = this.host
       .discoveredPeers()
       .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
-    if (nearby.length > 0) {
+    if (!this.host.isMobile && nearby.length > 0) {
       new Setting(el).setName(t('settings.discovered.heading')).setHeading()
       el.createDiv({ text: t('settings.discovered.desc'), cls: 'bz-sync-muted bz-sync-note' })
       for (const found of nearby) {

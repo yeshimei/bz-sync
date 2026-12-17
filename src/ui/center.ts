@@ -3,7 +3,7 @@ import { Modal, Setting } from 'obsidian'
 
 import { helloPeer, pairWithPeer, SyncHttpError } from '../platform/client'
 import { pairWithPeerWs } from '../platform/ws-client'
-import { classifyFailure, normalizeAddress, peerConnectionState, type Diagnosis } from '../core/diagnosis'
+import { classifyFailure, normalizeAddress, normalizeErrorCode, peerConnectionState, type Diagnosis } from '../core/diagnosis'
 import type { PeerConfig } from '../core/types'
 import {
   diagnosisText,
@@ -69,7 +69,10 @@ export class SyncCenterModal extends Modal {
       meta.setText(t('settings.server.failed', { e: this.host.serverError }))
     }
     if (status.lastError) {
-      device.createDiv({ text: t('center.error', { e: status.lastError }), cls: 'bz-sync-error' })
+      device.createDiv({
+        text: t('center.error', { e: diagnosisText(t, normalizeErrorCode(status.lastError)) }),
+        cls: 'bz-sync-error',
+      })
     }
 
     const peersBox = el.createDiv('bz-sync-section')

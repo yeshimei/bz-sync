@@ -147,8 +147,8 @@ export type PeerConnectionState = 'never' | 'ok' | 'failed' | 'syncing'
 /** 设备行状态：同步中 > 最新一次失败 > 有成功记录 > 从未连上。 */
 export function peerConnectionState(peer: PeerDiagnosisState, syncing = false): PeerConnectionState {
   if (syncing) return 'syncing'
-  if (peer.lastFailure && (!peer.lastSuccessAt || peer.lastFailure.at >= peer.lastSuccessAt)) return 'failed'
-  if (peer.lastSuccessAt) return 'ok'
+  if (peer.lastFailure && (peer.lastSuccessAt === undefined || peer.lastFailure.at >= peer.lastSuccessAt)) return 'failed'
+  if (peer.lastSuccessAt !== undefined) return 'ok'
   return 'never'
 }
 

@@ -19,7 +19,7 @@ import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
 import { SyncEngine } from './core/engine'
-import { peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
+import { classifyFailure, normalizeErrorCode, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
 import { buildDiagnostics, diagnosticsBaseName } from './core/diagnostics'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import { testPeerConnection } from './platform/diagnose'
@@ -195,7 +195,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         this.statusBarEl.setText(t('app.status.ready'))
       }
     }
-    this.statusBarEl.toggleClass('mod-error', Boolean(status.lastError) || failing)
+    // 只按每设备持久化的最新结果汇总，避免旧的全局 lastError 在测试成功后还留着错误样式
+    this.statusBarEl.toggleClass('mod-error', failing)
   }
 
   private setupStatusBar(): void {
@@ -325,7 +326,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private syncErrorText(code: string): string {
     if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
-    return this.t('toast.syncFailed', { e: code })
+    return this.t('toast.syncFailed', { e: diagnosisText(this.t, normalizeErrorCode(code)) })
   }
 
   /** 每设备「测试连接」：hello + 带令牌 ping，按设备持久化结果，不碰同步基线。 */
@@ -532,8 +533,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         })
         transport = 'http'
       } catch (error) {
-        const code = error instanceof Error ? error.message : String(error)
-        this.notify(this.t('pair.fail', { e: code }), 7000)
+        this.notify(this.t('pair.fail', { e: diagnosisText(this.t, classifyFailure(error)) }), 7000)
         return
       }
     }

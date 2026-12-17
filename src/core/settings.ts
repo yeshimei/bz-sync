@@ -54,8 +54,13 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
     lastFailure,
+    // 旧配置只有 lastSyncAt（成功时写的），迁移成上次成功时间，避免升级后一律显示「从未连上」
     lastSuccessAt:
-      typeof peer.lastSuccessAt === 'number' && Number.isFinite(peer.lastSuccessAt) ? peer.lastSuccessAt : undefined,
+      typeof peer.lastSuccessAt === 'number' && Number.isFinite(peer.lastSuccessAt)
+        ? peer.lastSuccessAt
+        : typeof peer.lastSyncAt === 'number' && Number.isFinite(peer.lastSyncAt)
+          ? peer.lastSyncAt
+          : undefined,
   }
 }
 
