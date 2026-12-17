@@ -18,6 +18,26 @@ export function backupFilePathFor(path: string, token = `${Date.now().toString(3
   return dir ? `${dir}/${backupName}` : backupName
 }
 
+/** 在飞原子写目标：同一目标上的 temp/backup 不得被并发恢复/清理误删。 */
+const activeTargets = new WeakMap<FilePort, Map<string, number>>()
+
+function beginActiveWrite(port: FilePort, target: string): void {
+  let counts = activeTargets.get(port)
+  if (!counts) {
+    counts = new Map()
+    activeTargets.set(port, counts)
+  }
+  counts.set(target, (counts.get(target) ?? 0) + 1)
+}
+
+function endActiveWrite(port: FilePort, target: string): void {
+  const counts = activeTargets.get(port)
+  if (!counts) return
+  const next = (counts.get(target) ?? 0) - 1
+  if (next > 0) counts.set(target, next)
+  else counts.delete(target)
+}
+
 async function existsQuietly(port: FilePort, path: string): Promise<boolean> {
   try {
     return await port.exists(path)
@@ -71,6 +91,7 @@ export async function atomicWriteFile(
 ): Promise<void> {
   const temp = tempFilePathFor(path, token)
   const dir = parentDir(temp)
+  beginActiveWrite(port, path)
   try {
     if (dir) await port.mkdir(dir)
     await port.write(temp, bytes)
@@ -83,6 +104,8 @@ export async function atomicWriteFile(
       /* 临时文件可能还没写出或已被移走 */
     }
     throw error
+  } finally {
+    endActiveWrite(port, path)
   }
 }
 
@@ -107,9 +130,11 @@ export async function recoverAtomicBackups(port: FilePort): Promise<void> {
   } catch {
     return
   }
+  const counts = activeTargets.get(port)
+  const isActive = (target: string): boolean => (counts?.get(target) ?? 0) > 0
   for (const entry of entries) {
     const target = targetPathFromArtifact(entry.path, '.bz-sync-bak')
-    if (!target) continue
+    if (!target || isActive(target)) continue
     try {
       if (!(await port.exists(entry.path))) continue
       if (!(await port.exists(target))) await port.rename(entry.path, target)
@@ -120,7 +145,7 @@ export async function recoverAtomicBackups(port: FilePort): Promise<void> {
   }
   for (const entry of entries) {
     const target = targetPathFromArtifact(entry.path, '.bz-sync-tmp')
-    if (!target) continue
+    if (!target || isActive(target)) continue
     try {
       if ((await port.exists(entry.path)) && (await port.exists(target))) await port.remove(entry.path)
     } catch {

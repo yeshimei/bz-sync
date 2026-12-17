@@ -2072,9 +2072,11 @@ describe('S4 review response F1-F5', () => {
       expect(w.engine.manifest().files['notes/a.md']).toBeTruthy()
       expect([...port.files.keys()].filter((path) => path.includes('.bz-sync-bak') || path.includes('.bz-sync-tmp'))).toEqual([])
 
-      // 崩溃点：temp 写完、目标仍是旧内容 → 恢复清理孤儿 temp，不产生删除
+      // 崩溃点：temp 写完、目标仍是旧内容 → 通用 scanAll 不删在飞/孤儿 temp；受门控 rescan 才清理
       await port.write(tempFilePathFor('notes/a.md', 'orphan'), new TextEncoder().encode('newer'))
       await w.engine.scanAll()
+      expect(port.files.has(tempFilePathFor('notes/a.md', 'orphan'))).toBe(true)
+      await w.engine.rescan()
       expect(port.text('notes/a.md')).toBe(oldText)
       expect(port.files.has(tempFilePathFor('notes/a.md', 'orphan'))).toBe(false)
       expect(w.state.files['notes/a.md']?.deleted).toBeFalsy()
@@ -2699,5 +2701,330 @@ describe('S6 deletion protection', () => {
     } finally {
       w2.engine.dispose()
     }
+  })
+})
+
+describe('S5 review response G1-G3', () => {
+  it('G1: gated rescan waits for an in-flight outbound sync and only recovers temp after the gate is released', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    const port = new MemoryPort({ 'notes/a.md': 'same' })
+    const hash = sha256(enc('same'))
+    let releaseState: () => void = () => {}
+    let stateStarted: () => void = () => {}
+    const stateStartedPromise = new Promise<void>((resolve) => {
+      stateStarted = resolve
+    })
+    const stateGate = new Promise<void>((resolve) => {
+      releaseState = resolve
+    })
+    let transportCalls = 0
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          lock: async () => true,
+          unlock: async () => {},
+          state: async () => {
+            transportCalls += 1
+            stateStarted()
+            await stateGate
+            return manifestFor('device-a', { 'notes/a.md': { hash, size: 4, mtime: 1 } })
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const syncing = w.engine.syncPeer('device-a', true)
+      await stateStartedPromise
+      const orphan = tempFilePathFor('notes/a.md', 'outbound-orphan')
+      await port.write(orphan, enc('newer'))
+      let rescanSettled = false
+      const rescan = w.engine.rescan().then(() => {
+        rescanSettled = true
+      })
+      await Promise.resolve()
+      expect(transportCalls).toBe(1)
+      expect(rescanSettled).toBe(false)
+      expect(port.files.has(orphan)).toBe(true)
+      releaseState()
+      const report = await syncing
+      expect(report.ok).toBe(true)
+      await rescan
+      expect(rescanSettled).toBe(true)
+      expect(port.files.has(orphan)).toBe(false)
+      expect(port.text('notes/a.md')).toBe('same')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('G1: rescan waits for an in-flight inbound apply write and stays out of its temp/state window', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    class PausedPort extends MemoryPort {
+      private pauseArmed = true
+      private paused = false
+      private releaseWait: () => void = () => {}
+      private startedWait: () => void = () => {}
+      readonly started = new Promise<void>((resolve) => {
+        this.startedWait = resolve
+      })
+      private readonly blocked = new Promise<void>((resolve) => {
+        this.releaseWait = resolve
+      })
+      release(): void {
+        this.releaseWait()
+      }
+      override async write(path: string, data: Uint8Array): Promise<void> {
+        await super.write(path, data)
+        if (this.pauseArmed && !this.paused && path.includes('.bz-sync-tmp')) {
+          this.pauseArmed = false
+          this.paused = true
+          this.startedWait()
+          await this.blocked
+        }
+      }
+    }
+    const port = new PausedPort()
+    const w = new Node('device-b', {}, { clock: new ManualClock(), port })
+    try {
+      await w.init()
+      const inbound = w.engine.applyIncomingFile('notes/in.md', enc('incoming'))
+      await port.started
+      expect(port.files.has('notes/in.md')).toBe(false)
+      let rescanSettled = false
+      const rescan = w.engine.rescan().then(() => {
+        rescanSettled = true
+      })
+      await Promise.resolve()
+      expect(rescanSettled).toBe(false)
+      expect(port.files.has('notes/in.md')).toBe(false)
+      port.release()
+      await inbound
+      await rescan
+      expect(rescanSettled).toBe(true)
+      expect(port.text('notes/in.md')).toBe('incoming')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('G1: restoreTrash and undoEntry are local writes gated behind outbound sync and apply after release', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    let releaseState: () => void = () => {}
+    let stateStarted: () => void = () => {}
+    const stateStartedPromise = new Promise<void>((resolve) => {
+      stateStarted = resolve
+    })
+    const stateGate = new Promise<void>((resolve) => {
+      releaseState = resolve
+    })
+    const w = new Node('device-b', { 'notes/a.md': 'current' }, {
+      clock: new ManualClock(),
+      createWsClient: () =>
+        transportFrom({
+          lock: async () => true,
+          unlock: async () => {},
+          state: async () => {
+            stateStarted()
+            await stateGate
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const syncing = w.engine.syncPeer('device-a', true)
+      await stateStartedPromise
+      const undoId = await w.engine.undo.push({
+        path: 'notes/a.md',
+        label: 'test',
+        before: enc('old'),
+      })
+      await w.engine.deps.store.writeBinary('trash/2026-12-17T00-00-00-000Z/notes/trash.md', enc('from-trash'))
+      let undoDone = false
+      let restoreDone = false
+      const undo = w.engine.undoEntry(undoId).then((value) => {
+        undoDone = true
+        return value
+      })
+      const restore = w.engine.restoreTrash('trash/2026-12-17T00-00-00-000Z/notes/trash.md').then((value) => {
+        restoreDone = true
+        return value
+      })
+      await Promise.resolve()
+      expect(undoDone).toBe(false)
+      expect(restoreDone).toBe(false)
+      expect(text(w, 'notes/a.md')).toBe('current')
+      expect(w.port.files.has('notes/trash.md')).toBe(false)
+      releaseState()
+      await syncing
+      expect(await undo).toBe(true)
+      expect(await restore).toBe('notes/trash.md')
+      expect(undoDone).toBe(true)
+      expect(restoreDone).toBe(true)
+      expect(text(w, 'notes/a.md')).toBe('old')
+      expect(text(w, 'notes/trash.md')).toBe('from-trash')
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('G3: dispose wakes a sync queued behind a local write and it returns without touching transport', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    class PausedPort extends MemoryPort {
+      private pauseArmed = true
+      private paused = false
+      private releaseWait: () => void = () => {}
+      private startedWait: () => void = () => {}
+      readonly started = new Promise<void>((resolve) => {
+        this.startedWait = resolve
+      })
+      private readonly blocked = new Promise<void>((resolve) => {
+        this.releaseWait = resolve
+      })
+      release(): void {
+        this.releaseWait()
+      }
+      override async write(path: string, data: Uint8Array): Promise<void> {
+        await super.write(path, data)
+        if (this.pauseArmed && !this.paused && path.includes('.bz-sync-tmp')) {
+          this.pauseArmed = false
+          this.paused = true
+          this.startedWait()
+          await this.blocked
+        }
+      }
+    }
+    const port = new PausedPort()
+    let transportCalls = 0
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            transportCalls += 1
+            return manifestFor('device-a')
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      const inbound = w.engine.applyIncomingFile('notes/in.md', enc('in'))
+      await port.started
+      const reportPromise = w.engine.syncPeer('device-a', false)
+      await Promise.resolve()
+      w.engine.dispose()
+      port.release()
+      await inbound
+      const report = await reportPromise
+      expect(report.error).toBe('disposed')
+      expect(transportCalls).toBe(0)
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('G3/F2 positive: normal identity flush sends pending file put, file delete and record data updates', async () => {
+    const enc = (value: string) => new TextEncoder().encode(value)
+    const existing = 'existing'
+    const port = new MemoryPort({ 'notes/existing.md': existing })
+    const calls = { state: 0, putFile: 0, deleteFile: 0, putData: 0, commit: 0 }
+    const callsSeen: Array<{ path?: string; id?: string }> = []
+    const w = new Node('device-b', {}, {
+      clock: new ManualClock(),
+      port,
+      createWsClient: () =>
+        transportFrom({
+          state: async () => {
+            calls.state += 1
+            return manifestFor('device-a', { 'notes/existing.md': { hash: sha256(enc(existing)), size: existing.length, mtime: 1 } })
+          },
+          putFile: async (path) => {
+            calls.putFile += 1
+            callsSeen.push({ path })
+          },
+          deleteFile: async (path) => {
+            calls.deleteFile += 1
+            callsSeen.push({ path })
+          },
+          putData: async (_collection, entries) => {
+            calls.putData += 1
+            callsSeen.push({ id: entries[0]?.id })
+          },
+          commit: async () => {
+            calls.commit += 1
+          },
+        }),
+    })
+    try {
+      await w.init()
+      w.addPeer({
+        id: 'device-a',
+        name: 'A',
+        address: '127.0.0.1:8747',
+        token: 'shared-token',
+        platform: 'desktop',
+        hasServer: true,
+        transport: 'ws',
+      })
+      w.state.pendingPush = [
+        { peerId: 'device-a', kind: 'file', path: 'notes/existing.md' },
+        { peerId: 'device-a', kind: 'file', path: 'notes/gone.md' },
+        { peerId: 'device-a', kind: 'record', path: '', collection: 'c', id: '1' },
+      ]
+      const report = await w.engine.syncPeer('device-a', true)
+      expect(report.ok).toBe(true)
+      expect(calls.state).toBe(2)
+      expect(calls.putFile).toBe(1)
+      expect(calls.deleteFile).toBe(1)
+      expect(calls.putData).toBe(1)
+      expect(callsSeen).toEqual([
+        { path: 'notes/existing.md' },
+        { path: 'notes/gone.md' },
+        { id: '1' },
+      ])
+      expect(w.state.pendingPush).toEqual([])
+    } finally {
+      w.engine.dispose()
+    }
+  })
+
+  it('G3: disposed engine rejects rescan no-op and local UI writes with disposed, and gate refuses new entries', async () => {
+    const w = new Node('device-b', {}, { clock: new ManualClock() })
+    await w.init()
+    w.engine.dispose()
+    await expect(w.engine.rescan()).resolves.toBeUndefined()
+    await expect(w.engine.restoreVersion('notes/a.md', 'hash')).rejects.toThrow('disposed')
+    await expect(w.engine.undoEntry('missing')).rejects.toThrow('disposed')
+    await expect(w.engine.restoreTrash('trash/none')).rejects.toThrow('disposed')
   })
 })

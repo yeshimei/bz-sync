@@ -100,7 +100,93 @@ function vaultOf(adapter: FakeObsidianAdapter): VaultPort {
   return new VaultPort({ vault: { configDir: '.obsidian', adapter } } as unknown as ConstructorParameters<typeof VaultPort>[0])
 }
 
+class PausedTempWritePort extends MemoryPort {
+  private armed = false
+  private hit = false
+  private releaseWait: () => void = () => {}
+  private startedWait: () => void = () => {}
+  readonly started = new Promise<void>((resolve) => {
+    this.startedWait = resolve
+  })
+  private readonly blocked = new Promise<void>((resolve) => {
+    this.releaseWait = resolve
+  })
+
+  arm(): void {
+    this.armed = true
+  }
+
+  release(): void {
+    this.releaseWait()
+  }
+
+  override async write(path: string, data: Uint8Array): Promise<void> {
+    await super.write(path, data)
+    if (this.armed && !this.hit && path.includes('.bz-sync-tmp')) {
+      this.hit = true
+      this.startedWait()
+      await this.blocked
+    }
+  }
+}
+
+class PausedBackupMovePort extends TargetExistsPort {
+  private hit = false
+  private releaseWait: () => void = () => {}
+  private startedWait: () => void = () => {}
+  readonly started = new Promise<void>((resolve) => {
+    this.startedWait = resolve
+  })
+  private readonly blocked = new Promise<void>((resolve) => {
+    this.releaseWait = resolve
+  })
+
+  release(): void {
+    this.releaseWait()
+  }
+
+  override async rename(from: string, to: string): Promise<void> {
+    await super.rename(from, to)
+    if (!this.hit && from === 'notes/a.md' && to.includes('.bz-sync-bak')) {
+      this.hit = true
+      this.startedWait()
+      await this.blocked
+    }
+  }
+}
+
 describe('F1 atomic replacement safety', () => {
+  it('G1: recover never removes an in-flight temp while its atomic write is paused after port.write(temp)', async () => {
+    const port = new PausedTempWritePort({ 'notes/a.md': 'old' })
+    const temp = tempFilePathFor('notes/a.md', 'inflight')
+    port.arm()
+    const writing = atomicWriteFile(port, 'notes/a.md', enc('new'), 'inflight')
+    await port.started
+    expect(port.files.has(temp)).toBe(true)
+    await recoverAtomicBackups(port)
+    expect(port.files.has(temp)).toBe(true)
+    expect(port.text('notes/a.md')).toBe('old')
+    port.release()
+    await writing
+    expect(port.text('notes/a.md')).toBe('new')
+    expect(port.files.has(temp)).toBe(false)
+  })
+
+  it('G1: recover never restores an in-flight backup while replacement is paused between target→backup and temp→target', async () => {
+    const port = new PausedBackupMovePort({ 'notes/a.md': 'old' })
+    const writing = atomicWriteFile(port, 'notes/a.md', enc('new'), 'moving')
+    await port.started
+    // 此刻 target 已移为 backup、temp 仍在：恢复循环必须跳过在飞目标，不能把 backup 提前还原
+    expect(port.files.has('notes/a.md')).toBe(false)
+    expect([...port.files.keys()].some((path) => path.includes('.bz-sync-bak'))).toBe(true)
+    await recoverAtomicBackups(port)
+    expect(port.files.has('notes/a.md')).toBe(false)
+    port.release()
+    await writing
+    expect(port.text('notes/a.md')).toBe('new')
+    expect([...port.files.keys()].filter((path) => path.includes('.bz-sync-bak') || path.includes('.bz-sync-tmp'))).toEqual([])
+  })
+
   it('old remove-then-throw rename semantics never deletes both the temp and target: temp is kept', async () => {
     const port = new OldRemoveThenFailPort({ 'notes/a.md': 'old' })
     const temp = tempFilePathFor('notes/a.md', 'old')
