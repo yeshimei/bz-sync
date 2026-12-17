@@ -22,6 +22,7 @@ export function isUnrecoverableCode(code: string | undefined): boolean {
     code === 'unauthorized' ||
     code === 'encryption-failed' ||
     code === 'protocol-mismatch' ||
-    code === 'device-mismatch'
+    code === 'device-mismatch' ||
+    code === 'too-many-attempts'
   )
 }

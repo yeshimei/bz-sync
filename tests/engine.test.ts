@@ -563,7 +563,7 @@ describe('sync retry scheduling', () => {
     b.engine.noteManualTest('device-a', { ok: false, code: 'timeout' })
     expect(retryOf(b)).toMatchObject({ failures: 0, stopped: false })
     expect(clock.pendingDelays()).toEqual([])
-    for (const code of ['unauthorized', 'encryption-failed', 'protocol-mismatch', 'device-mismatch']) {
+    for (const code of ['unauthorized', 'encryption-failed', 'protocol-mismatch', 'device-mismatch', 'too-many-attempts']) {
       b.engine.settingsChanged()
       b.engine.noteManualTest('device-a', { ok: false, code })
       expect(retryOf(b), code).toMatchObject({ failures: 0, stopped: true })
