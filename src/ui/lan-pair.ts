@@ -59,11 +59,13 @@ export class LanPairModal extends Modal {
   private codeInput = ''
   private codeError = ''
   private resolveCode: ((code: string) => void) | null = null
+  private onPaired?: () => void
 
-  constructor(host: SyncHost, peer: DiscoveredPeer) {
+  constructor(host: SyncHost, peer: DiscoveredPeer, onPaired?: () => void) {
     super(host.app)
     this.host = host
     this.peer = peer
+    this.onPaired = onPaired
   }
 
   override onOpen(): void {
@@ -122,9 +124,14 @@ export class LanPairModal extends Modal {
           this.render()
         },
       })
-      if (this.closed) return
       this.finished = true
-      this.close()
+      if (!this.closed) this.close()
+      // 配对成功后立即刷新来源页设备区（设置页/中心）；弹层已先关闭，不重建/重开配对弹层
+      try {
+        this.onPaired?.()
+      } catch {
+        /* 刷新失败不影响已成功的配对 */
+      }
     } catch (error) {
       if (this.closed) return
       this.finished = true

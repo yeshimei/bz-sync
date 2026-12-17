@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { en, zh } from '../src/i18n/strings'
+import { deleteBatchNoticeKey } from '../src/ui/common'
 
 describe('i18n packs', () => {
   it('中英两份键集合完全一致', () => {
@@ -87,7 +88,7 @@ describe('i18n packs', () => {
     expect(en['center.restoreCenter']).toBe('Restore center')
   })
 
-  it('S6 review R3/R9 删除批次 stale/gone/working/failed 中英同键', () => {
+  it('S6 review R3/R9/Q4 删除批次 stale/gone/working/failed/pending 中英同键', () => {
     expect(zh['center.deleteBatch.stale']).toContain('已失效')
     expect(en['center.deleteBatch.stale']).toContain('stale')
     expect(zh['center.deleteBatch.gone']).toContain('不存在')
@@ -96,6 +97,12 @@ describe('i18n packs', () => {
     expect(en['center.deleteBatch.working']).toBe('Working…')
     expect(zh['center.deleteBatch.failed']).toContain('{e}')
     expect(en['center.deleteBatch.failed']).toContain('{e}')
+    expect(zh['center.deleteBatch.pending']).toContain('未执行')
+    expect(en['center.deleteBatch.pending']).toContain('Not executed')
+    expect(zh['center.deleteBatch.pending']).toContain('批次仍在')
+    expect(en['center.deleteBatch.pending']).toContain('still pending')
+    expect(deleteBatchNoticeKey(true)).toBe('center.deleteBatch.pending')
+    expect(deleteBatchNoticeKey(false)).toBe('center.deleteBatch.stale')
   })
 
   it('S7 review H2/M2 修订：目标屏幕确认码输入/安全披露/需要确认码中英同键', () => {

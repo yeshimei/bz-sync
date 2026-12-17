@@ -15,6 +15,7 @@ export class SyncSettingTab extends PluginSettingTab {
   private testing = new Set<string>()
   private nearbyTimer: number | null = null
   private nearbyBox: HTMLElement | null = null
+  private peerUnsub: (() => void) | null = null
 
   constructor(host: SyncHost, plugin: Plugin) {
     super(host.app, plugin)
@@ -26,6 +27,8 @@ export class SyncSettingTab extends PluginSettingTab {
       window.clearInterval(this.nearbyTimer)
       this.nearbyTimer = null
     }
+    this.peerUnsub?.()
+    this.peerUnsub = null
     this.nearbyBox = null
     super.hide()
   }
@@ -62,12 +65,18 @@ export class SyncSettingTab extends PluginSettingTab {
       main.createDiv({ text: found.deviceName, cls: 'bz-sync-peer-name' })
       main.createDiv({ text: `${found.address} · ${platformLabel(t, found.platform)}`, cls: 'bz-sync-mono bz-sync-muted' })
       makeButton(row, t('settings.discovered.pair'), () => {
-        new LanPairModal(this.host, found).open()
+        new LanPairModal(this.host, found, () => this.display()).open()
       }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small')
     }
   }
 
   override display(): void {
+    if (!this.peerUnsub) {
+      // 二维码/手输深链、对端接受请求等外部设备变更也刷新已打开的设置页；hide 时取消订阅
+      this.peerUnsub = this.host.subscribePeersChanged?.(() => {
+        if (this.peerUnsub) this.display()
+      }) ?? null
+    }
     const t = this.host.t
     const el = this.containerEl
     el.empty()
@@ -277,7 +286,7 @@ export class SyncSettingTab extends PluginSettingTab {
       }, 'bz-sync-btn bz-sync-btn-ghost bz-sync-btn-small bz-sync-danger')
     }
     const addRow = el.createDiv('bz-sync-footer')
-    makeButton(addRow, t('settings.peers.add'), () => new PairModal(this.host).open(), 'bz-sync-btn bz-sync-btn-primary')
+    makeButton(addRow, t('settings.peers.add'), () => new PairModal(this.host, '', () => this.display()).open(), 'bz-sync-btn bz-sync-btn-primary')
 
     new Setting(el).setName(t('settings.scope.heading')).setHeading()
     new Setting(el)
