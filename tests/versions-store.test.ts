@@ -13,7 +13,7 @@ describe('version store', () => {
   it('caps versions per path and keeps the newest', async () => {
     const port = new MemoryPort()
     const store = new PluginStore(port, dir)
-    const versions = new VersionStore(store, 3)
+    const versions = new VersionStore(store, 3, 100 * 1024 * 1024, 0)
 
     for (let i = 0; i < 5; i += 1) await versions.record(entry('a.md', `h${i}`, i))
 
@@ -23,7 +23,7 @@ describe('version store', () => {
   it('enforces a global byte quota across paths', async () => {
     const port = new MemoryPort()
     const store = new PluginStore(port, dir)
-    const versions = new VersionStore(store, 20, 8)
+    const versions = new VersionStore(store, 20, 8, 0)
 
     await versions.record(entry('a.md', 'a', 1))
     await versions.record(entry('b.md', 'b', 2))
@@ -35,7 +35,7 @@ describe('version store', () => {
   it('always records a delete snapshot even when the hash is unchanged', async () => {
     const port = new MemoryPort()
     const store = new PluginStore(port, dir)
-    const versions = new VersionStore(store)
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, 0)
     await versions.record(entry('a.md', 'same', 1))
     await versions.record({ ...entry('a.md', 'same', 2), source: 'delete' })
 
@@ -45,7 +45,7 @@ describe('version store', () => {
   it('writes the index atomically and can drop a path', async () => {
     const port = new MemoryPort()
     const store = new PluginStore(port, dir)
-    const versions = new VersionStore(store)
+    const versions = new VersionStore(store, 20, 100 * 1024 * 1024, 0)
     await versions.record(entry('a.md', 'a', 1))
     await versions.removePath('a.md')
 

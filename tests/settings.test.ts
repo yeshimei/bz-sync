@@ -195,3 +195,22 @@ describe('settings peer diagnostics', () => {
     }
   })
 })
+
+describe('S8 version retention setting normalization', () => {
+  it('defaults to 30 days and migrates old configs without the field to 30', () => {
+    expect(defaultSettings().versionRetentionDays).toBe(30)
+    expect(normalizeSettings({}).versionRetentionDays).toBe(30)
+    expect(normalizeSettings({ versionRetentionDays: undefined }).versionRetentionDays).toBe(30)
+    expect(normalizeSettings({ versionRetentionDays: 0 }).versionRetentionDays).toBe(0)
+  })
+
+  it('keeps 0 as unlimited and falls back to 30 for bad values', () => {
+    for (const bad of [-1, -30, '0', 'abc', null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(normalizeSettings({ versionRetentionDays: bad as never }).versionRetentionDays, String(bad)).toBe(30)
+    }
+    expect(normalizeSettings({ versionRetentionDays: 7 }).versionRetentionDays).toBe(7)
+    expect(normalizeSettings({ versionRetentionDays: 36500 }).versionRetentionDays).toBe(36500)
+    expect(normalizeSettings({ versionRetentionDays: 999999 }).versionRetentionDays).toBe(36500)
+    expect(normalizeSettings({ versionRetentionDays: 7.9 }).versionRetentionDays).toBe(7)
+  })
+})
