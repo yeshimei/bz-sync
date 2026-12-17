@@ -2173,7 +2173,7 @@ export class SyncEngine {
    * - 远端批次：取消删除；对这些路径重置对端基线并排入重新推送，让对端恢复文件；批次关闭不再弹。
    * - 本机批次：不传播删除；把缺失路径从本地清单/各 peer 基线移除并安排从对端拉回（若对端有）；批次关闭。
    */
-  async keepDeletionBatch(id: string): Promise<boolean> {
+  async keepDeletionBatch(id: string, hubTransport?: PeerTransport): Promise<boolean> {
     return this.runLocalWrite(async () => {
     await this.deletionBatches.load()
     const batch = this.deletionBatches.find(id)
@@ -2181,17 +2181,53 @@ export class SyncEngine {
     const state = this.deps.state
     const batchPaths = new Set(batch.files.map((entry) => entry.path))
     if (batch.direction === 'remote') {
-      const peerExists = this.deps.settings().peers.some((peer) => peer.id === batch.peerId)
+      const peerKnown = this.deps.settings().peers.some((peer) => peer.id === batch.peerId)
+      const isHubPeer = batch.peerId.startsWith('hub:')
+      let hubRemote: Manifest | undefined
+      if (hubTransport) {
+        // H4：hub peer 的 keep 必须用 hub transport 重读当前清单并核对身份；失败/身份不符 fail-safe 保留批次。
+        try {
+          hubRemote = await hubTransport.state()
+        } catch {
+          this.deps.log(`keep deletion batch ${id}: hub state unavailable`)
+          return false
+        }
+        if (hubRemote.protocol !== 1 || hubRemote.deviceId !== batch.peerId) {
+          this.deps.log(`keep deletion batch ${id}: hub identity mismatch`)
+          return false
+        }
+      } else if (isHubPeer) {
+        this.deps.log(`keep deletion batch ${id}: hub transport required`)
+        return false
+      }
+      const peerExists = peerKnown || hubRemote !== undefined
       const peerBase = state.peers[batch.peerId]
       for (const entry of batch.files) {
         const exists = await this.deps.port.exists(entry.path)
         if (!exists) continue
+        const localMeta = state.files[entry.path]
+        const localHash = localMeta && !localMeta.deleted ? localMeta.hash : ''
+        if (hubRemote) {
+          // 远端已不再删除（可能被别的新一代恢复/改过）：不强制 push 本地旧版本，不动基线，交给下一轮
+          // 正常 plan 做 merge/冲突；若内容已相同则无需 pending。避免 keep 覆盖他人新内容。
+          const remoteFile = hubRemote.files[entry.path]
+          if (remoteFile && !remoteFile.deleted && remoteFile.hash !== localHash) continue
+        }
         if (peerBase?.files) delete peerBase.files[entry.path]
         if (peerExists && state.files[entry.path] && !state.files[entry.path]!.deleted) {
+          const remoteFile = hubRemote?.files[entry.path]
+          if (remoteFile && !remoteFile.deleted && remoteFile.hash === localHash) continue
           const already = state.pendingPush.some(
             (pending) => pending.peerId === batch.peerId && pending.kind === 'file' && pending.path === entry.path,
           )
-          if (!already) state.pendingPush.push({ peerId: batch.peerId, kind: 'file', path: entry.path })
+          if (!already) {
+            state.pendingPush.push({
+              peerId: batch.peerId,
+              kind: 'file',
+              path: entry.path,
+              ...(hubRemote ? { resolved: true } : {}),
+            })
+          }
         }
       }
     } else {
@@ -2225,7 +2261,7 @@ export class SyncEngine {
    * - 远端批次：仅删除清单内且当前本地 hash 仍等于审批 hash 的文件（回收站+版本快照）；已变更者转冲突不删。
    * - 本机批次：对仍缺的路径建立墓碑（删除并同步），已恢复的跳过。
    */
-  async confirmDeletionBatch(id: string): Promise<boolean> {
+  async confirmDeletionBatch(id: string, hubTransport?: PeerTransport): Promise<boolean> {
     return this.runLocalWrite(async () => {
       await this.deletionBatches.load()
       const batch = this.deletionBatches.find(id)
@@ -2238,30 +2274,43 @@ export class SyncEngine {
           this.deps.onStatus()
           return false
         }
-        const peer = settings.peers.find((item) => item.id === batch.peerId)
-        if (!peer) {
-          await this.deletionBatches.remove(id)
-          this.deps.onStatus()
-          return false
-        }
         // R2（S6 review）：确认前向该 peer 取当前清单重算删除计划；对端已不再要求这一批 → 自动关闭不执行；
         // 不可达/身份不符/部分失效 → fail-closed：不删、保留（或裁剪）批次，由用户刷新后重试。
         let remote: Manifest
-        try {
-          remote = await this.fetchRemoteStateForConfirm(peer)
-        } catch {
-          this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+        if (hubTransport) {
+          // H4：hub peer 不在 settings.peers；用调用方提供的 hub transport 取当前清单（仍验证协议/身份）。
+          try {
+            remote = await hubTransport.state()
+          } catch {
+            this.deps.log(`confirm deletion batch ${id}: hub state unavailable`)
+            return false
+          }
+        } else if (batch.peerId.startsWith('hub:')) {
+          this.deps.log(`confirm deletion batch ${id}: hub transport required`)
           return false
+        } else {
+          const peer = settings.peers.find((item) => item.id === batch.peerId)
+          if (!peer) {
+            await this.deletionBatches.remove(id)
+            this.deps.onStatus()
+            return false
+          }
+          try {
+            remote = await this.fetchRemoteStateForConfirm(peer)
+          } catch {
+            this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+            return false
+          }
         }
         if (remote.protocol !== 1) {
           this.deps.log(`confirm deletion batch ${id}: remote protocol mismatch`)
           return false
         }
-        if (remote.deviceId !== peer.id) {
+        if (remote.deviceId !== batch.peerId) {
           this.deps.log(`confirm deletion batch ${id}: remote identity mismatch`)
           return false
         }
-        const base = state.peers[peer.id]?.files ?? {}
+        const base = state.peers[batch.peerId]?.files ?? {}
         const counted = this.remoteCountedDeletePaths(remote, base)
         const still = batch.files.filter((entry) => counted.has(entry.path))
         if (still.length === 0) {

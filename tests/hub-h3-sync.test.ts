@@ -1239,3 +1239,87 @@ describe('H4 cursor confirmation from engine', () => {
     expect(cursorOf(st, 'device-b')).toBe(4)
   })
 })
+
+describe('H4 hub deletion guard confirm / keep', () => {
+  async function status(env: Env): Promise<any> {
+    const res = await fetch(`${env.baseUrl}/bz/v1/admin/vaults/${env.vaultId}/status`, {
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(res.status).toBe(200)
+    return await res.json()
+  }
+  async function blockedSetup(): Promise<{
+    env: Env; A: Device; B: Device; aT: HubPeerTransport; bT: HubPeerTransport
+    peerA: PeerConfig; peerB: PeerConfig; batchId: string; beforeSeq: number
+  }> {
+    const seed: Record<string, string> = {}
+    for (let i = 0; i < 12; i++) seed[`notes/f${String(i).padStart(2, '0')}.md`] = `file ${i}\n`
+    const setup = await setupSynced(seed)
+    const { env, A, B, aT, bT, peerA, peerB } = setup
+    expect((await A.engine.syncHubPeer(peerA, aT, true)).ok).toBe(true)
+    expect((await B.engine.syncHubPeer(peerB, bT, true)).ok).toBe(true)
+    B.settings.deleteGuardPercent = 50
+    B.settings.deleteGuardMin = 5
+    // A deletes 8 of 12 files (its own delete guard is off in makeDevice).
+    for (let i = 0; i < 8; i++) A.port.files.delete(`notes/f${String(i).padStart(2, '0')}.md`)
+    const aRep = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aRep.ok, aRep.error).toBe(true)
+    expect(aRep.deletedRemote).toBe(8)
+    const beforeSeq = (await headJson(env, env.tokenA)).seq
+    const bRep = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(bRep.ok).toBe(false)
+    expect(bRep.error).toBe('delete-guard')
+    // Nothing deleted locally yet, batch recorded, hub tombstones remain, cursor not advanced past the blocked seq.
+    for (let i = 0; i < 12; i++) expect(B.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(true)
+    const batches = B.engine.listDeletionBatches().filter((b) => b.direction === 'remote' && b.peerId === peerB.id)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]!.files).toHaveLength(8)
+    expect(batches[0]!.count).toBe(8)
+    const st = await status(env)
+    expect(st.seq).toBe(beforeSeq)
+    expect(st.devices.find((d: { deviceId: string }) => d.deviceId === 'device-b').cursor).toBeLessThan(beforeSeq)
+    return { env, A, B, aT, bT, peerA, peerB, batchId: batches[0]!.id, beforeSeq }
+  }
+
+  it('confirmDeletionBatch(id, hubTransport) re-reads hub, trashes the approved files and the next sync converges + confirms cursor', async () => {
+    const { env, B, bT, peerB, batchId, beforeSeq } = await blockedSetup()
+    const ok = await B.engine.confirmDeletionBatch(batchId, bT)
+    expect(ok).toBe(true)
+    for (let i = 0; i < 8; i++) expect(B.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(false)
+    for (let i = 8; i < 12; i++) expect(B.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(true)
+    expect(B.engine.listDeletionBatches().find((b) => b.id === batchId)).toBeUndefined()
+    const res = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(res.ok, res.error).toBe(true)
+    expect(res.conflicts).toBe(0)
+    const st = await status(env)
+    expect(st.seq).toBe(beforeSeq)
+    expect(st.devices.find((d: { deviceId: string }) => d.deviceId === 'device-b').cursor).toBe(beforeSeq)
+  })
+
+  it('keepDeletionBatch(id, hubTransport) keeps local files, queues resolved pending pushes, resurrects hub entries via commitPending and reaches A', async () => {
+    const { env, A, B, aT, bT, peerA, peerB, batchId } = await blockedSetup()
+    const ok = await B.engine.keepDeletionBatch(batchId, bT)
+    expect(ok).toBe(true)
+    expect(B.engine.listDeletionBatches().find((b) => b.id === batchId)).toBeUndefined()
+    for (let i = 0; i < 12; i++) expect(B.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(true)
+    const queued = B.state.pendingPush.filter((p) => p.peerId === peerB.id && p.kind === 'file')
+    expect(queued).toHaveLength(8)
+    expect(queued.every((p) => p.resolved === true)).toBe(true)
+
+    const res = await B.engine.syncHubPeer(peerB, bT, true)
+    expect(res.ok, res.error).toBe(true)
+    expect(res.conflicts).toBe(0)
+    const hd = await headJson(env, env.tokenA)
+    const live = hd.entries.filter((e: { key: string; deleted: boolean }) => e.key !== '_vaultmeta' && !e.deleted)
+    expect(live).toHaveLength(12)
+    expect(hd.entries.filter((e: { key: string; deleted: boolean }) => e.key !== '_vaultmeta' && e.deleted)).toHaveLength(0)
+    for (let i = 0; i < 12; i++) expect(B.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(true)
+
+    // A deleted these 8 locally; after B's keep resurrects them on the hub, A pulls them back.
+    const aRes = await A.engine.syncHubPeer(peerA, aT, true)
+    expect(aRes.ok, aRes.error).toBe(true)
+    for (let i = 0; i < 8; i++) expect(A.port.files.has(`notes/f${String(i).padStart(2, '0')}.md`)).toBe(true)
+    const st = await status(env)
+    expect(st.devices.find((d: { deviceId: string }) => d.deviceId === 'device-b').cursor).toBe(st.seq)
+  })
+})
