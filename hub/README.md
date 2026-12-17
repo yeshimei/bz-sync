@@ -42,8 +42,8 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 
 ### 管理员令牌
 
-- **首次启动**未设置 `BZ_HUB_ADMIN_TOKEN`：进程生成 32 字节随机令牌（base64url，43 字符），**仅在启动输出里打印一次**，`hub.json` 只存它的 `sha256`；重启后不再打印、也无法从磁盘还原。请立刻离线保存。
-- 推荐部署时通过 `BZ_HUB_ADMIN_TOKEN` 注入（至少 32 个可打印字符；不满足拒绝启动）。环境变量提供时以它的哈希为准并更新 `hub.json` 里旧哈希；进程不会把 env 令牌打印出来。
+- **首次启动**未设置 `BZ_HUB_ADMIN_TOKEN`：进程生成 32 字节随机令牌（base64url，43 字符），**仅在启动输出里打印一次**，`hub.json` 只存它的 `sha256`；重启后不再打印、也无法从磁盘还原。请立刻离线保存。首次 `hub.json` 的写入延后到所有 vault 校验/加载成功之后：若 dataDir 里已有损坏的 vault 导致启动失败，不会留下一个没人见过明文的自动生成 hash；移除坏 vault 后重启会重新生成并打印可用令牌（也可随时用 `BZ_HUB_ADMIN_TOKEN` 指定/轮换）。
+- 推荐部署时通过 `BZ_HUB_ADMIN_TOKEN` 注入：**32–4096 个可见非空白 ASCII 字符**（`0x21..0x7e`；不能含空格、制表、换行、控制字符，须能被 `Authorization: Bearer <token>` 原样携带）；不满足启动即失败。环境变量提供时以它的哈希为准并更新 `hub.json` 里旧哈希；进程不会把 env 令牌打印出来。
 - 管理员令牌用于建库、注册/吊销设备、查状态；**不能**作为设备令牌跑设备接口。丢失时停服后用 `BZ_HUB_ADMIN_TOKEN` 设新值启动即可轮换（不涉及 VK/设备令牌）。
 
 ### 停止
@@ -79,11 +79,14 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 - **服务端零知识**：Hub 不存 VK、不派生 key、不解析密文。`vault.json` 里只有随机 vaultId、token 哈希、设备平台/时间/游标、邀请元数据与密文大小等运营数据；不存路径/库名/笔记/记录/明文哈希。
 - 设备 token 由 hub 生成（32 字节随机 base64url），**只在注册/入网响应里返回一次**，只存 `sha256`；`Authorization: Bearer <deviceToken>`。管理员令牌同理只存 `sha256`。
 - 吊销立即生效（旧 token 再请求返回 `401 device-revoked`）；管理员给已存在 deviceId 重新注册会换新 token、清 `revokedAt`、把 `cursor` 归零，旧 token 立即失效。被吊销设备的已下载内容与 VK 无法收回（H1 尚无内容接口；VK 轮换 v1 不做）。
-- **邀请 secret（lead 修订口径，如实披露）**：`enroll` 的证明是 `HMAC-SHA256(raw inviteSecret 32B, "bz-sync/hub/enroll/v1|"||vaultId||"|"||inviteId||"|"||deviceId)`；HMAC 验证必须持有密钥，因此 hub 在邀请有效期内**在 `vault.json`（0600）里保存 `inviteSecret` 原值**用于验证 proof，而不是只存哈希。原值只在创建邀请的响应里回显那一次；不出现在 `status`/日志/其他查询。兑换成功、过期（`now >= expiresAt`）或已用记录都会被删除 `secret` 字段（启动时、每次 vault 操作时、以及服务内周期 sweep 都会清理）；`secretHash`（sha256）仅作审计/去重，**不用于验证**。记录本身保留以便之后返回 `invite-used` / `invite-expired`。
+- **邀请 secret（lead 修订口径，如实披露）**：`enroll` 的证明是 `HMAC-SHA256(raw inviteSecret 32B, "bz-sync/hub/enroll/v1|"||vaultId||"|"||inviteId||"|"||deviceId)`；HMAC 验证必须持有密钥，因此 hub 在邀请有效期内**在 `vault.json`（0600）里保存 `inviteSecret` 原值**用于验证 proof，而不是只存哈希。原值只在创建邀请的响应里回显那一次；不出现在 `status`/日志/其他查询。兑换成功、过期（`now >= expiresAt`）或已用记录都会被删除 `secret` 字段（启动时、每次 vault 操作时、以及**周期 sweep** 都会清理；CLI/`runCli` 默认 60 秒 timer，`INVITE_SWEEP_INTERVAL_MS`，测试用短 interval 走真实 `runCli` 路径验证）；`secretHash`（sha256）仅作审计/去重，**不用于验证**。记录本身保留以便之后返回 `invite-used` / `invite-expired`。
   - **风险**：有效期内（默认 600 秒、最多 3600 秒）能读到 hub 数据盘/进程内存的人可以抢先兑换未使用的邀请。这与邀请链接/二维码泄露同一量级；请把数据目录当敏感目录、把邀请当一次性密码，并用私密渠道发送二维码/链接。
   - 邀请深链还会携带 **VK（恢复码）**——链接等同于「入网后可读全库的钥匙」。只展示一次、10 分钟过期、单次使用，过时/用后立即失效；不要贴到群聊或长期记录。Hub 本身既看不到 VK 也无法轮换它。
 - **HTTP 安全**：无 CORS 通配（不发 `Access-Control-Allow-Origin`），`X-Content-Type-Options: nosniff`，`Cache-Control: no-store`。错误体不返回堆栈、不回显 token/secret/proof/body；JSON 请求体上限默认 256 KiB（超 `413 too-large`）。
-- **日志**：默认只输出每请求一行结构化信息（时间/级别/方法/**路由模板**/状态码/耗时/远端地址/vaultId 前 8/deviceId 前 8）。不记 `Authorization`、header、body、query、token、secret、proof、完整路径或库名。`BZ_HUB_TRUST_PROXY=1` 时用 `X-Forwarded-For` 第一跳作为 remote（同时用于 enroll 按 IP 限速）。
+- **原型污染防护（H1 review M-2）**：`deviceId` 除字符集/长度外，还拒绝 `.`/`..` 以及 `Object.prototype` 自带键名（`__proto__`、`constructor`、`prototype`、`toString`、`valueOf`、`hasOwnProperty`、`__defineGetter__` 等）；register/enroll 返回 `400`，revoke 保留键按不存在设备返回 `404`。所有 `devices`/`invites` 查找都先 `Object.hasOwn`（写入前已校验/生成 id），启动加载旧 `vault.json` 若含保留键直接 fail-closed（`corrupt-vault`）——不依赖单一防线。
+- **日志**：默认只输出每请求一行结构化信息（时间/级别/方法/**路由模板**/状态码/耗时/远端地址/vaultId 前 8/deviceId 前 8）。不记 `Authorization`、header、body、query、token、secret、proof、完整路径或库名。
+- **`BZ_HUB_TRUST_PROXY=1` 部署前提（H1 review L-2）**：只有在前面的可信反向代理**覆盖/清洗** `X-Forwarded-For`（而不是 `$proxy_add_x_forwarded_for` 这类追加）**且 hub 只监听回环/受信内网**时才可启用。启用后 remote 与 enroll IP 限速取 XFF 最左跳；若客户端可自带左值或直连 hub，就可伪造不同 IP 绕过 enroll 10 次/分并撑大限速桶。该头**绝不用于鉴权**（鉴权只用 Bearer token）。默认关闭时用 socket remoteAddress。
+- **请求体/超时部署风险（H1 review L-3）**：超限 body 会被读完并丢弃（分块累计、内存有界）后才返回 `413 too-large`，不会提前断连；请在反向代理设置请求体上限与读写超时，别把 Node 端口直接暴露公网（默认只监听 loopback，非 loopback 需显式 `--allow-insecure-local` + TLS 反代）。
 
 ## 5. API 一览（`/bz/v1`，`bz-hub/1`）
 
@@ -96,11 +99,11 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 | `POST /bz/v1/admin/vaults` | `Bearer <admin>` | `{vaultId, device:{deviceId,platform}}` | `201 {ok:true,vaultId,seq:0,deviceToken}`；重复 `409 vault-exists` |
 | `POST /bz/v1/admin/vaults/:id/devices` | admin | `{deviceId,platform}` | `200 {ok:true,deviceToken}`；同 deviceId 旧 token 作废、清吊销、cursor=0 |
 | `POST /bz/v1/admin/vaults/:id/devices/:deviceId/revoke` | admin | — | `200 {ok:true}`（幂等；未知设备 `404 not-found`） |
-| `GET /bz/v1/admin/vaults/:id/status` | admin | — | `200 {ok:true,seq,devices:[{deviceId,cursor,lastSeenAt,revoked}],bytes:0,quota}` |
+| `GET /bz/v1/admin/vaults/:id/status` | admin | — | `200 {ok:true,seq,devices:[{deviceId,cursor,lastSeenAt,revoked}],bytes,quota}`（H2 起 `bytes` 为已完成 blob 实际字节；H1 时恒 0） |
 | `POST /bz/v1/invites` | `Bearer <device>`（vault 取自 token） | `{ttlSec?,maxUses?}`；ttlSec 默认 600、整数 1..3600；maxUses 仅 `1` | `201 {ok:true,inviteId,secret,expiresAt}`（secret 只回一次；`expiresAt = now + ttlSec*1000`） |
 | `POST /bz/v1/enroll` | 无（邀请证明 + IP 限速） | `{vaultId,inviteId,deviceId,platform,proof}` | `201 {ok:true,deviceId,token}`（`token` 只回一次） |
 
-`platform` ∈ `desktop|mobile`。`vaultId` = 16 随机字节 base64url 无填充（22 字符）；`deviceId` = `[A-Za-z0-9_.:-]{1,128}`（不含 `|`）；`inviteId` = `[A-Za-z0-9_-]{1,128}`（服务端生成 16 字节随机 → 22 字符）；`deviceToken`/`secret` = 32 字节随机 base64url（43 字符）；`proof` = 43 字符 base64url。
+`platform` ∈ `desktop|mobile`。`vaultId` = 16 随机字节 base64url 无填充（22 字符）；`deviceId` = `[A-Za-z0-9_.:-]{1,128}` 且**不是** `.`/`..`/`Object.prototype` 保留键名（`__proto__`、`constructor`、`prototype`、`toString` 等）；`inviteId` = `[A-Za-z0-9_-]{1,128}`（服务端生成 16 字节随机 → 22 字符；同样拒绝保留键）；`deviceToken`/`secret` = 32 字节随机 base64url（43 字符）；`proof` = 43 字符 base64url。管理员令牌 = 32–4096 个可见非空白 ASCII。
 
 ### 错误与状态码
 
@@ -116,11 +119,11 @@ node hub/dist/cli.mjs serve --data D:\bz-hub-data --port 8787 --host 127.0.0.1
 | 405 | `method-not-allowed` | 已知路径用了不支持的方法（无 CORS `OPTIONS` 预检） |
 | 409 | `vault-exists` | 管理员建库时 vaultId 已存在 |
 | 409 | `device-exists` | enroll 的 deviceId 已存在（**仅在 proof 正确后**才返回；含已吊销设备） |
-| 413 | `too-large` | 请求体超过上限（默认 256 KiB） |
+| 413 | `too-large` | 请求体超过上限（默认 256 KiB；读完丢弃后返回，见 L-3） |
 | 429 | `rate-limited` | 每设备发邀请 5 次/分；enroll 每 IP 10 次/分。响应带 `Retry-After` 头（秒）与 `error.retryAfterSec` |
 | 500 | `internal-error` | 未预期错误（不回堆栈/详情） |
 
-**限速细节**：固定窗口；邀请按 `(vaultId, deviceId)`，认证成功后**每一次**创建尝试都计数（包括随后的 400 坏 body）；enroll 按客户端 IP，**最先检查**，所有尝试（含坏 body/错 proof）都计数。窗口从该 key 的第一次尝试起算 60 秒。`BZ_HUB_TRUST_PROXY=1` 时 enroll 的 IP 取 `X-Forwarded-For` 第一跳，否则取 socket remoteAddress。
+**限速细节**：固定窗口；邀请按 `(vaultId, deviceId)`，认证成功后**每一次**创建尝试都计数（包括随后的 400 坏 body）；enroll 按客户端 IP，**最先检查**，所有尝试（含坏 body/错 proof）都计数。窗口从该 key 的第一次尝试起算 60 秒。`BZ_HUB_TRUST_PROXY=1` 时 enroll 的 IP 取 `X-Forwarded-For` 第一跳，否则取 socket remoteAddress（启用前提见 §4 的 L-2 警示）。限速器在周期 sweep 中 `prune(now)` 清掉过期桶；`FixedWindowRateLimiter` 默认最多 10000 个桶，建新桶前先 prune，仍满则淘汰窗口最早的桶（防止内存无限增长）。
 
 **enroll 的判定顺序**（在 vault 锁内）：vault/invite 存在性 → 已用 `invite-used` → 过期 `invite-expired` → 恒定时间校验 proof（错 → `invite-invalid`）→ 设备已存在 `device-exists` → 成功（标记 `usedAt`/`usedBy`、删除 `secret`、登记设备并生成新 token）。所以错 proof 不会消耗邀请、也不会暴露设备是否存在；邀请过期/已用的 secret 在响应前已删除。
 **设备重新注册（管理员路由）**：同一 `deviceId` 生成新 token（旧 token 作废）、清掉 `revokedAt`、`cursor` 重置为 0；若该 deviceId 之后走 enroll，仍会得到 `device-exists`（恢复/再入网走管理员路由）。
@@ -204,6 +207,7 @@ node scripts/lint-obsidian.mjs                     # 只扫插件 src；hub/ 是
 - **没有** `/head`、`/changes`、`/commit`、blob 上传/下载/续传、cursor 更新、WebSocket 通知（H2–H6）。`seq` 恒为 0、`tombstoneFloor` 恒为 0、`bytes` 恒为 0；`vault.json` 里预留了这些字段但没有 entries/blobs/upload/history 目录。
 - 不提供管理员 status 之外的运维接口（备份导出、配额调整、设备列表别名、Web 管理台）与 Docker/镜像/反代示例脚本；部署方式见 §1/§2 的文字（H7）。
 - 不做 TLS、不自动续期证书、不做 CORS/浏览器管理台；不做多租户/账号/OAuth；不做 VK 轮换、云端历史恢复、GC、跨设备冲突（沿用设计 v1 限制）。
-- 日志默认写 stdout（结构化单行）；没有日志文件轮转；`--trust-proxy` 只影响点分 IP 的第一跳取值与 enroll 限速 bucket，**不用于鉴权**。
+- 日志默认写 stdout（结构化单行）；没有日志文件轮转；`BZ_HUB_TRUST_PROXY=1`（env，不是 CLI flag）只影响 remote 的第一跳取值与 enroll 限速 bucket，**不用于鉴权**（启用前提见 §4 的 L-2 警示）。
 - 邀请/设备记录不做按时间的历史清理（已用/过期邀请记录保留用于返回 `invite-used`/`invite-expired`；只是 secret 字段会被删除）。长时间运行的数据目录体积主要随邀请/设备记录增长，v1 接受。
-- 没有错误上报/指标端点；`429` 的限速状态在进程内存中，重启后清零。
+- 没有错误上报/指标端点；`429` 的限速状态在进程内存中，重启后清零；桶数有上限（invite/enroll 默认 10000，按窗口最早淘汰；上传字节桶随 sweep prune 但未设上限，H2 报告记录）。
+- 超限请求体会被读完丢弃后 `413`（见 L-3）；反向代理应设 body 上限/超时，生产环境不要直连 Node 端口。

@@ -393,6 +393,8 @@ export async function startHubServer(options: HubServerOptions): Promise<HubServ
     options.uploadRateLimit?.windowMs ?? DEFAULT_UPLOAD_RATE_LIMIT.windowMs,
   )
 
+  // 仅当 trustProxy=true 且前面的可信反代**覆盖/清洗** X-Forwarded-For（不是追加）并只让回环/受信内网访问 hub 时才可用；
+  // 取最左跳用于 remote 日志与 enroll IP 限速；绝不用于鉴权（鉴权只用 Bearer token）。
   const remoteOf = (req: IncomingMessage): string | undefined => {
     if (trustProxy) {
       const forwarded = req.headers['x-forwarded-for']
