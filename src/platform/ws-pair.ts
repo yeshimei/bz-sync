@@ -28,6 +28,7 @@ export async function answerPairHello(
   if (!hello.ok) {
     return { frame: encodeWsFrame({ t: 'pair-hello', id, ok: false, error: hello.error }) }
   }
+  rateLimit.rollback(remote)
   return {
     frame: encodeWsFrame({
       t: 'pair-hello',

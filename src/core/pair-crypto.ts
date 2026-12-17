@@ -95,6 +95,15 @@ export function verifyPairProof(expected: string, actual: string): boolean {
   return timingSafeEqual(expected, actual)
 }
 
+/** 新协议专用：目标/应答方用确认码派生的 authKey 对完整 transcript 做域分离 HMAC，证明其校验过确认码。旧 pair 不使用。 */
+export async function makePairServerProof(authKey: Uint8Array, transcript: string): Promise<string> {
+  return hmacBase64(authKey, `bz-sync/pair-lan-server-proof/v1/${transcript}`)
+}
+
+export function verifyPairServerProof(expected: string, actual: string): boolean {
+  return timingSafeEqual(expected, actual)
+}
+
 export async function pairSessionKey(shared: Uint8Array, transcript: string): Promise<Uint8Array> {
   return sha256Bytes(concatBytes([shared, utf8Encode(`bz-sync/pair-key/v2/${transcript}`)]))
 }

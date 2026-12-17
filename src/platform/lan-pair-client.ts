@@ -12,7 +12,9 @@ import {
   createPairKeyPair,
   derivePairSecret,
   makePairProof,
+  makePairServerProof,
   pairAuthKeyForCode,
+  verifyPairServerProof,
   pairSessionKey,
   pairTranscript,
 } from '../core/pair-crypto'
@@ -22,13 +24,13 @@ import { LAN_PAIR_WAIT_TIMEOUT_MS } from './lan-pairing'
 export interface LanPairHooks {
   /** 请求端 UI：提示用户读取目标设备屏幕上的 6 位确认码并输入；只在本地内存返回，不随请求发送 */
   requestCode?: (context: { expiresAt: number }) => Promise<string> | string
-  /** 测试/自动化可直接给出从目标屏幕读到的码（等价 requestCode 立即返回） */
-  code?: string
   onStatus?: (status: 'waiting' | 'allowed') => void
   signal?: AbortSignal
 }
 
 export interface PairWithPeerLanOptions extends LanPairHooks {
+  /** 仅直接调用客户端/测试时直接提供码；生产 host/UI 路径只传 requestCode，不暴露该快捷口 */
+  code?: string
   address: string
   http: HttpFn
   deviceId: string
@@ -226,7 +228,11 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
     await cancelRequest()
     throw error
   }
-  if (requestRes.status !== 200) throw codeError(requestRes, 'pair-failed')
+  if (requestRes.status !== 200) {
+    // R6：非 200 也可能发生在代理/异常服务已落 pending 后；best-effort 取消，再由调用方报原错误
+    await cancelRequest()
+    throw codeError(requestRes, 'pair-failed')
+  }
   // M2：对端已创建 pending 后，任何解析/字段失败都必须 best-effort 取消，别把待确认请求留 10 分钟
   let serverPublicKey = ''
   let salt = ''
@@ -330,9 +336,33 @@ export async function pairWithPeerLan(opts: PairWithPeerLanOptions): Promise<Lan
       proof,
     }, 10_000)
     if (completeRes.status !== 200) throw codeError(completeRes, 'pair-failed')
+    // R1：先解析明文包装并恒定时间验证应答方 serverProof，验证通过前绝不解密/接受 token
+    let rawEnvelope: unknown
+    try {
+      rawEnvelope = JSON.parse(completeRes.text) as unknown
+    } catch {
+      throw new SyncHttpError('pair-server-unverified')
+    }
+    if (!rawEnvelope || typeof rawEnvelope !== 'object' || Array.isArray(rawEnvelope)) {
+      throw new SyncHttpError('pair-server-unverified')
+    }
+    const envelope = rawEnvelope as Record<string, unknown>
+    if (
+      envelope.ok !== true ||
+      typeof envelope.serverProof !== 'string' ||
+      !envelope.serverProof ||
+      typeof envelope.sealed !== 'string' ||
+      !envelope.sealed
+    ) {
+      throw new SyncHttpError('pair-server-unverified')
+    }
+    const expectedServerProof = await makePairServerProof(authKey, transcript)
+    if (!verifyPairServerProof(expectedServerProof, envelope.serverProof)) {
+      throw new SyncHttpError('pair-server-unverified')
+    }
     const shared = await derivePairSecret(keys.privateKey, serverPublicKey)
     const sessionKey = await pairSessionKey(shared, transcript)
-    const parsed = await openValue<PairResponse>(completeRes.text, sessionKey)
+    const parsed = await openValue<PairResponse>(envelope.sealed, sessionKey)
     // H2：绑定校验——解密响应的 peerId/deviceId 必须都是 hello 已验证的目标身份，否则不返回/不落 peer
     if (
       !parsed.ok ||

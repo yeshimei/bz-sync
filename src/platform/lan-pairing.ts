@@ -9,6 +9,7 @@ import {
   createPairKeyPair,
   derivePairSecret,
   makePairProof,
+  makePairServerProof,
   pairAuthKeyForCode,
   pairSessionKey,
   pairTranscript,
@@ -69,6 +70,8 @@ export interface LanPairCompletion {
   ok: true
   info: { deviceId: string; deviceName: string; platform: LanPairPlatform }
   sessionKey: Uint8Array
+  /** R1：authKey 绑定的应答方确认证明（HMAC(authKey, pair-lan-server-proof/v1/完整 transcript)）；不含 code/authKey。 */
+  serverProof: string
   requestId: string
 }
 
@@ -374,6 +377,8 @@ export class LanPairingStore {
       }
       const shared = await derivePairSecret(snapshot.privateKey, snapshot.clientPublicKey)
       const sessionKey = await pairSessionKey(shared, transcript)
+      // R1：只有验证过客户端 proof（即目标码派生 authKey 正确）才生成应答方证明，客户端据此认证应答方校验过确认码
+      const serverProof = await makePairServerProof(authKey, transcript)
       record.status = 'completed'
       this.clearSensitive(record)
       this.pruneTerminal(this.nowFn())
@@ -382,6 +387,7 @@ export class LanPairingStore {
         requestId: record.id,
         info: { deviceId: record.deviceId, deviceName: record.deviceName, platform: record.platform },
         sessionKey,
+        serverProof,
       }
     } catch {
       if (record.status === 'completing') {

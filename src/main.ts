@@ -895,7 +895,6 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         platform: this.isMobile ? 'mobile' : 'desktop',
         expectedDeviceId: peer.deviceId,
         requestCode: hooks.requestCode,
-        code: hooks.code,
         onStatus: hooks.onStatus,
         signal: hooks.signal,
       })
