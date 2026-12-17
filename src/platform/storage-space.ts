@@ -45,6 +45,9 @@ export type StorageSpaceErrorCode =
   | 'record-invalid'
   | 'space-not-configured'
   | 'storage-state-invalid'
+  | 'unsupported-kind'
+  | 'raw-http-unavailable'
+  | 'storage-missing'
 
 export class StorageSpaceError extends Error {
   readonly code: StorageSpaceErrorCode
