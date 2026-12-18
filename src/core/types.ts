@@ -51,7 +51,7 @@ export interface SyncState {
   peers: Record<string, PeerBase>
 }
 
-export type TransportKind = 'http' | 'ws'
+export type TransportKind = 'http' | 'ws' | 'p2p'
 
 export type DeletionBatchDirection = 'remote' | 'local'
 
@@ -95,13 +95,13 @@ export interface VersionEntry {
 export interface PeerConfig {
   id: string
   name: string
-  /** host:port */
+  /** host:port；p2p 传输为 `p2p:<deviceId>` */
   address: string
   token: string
   platform: Platform
   hasServer: boolean
   autoSync: boolean
-  /** 缺省 http，兼容老配置；新配对默认 ws */
+  /** 缺省 http，兼容老配置；新 LAN 配对默认 ws；p2p 为近场直连 */
   transport?: TransportKind
   lastSyncAt?: number
   lastSeenAt?: number
@@ -136,6 +136,10 @@ export interface Settings {
   deleteGuardMin: number
   /** 版本保留天数；默认 30，0=不限（仍受每路径 20 条/全局 100MB 限制） */
   versionRetentionDays: number
+  /** P2P 直连：已配对设备重载后是否自动回连公共/自建信令 */
+  p2pAutoReconnect: boolean
+  /** P2P 信令 MQTT 地址；空数组用内置默认公共 broker，可填自建 wss 地址 */
+  p2pRelayUrls: string[]
 }
 
 export const MAX_MERGE_BYTES = 2 * 1024 * 1024

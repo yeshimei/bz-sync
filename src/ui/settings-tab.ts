@@ -207,6 +207,33 @@ export class SyncSettingTab extends PluginSettingTab {
       }
     }
 
+    new Setting(el).setName(t('settings.p2p.heading')).setHeading()
+    el.createDiv({ text: t('settings.p2p.disclaimer'), cls: 'bz-sync-muted bz-sync-note' })
+    new Setting(el)
+      .setName(t('settings.p2p.autoReconnect'))
+      .setDesc(t('settings.p2p.autoReconnectDesc'))
+      .addToggle((toggle) => {
+        toggle.setValue(this.host.settings.p2pAutoReconnect)
+        toggle.onChange((value) => {
+          this.host.settings.p2pAutoReconnect = value
+          void this.host.saveSettings()
+        })
+      })
+    new Setting(el)
+      .setName(t('settings.p2p.relayUrls'))
+      .setDesc(t('settings.p2p.relayUrlsDesc'))
+      .addTextArea((area) => {
+        area.inputEl.addClass('bz-sync-relay-urls')
+        area.setValue(this.host.settings.p2pRelayUrls.join('\n'))
+        area.onChange((value) => {
+          this.host.settings.p2pRelayUrls = value
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+          void this.host.saveSettings()
+        })
+      })
+
     new Setting(el).setName(t('settings.peers.heading')).setHeading()
     if (this.host.settings.peers.length === 0) {
       el.createDiv({ text: t('settings.peers.empty'), cls: 'bz-sync-muted bz-sync-note' })

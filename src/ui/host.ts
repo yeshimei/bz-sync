@@ -60,6 +60,10 @@ export interface SyncHost {
   restoreVersions(items: Array<{ path: string; hash: string }>): Promise<Array<{ path: string; hash: string; ok: boolean; error?: string }>>
   openVersions(path: string): void
   openRestoreCenter(): void
+  p2pState(): { role: 'host' | 'client' | null; code: string; connected: boolean; peers: string[]; error?: string }
+  startP2PHost(): Promise<void>
+  joinP2P(code: string): Promise<void>
+  stopP2P(): void
   notify(message: string, timeout?: number): void
   openSettings(): void
   /** 可选：让 Obsidian 在插件卸载时自动清理 UI 定时器（设置页附近设备刷新） */

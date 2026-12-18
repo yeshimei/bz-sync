@@ -16,6 +16,7 @@
     "verify": "npm run typecheck && npm test"
   },
   "devDependencies": {
+    "@trystero-p2p/mqtt": "0.27.0",
     "@types/node": "^22.10.0",
     "esbuild": "^0.28.2",
     "obsidian": "^1.14.4",

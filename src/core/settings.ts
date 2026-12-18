@@ -25,6 +25,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     deleteGuardPercent: 30,
     deleteGuardMin: 5,
     versionRetentionDays: 30,
+    p2pAutoReconnect: true,
+    p2pRelayUrls: [],
   }
 }
 
@@ -84,7 +86,7 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     platform,
     hasServer: peer.hasServer !== false,
     autoSync: peer.autoSync !== false,
-    transport: peer.transport === 'ws' ? 'ws' : 'http',
+    transport: peer.transport === 'ws' || peer.transport === 'p2p' ? peer.transport : 'http',
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
     lastFailure,
@@ -148,5 +150,11 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
       value.versionRetentionDays >= 0
         ? Math.min(36500, Math.floor(value.versionRetentionDays))
         : base.versionRetentionDays,
+    p2pAutoReconnect: value.p2pAutoReconnect !== false,
+    p2pRelayUrls: Array.isArray(value.p2pRelayUrls)
+      ? value.p2pRelayUrls
+          .map((item) => String(item || '').trim())
+          .filter((item) => /^wss?:\/\/\S+$/.test(item))
+      : [],
   }
 }

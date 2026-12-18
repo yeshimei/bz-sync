@@ -40,6 +40,7 @@ import {
   type Settings,
   type SyncReport,
   type SyncState,
+  type TransportKind,
   type VersionEntry,
 } from './types'
 import type { JsonRecord } from './types'
@@ -85,6 +86,18 @@ export interface EngineDeps {
     reconnect: false
     downloadSessions?: DownloadResumeStore
   }) => PeerTransport
+  /** 由 main 注入 P2P 直连客户端，core 不直接依赖 Trystero */
+  createP2pClient?: (opts: {
+    address: string
+    token: string
+    deviceId: string
+    deviceName: string
+    platform: 'desktop' | 'mobile'
+    encryption: boolean
+    timeoutMs: number
+  }) => PeerTransport
+  /** 可选角色钩子：决定本轮是否主动向对端发起连接（P2P 角色规则由 main 注入）。 */
+  shouldInitiate?: (peer: PeerConfig) => boolean
   isMobile: boolean
   platform: 'desktop' | 'mobile'
   deviceName: () => string
@@ -845,6 +858,7 @@ export class SyncEngine {
    * 这样两台设备不会同时开工，也不依赖设备 id 的大小。
    */
   shouldInitiate(peer: PeerConfig): boolean {
+    if (this.deps.shouldInitiate) return this.deps.shouldInitiate(peer)
     return peer.hasServer
   }
 
@@ -1013,7 +1027,7 @@ export class SyncEngine {
     at: number,
     manual: boolean,
   ): Promise<void> {
-    const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
+    const primary: TransportKind = peer.transport === 'ws' ? 'ws' : peer.transport === 'p2p' ? 'p2p' : 'http'
     let client: PeerTransport | null = null
     try {
       client = this.makePeerClient(peer, encryption, primary, address)
@@ -1249,11 +1263,11 @@ export class SyncEngine {
     return store
   }
 
-  /** 按 peer 配置选择传输：WS 失败时由调用方回退 HTTP。 */
+  /** 按 peer 配置选择传输：WS 失败时由调用方回退 HTTP；p2p 不回退到 WS/HTTP。 */
   private makePeerClient(
     peer: PeerConfig,
     encryption: boolean,
-    transport: 'ws' | 'http',
+    transport: 'ws' | 'http' | 'p2p',
     address = peer.address,
   ): PeerTransport {
     const base = {
@@ -1269,6 +1283,18 @@ export class SyncEngine {
     if (transport === 'ws') {
       if (!this.deps.createWsClient) throw new Error('ws-unavailable')
       return this.deps.createWsClient({ ...base, reconnect: false })
+    }
+    if (transport === 'p2p') {
+      if (!this.deps.createP2pClient) throw new Error('p2p-unavailable')
+      return this.deps.createP2pClient({
+        address,
+        token: peer.token,
+        deviceId: base.deviceId,
+        deviceName: base.deviceName,
+        platform: base.platform,
+        encryption,
+        timeoutMs: base.timeoutMs,
+      })
     }
     return new PeerClient({ ...base, http: this.deps.http })
   }
@@ -1376,7 +1402,7 @@ export class SyncEngine {
 
   /** 确认远端批次前重新取对端当前清单（WS→HTTP 当轮回退；失败抛错由调用方 fail-closed）。 */
   private async fetchRemoteStateForConfirm(peer: PeerConfig): Promise<Manifest> {
-    const primary: 'ws' | 'http' = peer.transport === 'ws' ? 'ws' : 'http'
+    const primary: TransportKind = peer.transport === 'ws' ? 'ws' : peer.transport === 'p2p' ? 'p2p' : 'http'
     const encryption = this.deps.settings().encryption
     let client: PeerTransport | null = null
     try {

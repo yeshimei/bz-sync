@@ -25,6 +25,7 @@ import { isSamePeerTarget, markPeerAddressGood, recordPeerDiscovery, selectPeerC
 import { buildDiagnostics } from './core/diagnostics'
 import { writeDiagnosticsFiles } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
+import type { ApiDeps } from './platform/api'
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
 import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
 import { diagnosisText, syncErrorReason } from './ui/common'
@@ -33,10 +34,13 @@ import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
 import { ReplayCache } from './platform/replay-cache'
 import { SyncLock } from './platform/sync-lock'
-import { pairWithPeer, SyncHttpError } from './platform/client'
+import { helloPeer, pairWithPeer, PeerClient, SyncHttpError } from './platform/client'
 import { pairWithPeerLan, type LanPairHooks } from './platform/lan-pair-client'
 import { LanPairingStore, type LanPairPendingView } from './platform/lan-pairing'
 import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
+import { P2pLink, type JoinRoomFn } from './platform/p2p-link'
+import { p2pPairPassword, p2pPairRoomId, p2pPassword, p2pRoomId } from './platform/p2p-room'
+import { createP2pInboundHandler } from './platform/p2p-adapter'
 import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
@@ -47,6 +51,7 @@ import { PluginStore } from './platform/storage'
 import { VaultPort } from './platform/vault-port'
 import { createT, type I18nKey, type Lang } from './i18n/strings'
 import { SyncCenterModal } from './ui/center'
+import { P2PModal } from './ui/p2p'
 import { ConflictCenterModal, ResolverModal } from './ui/conflicts'
 import { LogModal } from './ui/log'
 import { SyncSettingTab } from './ui/settings-tab'
@@ -62,6 +67,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   server: SyncServer | null = null
   wsServer: { port: number; close(): void } | null = null
   serverError: string | undefined
+  private p2pLink: P2pLink | null = null
+  private p2pRole: 'host' | 'client' | null = null
+  private p2pCode = ''
+  private p2pPeerId: string | null = null
+  private p2pError: string | undefined
+  private p2pBackoffTimer: number | null = null
+  private p2pBackoffStep = 0
+  private p2pStopped = true
+  private p2pModal: { close(): void } | null = null
 
   private discovery: { close(): void } | null = null
   private discovered = new DiscoveryRegistry()
@@ -121,6 +135,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       notify: (message, timeout) => new Notice(message, timeout),
       translate: (key, vars) => this.t(key as I18nKey, vars),
       createWsClient: (opts) => new WsPeerClient(opts),
+      createP2pClient: (opts) => {
+        const http = this.p2pLink?.http()
+        if (!http) throw new Error('p2p-unavailable')
+        return new PeerClient({ ...opts, http })
+      },
+      shouldInitiate: (peer) => {
+        if (peer.transport === 'p2p') return this.p2pRole === 'client'
+        return peer.hasServer
+      },
       notifyConflicts: (count) => this.notify(this.t('toast.conflict', { n: count }), 6000),
       reloadPlugin: async (id) => {
         const plugins = (this.app as unknown as { plugins: { disablePlugin(id: string): Promise<void>; enablePlugin(id: string): Promise<void> } }).plugins
@@ -157,6 +180,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   override onunload(): void {
     this.engine?.dispose()
+    this.stopP2P()
     this.stopServer()
   }
 
@@ -170,6 +194,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.notify(`bz sync: ${String(error)}`, 8000)
     }
     await this.restartServer()
+    await this.autoStartP2P()
     this.updateStatus()
     if (this.settings.autoSync) this.engine.scheduleSync(3000)
   }
@@ -303,6 +328,24 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       name: this.t('app.cmd.exportDiagnostics'),
       callback: () => void this.exportDiagnostics(),
     })
+    this.addCommand({
+      id: 'open-p2p',
+      name: this.t('p2p.title'),
+      callback: () => this.openP2P(),
+    })
+  }
+
+  openP2P(): void {
+    if (this.p2pModal) {
+      this.p2pModal.close()
+      this.p2pModal = null
+      return
+    }
+    const modal = new P2PModal(this, () => {
+      if (this.p2pModal === modal) this.p2pModal = null
+    })
+    this.p2pModal = modal
+    modal.open()
   }
 
   private setupVaultEvents(): void {
@@ -705,6 +748,268 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     }
   }
 
+  // ───────────────────────────── P2P 近场直连 ─────────────────────────────
+
+  private trysteroJoin: JoinRoomFn | null = null
+
+  private async loadTrystero(): Promise<JoinRoomFn> {
+    if (this.trysteroJoin) return this.trysteroJoin
+    const mod = await import('@trystero-p2p/mqtt')
+    this.trysteroJoin = mod.joinRoom as unknown as JoinRoomFn
+    return this.trysteroJoin
+  }
+
+  p2pState(): { role: 'host' | 'client' | null; code: string; connected: boolean; peers: string[]; error?: string } {
+    const state = this.p2pLink?.state()
+    return {
+      role: this.p2pRole,
+      code: this.p2pCode,
+      connected: state?.connected ?? false,
+      peers: state?.peers ?? [],
+      error: this.p2pError,
+    }
+  }
+
+  private logP2P(message: string): void {
+    console.debug(`[bz sync p2p] ${message}`)
+  }
+
+  private async buildP2pLink(roomId: string, password: string): Promise<P2pLink> {
+    const join = await this.loadTrystero()
+    let hadPeer = false
+    const link = new P2pLink(
+      { roomId, password, relayUrls: this.settings.p2pRelayUrls },
+      join,
+      {
+        log: (message) => this.logP2P(message),
+        onPeerChange: (state) => {
+          if (state.connected) {
+            hadPeer = true
+            this.p2pBackoffStep = 0
+          } else if (hadPeer) {
+            hadPeer = false
+            this.scheduleP2PBackoff()
+          }
+          this.updateStatus()
+          this.notifyPeersChanged()
+        },
+      },
+    )
+    const handler = createP2pInboundHandler(this.syncApiDeps(), {
+      pairSessions: this.pairSessions,
+      pairRateLimit: this.pairRateLimit,
+      replayCache: this.replayCache,
+    })
+    link.onRequest((req) => handler(req, { peerId: this.p2pPeerId ?? 'p2p' }))
+    return link
+  }
+
+  /** 已配对的 P2P 设备重载后自动回连；超过一台 P2P 设备时 fail-closed，不挑第一台。 */
+  private async autoStartP2P(): Promise<void> {
+    if (this.p2pLink || this.p2pStopped || !this.settings.p2pAutoReconnect) return
+    const peers = this.settings.peers.filter(
+      (peer) => peer.transport === 'p2p' || peer.address.startsWith('p2p:'),
+    )
+    if (peers.length > 1) {
+      this.logP2P('auto reconnect skipped: multiple p2p peers')
+      return
+    }
+    const peer = peers[0]
+    if (!peer?.token) return
+    const remoteId = peer.id
+    const role: 'host' | 'client' = this.state.deviceId < remoteId ? 'host' : 'client'
+    await this.openPersistentP2P(peer, remoteId, role)
+  }
+
+  private async openPersistentP2P(peer: PeerConfig, remoteId: string, role: 'host' | 'client'): Promise<void> {
+    this.stopP2P()
+    this.p2pStopped = false
+    this.p2pRole = role
+    this.p2pError = undefined
+    const roomId = p2pPairRoomId(this.state.deviceId, remoteId, peer.token)
+    const password = p2pPairPassword(peer.token)
+    let link: P2pLink | null = null
+    try {
+      link = await this.buildP2pLink(roomId, password)
+      link.start()
+      this.p2pLink = link
+      const peerId = await link.waitForPeer(15_000)
+      link.bindDevice(remoteId, peerId)
+      this.p2pPeerId = peerId
+      this.p2pBackoffStep = 0
+      this.logP2P(`p2p persistent ${role} connected to ${remoteId}`)
+    } catch (error) {
+      link?.close()
+      if (this.p2pLink === link) this.p2pLink = null
+      this.p2pError = error instanceof Error ? error.message : String(error)
+      this.scheduleP2PBackoff()
+    }
+  }
+
+  /** 首次配对：本机作主机，展示六位码等待对端填入。 */
+  async startP2PHost(): Promise<void> {
+    this.stopP2P()
+    this.p2pStopped = false
+    this.p2pRole = 'host'
+    this.p2pError = undefined
+    const info = this.ensurePairCode()
+    this.p2pCode = info.code
+    try {
+      const link = await this.buildP2pLink(p2pRoomId(info.code), p2pPassword(info.code))
+      link.start()
+      this.p2pLink = link
+      this.notify(this.t('p2p.hostStarted', { code: info.code }))
+    } catch (error) {
+      this.p2pError = error instanceof Error ? error.message : String(error)
+      this.stopP2P()
+      throw error
+    }
+  }
+
+  /** 首次配对：对端作主机，本机填六位码经 P2P 完成配对 v2。 */
+  async joinP2P(code: string): Promise<void> {
+    if (!/^\d{6}$/.test(code)) throw new Error('p2p-code-invalid')
+    this.stopP2P()
+    this.p2pStopped = false
+    this.p2pRole = 'client'
+    this.p2pCode = code
+    this.p2pError = undefined
+    const link = await this.buildP2pLink(p2pRoomId(code), p2pPassword(code))
+    link.start()
+    this.p2pLink = link
+    try {
+      const peerId = await link.waitForPeer(15_000)
+      const http = link.http()
+      const hello = await helloPeer({ address: `p2p:${peerId}`, http, timeoutMs: 8_000 })
+      link.bindDevice(hello.deviceId, peerId)
+      this.p2pPeerId = peerId
+      const paired = await pairWithPeer({
+        address: `p2p:${hello.deviceId}`,
+        code,
+        deviceId: this.state.deviceId,
+        deviceName: this.settings.deviceName,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+        encryption: this.settings.encryption,
+        http,
+      })
+      const existing = this.settings.peers.find((peer) => peer.id === hello.deviceId)
+      if (existing) {
+        existing.address = `p2p:${hello.deviceId}`
+        existing.transport = 'p2p'
+        existing.hasServer = true
+      } else {
+        this.settings.peers.push({
+          id: hello.deviceId,
+          name: paired.deviceName,
+          address: `p2p:${hello.deviceId}`,
+          token: paired.token,
+          platform: paired.platform,
+          hasServer: true,
+          autoSync: true,
+          transport: 'p2p',
+        })
+      }
+      await this.saveSettings()
+      this.notifyPeersChanged()
+      this.notify(this.t('p2p.joined', { name: paired.deviceName }))
+    } catch (error) {
+      this.p2pError = error instanceof Error ? error.message : String(error)
+      this.stopP2P()
+      throw error
+    }
+  }
+
+  private scheduleP2PBackoff(): void {
+    if (this.p2pStopped || this.p2pBackoffTimer !== null) return
+    const delays = [1_000, 2_000, 5_000, 10_000, 30_000]
+    const delay = delays[Math.min(this.p2pBackoffStep, delays.length - 1)]
+    this.p2pBackoffStep += 1
+    this.p2pBackoffTimer = window.setTimeout(() => {
+      this.p2pBackoffTimer = null
+      void this.autoStartP2P()
+    }, delay)
+  }
+
+  stopP2P(): void {
+    this.p2pStopped = true
+    if (this.p2pBackoffTimer !== null) {
+      window.clearTimeout(this.p2pBackoffTimer)
+      this.p2pBackoffTimer = null
+    }
+    this.p2pLink?.close()
+    this.p2pLink = null
+    this.p2pRole = null
+    this.p2pCode = ''
+    this.p2pPeerId = null
+    this.p2pError = undefined
+    this.p2pBackoffStep = 0
+  }
+
+  /** HTTP 服务端与 P2P 入站共用同一组引擎依赖；配对/限流/重放/锁实例也是同一份。 */
+  private syncApiDeps(): ApiDeps {
+    return {
+      deviceId: this.state.deviceId,
+      deviceName: () => this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      encryption: this.settings.encryption,
+      getManifest: () => this.engine.manifest(),
+      readFile: (path) => this.readVaultFile(path),
+      readFileCached: (path) => this.readVaultFileCached(path),
+      writeFile: async (path, bytes, peerId) => {
+        await this.engine.applyIncomingFile(path, bytes, peerId)
+        this.invalidateVaultFile(normalizeVaultPath(path))
+      },
+      deleteFile: async (path, peerId) => {
+        await this.engine.applyIncomingDelete(path, peerId)
+        this.invalidateVaultFile(normalizeVaultPath(path))
+      },
+      getData: async (collection, ids) => this.engine.incomingData(collection, ids),
+      putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
+      commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
+      getPairCode: () => this.ensurePairCode(),
+      hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
+      pair: async (info) => {
+        const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
+        const token = existing?.token ?? randomHex(24)
+        if (!existing) {
+          this.settings.peers.push({
+            id: info.deviceId,
+            name: info.deviceName || 'device',
+            address: '',
+            token,
+            platform: info.platform,
+            hasServer: false,
+            autoSync: true,
+          })
+          await this.saveSettings()
+          this.notify(this.t('toast.paired', { name: info.deviceName }))
+          this.updateStatus()
+          this.notifyPeersChanged()
+        }
+        if (this.p2pLink) {
+          const record = this.settings.peers.find((peer) => peer.id === info.deviceId)
+          if (record) {
+            record.address = `p2p:${info.deviceId}`
+            record.transport = 'p2p'
+            record.hasServer = false
+          }
+        }
+        return { token, peerId: this.state.deviceId }
+      },
+      findPeerByKey: (key, encrypted) => {
+        for (const peer of this.settings.peers) {
+          const expected = encrypted ? keyIdOf(peer.token) : peer.token
+          if (timingSafeEqual(expected, key)) return { id: peer.id, token: peer.token }
+        }
+        return null
+      },
+      checkReplay: (peerId, nonce, timestamp) => this.replayCache.accept(peerId, nonce, timestamp),
+      syncLock: this.syncLock,
+      maxUploadBytes: () => this.settings.maxFileMB * 1024 * 1024,
+      log: (message) => console.debug(`[bz sync] ${message}`),
+    }
+  }
+
   async restartServer(): Promise<void> {
     if (this.starting) return
     this.stopServer()
@@ -723,61 +1028,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     try {
       const deps: ServerDeps = {
         http,
-        deviceId: this.state.deviceId,
-        deviceName: () => this.settings.deviceName,
-        platform: this.isMobile ? 'mobile' : 'desktop',
-        encryption: this.settings.encryption,
-        getManifest: () => this.engine.manifest(),
-        readFile: (path) => this.readVaultFile(path),
-        readFileCached: (path) => this.readVaultFileCached(path),
-        writeFile: async (path, bytes, peerId) => {
-          await this.engine.applyIncomingFile(path, bytes, peerId)
-          this.invalidateVaultFile(normalizeVaultPath(path))
-        },
-        deleteFile: async (path, peerId) => {
-          await this.engine.applyIncomingDelete(path, peerId)
-          this.invalidateVaultFile(normalizeVaultPath(path))
-        },
-        getData: async (collection, ids) => this.engine.incomingData(collection, ids),
-        putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
-        commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
-        getPairCode: () => this.ensurePairCode(),
-        hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
+        ...this.syncApiDeps(),
         lanPairing: this.lanPairing,
-        pair: async (info) => {
-          const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
-          const token = existing?.token ?? randomHex(24)
-          if (!existing) {
-            this.settings.peers.push({
-              id: info.deviceId,
-              name: info.deviceName || 'device',
-              address: '',
-              token,
-              platform: info.platform,
-              hasServer: false,
-              autoSync: true,
-            })
-            await this.saveSettings()
-            this.notify(this.t('toast.paired', { name: info.deviceName }))
-            this.updateStatus()
-            this.notifyPeersChanged()
-          }
-          return { token, peerId: this.state.deviceId }
-        },
-        findPeerByKey: (key, encrypted) => {
-          for (const peer of this.settings.peers) {
-            const expected = encrypted ? keyIdOf(peer.token) : peer.token
-            if (timingSafeEqual(expected, key)) return { id: peer.id, token: peer.token }
-          }
-          return null
-        },
         pairSessions: this.pairSessions,
         pairRateLimit: this.pairRateLimit,
         replayCache: this.replayCache,
         syncLock: this.syncLock,
-        checkReplay: (peerId, nonce, timestamp) => this.replayCache.accept(peerId, nonce, timestamp),
-        maxUploadBytes: () => this.settings.maxFileMB * 1024 * 1024,
-        log: (message) => console.debug(`[bz sync] ${message}`),
       }
       const server = await startSyncServer(deps, this.settings.port || DEFAULT_PORT)
       this.server = server
