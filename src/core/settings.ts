@@ -65,17 +65,24 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     const at = typeof peer.lastFailure.at === 'number' && Number.isFinite(peer.lastFailure.at) ? peer.lastFailure.at : null
     if (at !== null) lastFailure = { code: code === 'ok' ? 'unknown' : code, at }
   }
-  const address = normalizeAddress(String(peer.address || ''))
+  const transport: NonNullable<PeerConfig['transport']> =
+    peer.transport === 'ws' || peer.transport === 'p2p' ? peer.transport : 'http'
+  // p2p 设备地址是逻辑地址 p2p:<deviceId>，不走 host:port 归一；旧数据被洗空或写坏时按设备 id 补回
+  const isP2p = transport === 'p2p'
+  const address = isP2p ? `p2p:${String(peer.id)}` : normalizeAddress(String(peer.address || ''))
   // 旧配置没有 lastGoodAddress → 从合法 address 迁移；显式存在但非法的坏值丢弃，不回退成别的值
+  // p2p 设备没有「上次可用 / 发现候补」概念，历史残留的候补地址一律清掉
   let lastGoodAddress: string | undefined
-  if (peer.lastGoodAddress === undefined || peer.lastGoodAddress === null) {
-    if (address) lastGoodAddress = address
-  } else if (typeof peer.lastGoodAddress === 'string') {
-    const good = normalizeAddress(peer.lastGoodAddress)
-    if (good) lastGoodAddress = good
+  if (!isP2p) {
+    if (peer.lastGoodAddress === undefined || peer.lastGoodAddress === null) {
+      if (address) lastGoodAddress = address
+    } else if (typeof peer.lastGoodAddress === 'string') {
+      const good = normalizeAddress(peer.lastGoodAddress)
+      if (good) lastGoodAddress = good
+    }
   }
   const lastDiscoveredAddress =
-    typeof peer.lastDiscoveredAddress === 'string'
+    !isP2p && typeof peer.lastDiscoveredAddress === 'string'
       ? normalizeAddress(peer.lastDiscoveredAddress) || undefined
       : undefined
   return {
@@ -86,7 +93,7 @@ function normalizePeer(raw: unknown): PeerConfig | null {
     platform,
     hasServer: peer.hasServer !== false,
     autoSync: peer.autoSync !== false,
-    transport: peer.transport === 'ws' || peer.transport === 'p2p' ? peer.transport : 'http',
+    transport,
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
     lastFailure,

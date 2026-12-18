@@ -5,9 +5,21 @@ import type { PeerConfig } from './types'
 export type PeerAddressSource = 'current' | 'last-good' | 'discovered'
 
 export interface PeerAddressCandidate {
-  /** 归一后的 host:port */
+  /** 归一后的 host:port；p2p 设备为 `p2p:<deviceId>` */
   address: string
   source: PeerAddressSource
+}
+
+const P2P_ADDRESS_PATTERN = /^p2p:[A-Za-z0-9]{8,64}$/
+
+/** P2P 设备的逻辑地址（`p2p:<deviceId>`）：不是 host:port，不走网络地址校验。 */
+export function normalizeP2pAddress(raw: string | undefined): string {
+  const value = String(raw ?? '').trim()
+  return P2P_ADDRESS_PATTERN.test(value) ? value : ''
+}
+
+function normalizeCandidateAddress(raw: string | undefined): string {
+  return normalizeP2pAddress(raw) || normalizeAddress(String(raw ?? ''))
 }
 
 /** 候选顺序：当前 address → 上次可用 lastGoodAddress → 最近发现且 deviceId 匹配的 lastDiscoveredAddress。
@@ -19,7 +31,7 @@ export function peerAddressCandidates(
   const seen = new Set<string>()
   const add = (raw: string | undefined, source: PeerAddressSource): void => {
     if (!raw) return
-    const address = normalizeAddress(raw)
+    const address = normalizeCandidateAddress(raw)
     if (!address || seen.has(address)) return
     seen.add(address)
     out.push({ address, source })

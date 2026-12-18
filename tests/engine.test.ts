@@ -4350,3 +4350,70 @@ describe('S8 review-2 R2: gcBlobs never deletes blobs when version index flush f
     }
   })
 })
+
+describe('p2p sync entry', () => {
+  it('p2p 设备的 syncPeer / syncAll 不再报 peer-not-paired，而是进入注入的 P2P 客户端', async () => {
+    const port = new MemoryPort({ 'note.md': '# note' })
+    const state = emptyState('0011223344556677')
+    const remoteId = 'a1b2c3d4e5f60718'
+    const settings = defaultSettings('本机')
+    settings.deviceName = '本机'
+    settings.peers.push({
+      id: remoteId,
+      name: '云上',
+      address: `p2p:${remoteId}`,
+      token: 'p2p-token',
+      platform: 'desktop',
+      hasServer: false,
+      autoSync: true,
+      transport: 'p2p',
+    })
+    const calls: Array<{ address: string; token: string; deviceId: string; encryption: boolean }> = []
+    const engine = new SyncEngine({
+      port,
+      store: new PluginStore(port, '.obsidian/plugins/bz-sync'),
+      configDir: '.obsidian',
+      settings: () => settings,
+      state,
+      saveState: async () => {},
+      saveSettings: async () => {},
+      http: async () => {
+        throw new Error('http-must-not-be-used')
+      },
+      createP2pClient: (opts) => {
+        calls.push({ address: opts.address, token: opts.token, deviceId: opts.deviceId, encryption: opts.encryption })
+        throw new Error('p2p-unavailable')
+      },
+      shouldInitiate: (peer) => peer.transport === 'p2p',
+      isMobile: false,
+      platform: 'desktop',
+      deviceName: () => settings.deviceName,
+      notify: () => {},
+      reloadPlugin: async () => {},
+      onStatus: () => {},
+      log: () => {},
+    })
+    await engine.init()
+    try {
+      const report = await engine.syncPeer(remoteId, true)
+      expect(report.ok).toBe(false)
+      expect(report.error).toBe('p2p-unavailable')
+      expect(calls).toEqual([
+        { address: `p2p:${remoteId}`, token: 'p2p-token', deviceId: '0011223344556677', encryption: true },
+      ])
+
+      // 非加密模式：p2p 是当前地址，不被候补过滤丢掉
+      settings.encryption = false
+      const plain = await engine.syncPeer(remoteId, true)
+      expect(plain.error).toBe('p2p-unavailable')
+      expect(calls).toHaveLength(2)
+      expect(calls[1]?.encryption).toBe(false)
+
+      const reports = await engine.syncAll(true)
+      expect(reports.map((item) => item.error)).toEqual(['p2p-unavailable'])
+      expect(calls).toHaveLength(3)
+    } finally {
+      engine.dispose()
+    }
+  })
+})

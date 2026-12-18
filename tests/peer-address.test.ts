@@ -57,6 +57,21 @@ describe('peer address memory', () => {
     ])
   })
 
+  it('p2p 设备地址作为唯一当前候选；非法 p2p 地址不作为候选', () => {
+    const p2p = makePeer({
+      transport: 'p2p',
+      address: 'p2p:1122334455667788',
+      lastGoodAddress: undefined,
+      lastDiscoveredAddress: undefined,
+    })
+    expect(peerAddressCandidates(p2p)).toEqual([{ address: 'p2p:1122334455667788', source: 'current' }])
+    expect(selectPeerCandidateAddresses(p2p, false)).toEqual(['p2p:1122334455667788'])
+    expect(peerAddressCandidates(makePeer({ transport: 'p2p', address: 'p2p:' }))).toEqual([])
+    expect(peerAddressCandidates(makePeer({ transport: 'p2p', address: 'p2p:bad value' }))).toEqual([])
+    expect(peerAddressCandidates(makePeer({ transport: 'p2p', address: 'p2p:abc/../def' }))).toEqual([])
+    expect(peerAddressCandidates(makePeer({ transport: 'p2p', address: `p2p:${'a'.repeat(65)}` }))).toEqual([])
+  })
+
   it('发现到已配对设备只写合法候补地址，绝不改当前 address 或上次可用地址', () => {
     const peer = makePeer()
     expect(recordPeerDiscovery(peer, 'http://192.168.1.9:8747/')).toBe(true)

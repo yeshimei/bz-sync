@@ -48,6 +48,37 @@ describe('settings peer diagnostics', () => {
     ])
   })
 
+  it('p2p 设备重载后保留 p2p:<deviceId> 地址，不带候补地址；地址为空时补回', () => {
+    const settings = normalizeSettings({
+      peers: [
+        { id: '1122334455667788', name: '云上', token: 't', address: 'p2p:1122334455667788', transport: 'p2p' },
+        { id: 'aabbccddeeff0011', token: 't2', address: '', transport: 'p2p' },
+        {
+          id: 'ccddeeff00112233',
+          token: 't3',
+          address: 'not-an-address',
+          transport: 'p2p',
+          lastGoodAddress: '192.168.1.5:8747',
+          lastDiscoveredAddress: '192.168.1.9:8747',
+        },
+      ],
+    })
+    expect(settings.peers[0]).toMatchObject({ address: 'p2p:1122334455667788', transport: 'p2p' })
+    expect(settings.peers[1]?.address).toBe('p2p:aabbccddeeff0011')
+    expect(settings.peers[2]).toMatchObject({
+      address: 'p2p:ccddeeff00112233',
+      lastGoodAddress: undefined,
+      lastDiscoveredAddress: undefined,
+    })
+    const again = normalizeSettings({ peers: settings.peers })
+    expect(again.peers.map((peer) => [peer?.address, peer?.lastGoodAddress, peer?.lastDiscoveredAddress])).toEqual([
+      ['p2p:1122334455667788', undefined, undefined],
+      ['p2p:aabbccddeeff0011', undefined, undefined],
+      ['p2p:ccddeeff00112233', undefined, undefined],
+    ])
+    expect(peerAddressCandidates(again.peers[0]!)).toEqual([{ address: 'p2p:1122334455667788', source: 'current' }])
+  })
+
   it('重载后 encryption-failed 分类不降级成 unknown，仍按加密失败提示', () => {
     const settings = normalizeSettings({
       peers: [
