@@ -74,7 +74,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private p2pError: string | undefined
   private p2pBackoffTimer: number | null = null
   private p2pBackoffStep = 0
-  private p2pStopped = true
+  private p2pStopped = false
+  private p2pPairedRemoteId: string | null = null
   private p2pModal: { close(): void } | null = null
 
   private discovery: { close(): void } | null = null
@@ -788,7 +789,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
             this.p2pBackoffStep = 0
           } else if (hadPeer) {
             hadPeer = false
-            this.scheduleP2PBackoff()
+            const pendingRemote = this.p2pPairedRemoteId
+            if (pendingRemote) {
+              this.p2pPairedRemoteId = null
+              void this.switchToPairedP2P(pendingRemote)
+            } else {
+              this.scheduleP2PBackoff()
+            }
           }
           this.updateStatus()
           this.notifyPeersChanged()
@@ -817,8 +824,23 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const peer = peers[0]
     if (!peer?.token) return
     const remoteId = peer.id
-    const role: 'host' | 'client' = this.state.deviceId < remoteId ? 'host' : 'client'
+    const role = this.persistentP2pRole(remoteId)
     await this.openPersistentP2P(peer, remoteId, role)
+  }
+
+  /** 固定房角色按 deviceId 字典序稳定划分，两端各自计算一致。 */
+  private persistentP2pRole(remoteId: string): 'host' | 'client' {
+    return this.state.deviceId < remoteId ? 'host' : 'client'
+  }
+
+  /** 主机首次配对完成后，等配对方离开临时房再切固定房，避免提前关掉承载配对响应的通道。 */
+  private async switchToPairedP2P(remoteId: string): Promise<void> {
+    const peer = this.settings.peers.find((item) => item.id === remoteId && item.token)
+    if (!peer) {
+      this.scheduleP2PBackoff()
+      return
+    }
+    await this.openPersistentP2P(peer, remoteId, this.persistentP2pRole(remoteId))
   }
 
   private async openPersistentP2P(peer: PeerConfig, remoteId: string, role: 'host' | 'client'): Promise<void> {
@@ -912,6 +934,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       await this.saveSettings()
       this.notifyPeersChanged()
       this.notify(this.t('p2p.joined', { name: paired.deviceName }))
+      const record = this.settings.peers.find((peer) => peer.id === hello.deviceId)
+      if (record?.token) {
+        await this.openPersistentP2P(record, hello.deviceId, this.persistentP2pRole(hello.deviceId))
+      }
     } catch (error) {
       this.p2pError = error instanceof Error ? error.message : String(error)
       this.stopP2P()
@@ -932,6 +958,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   stopP2P(): void {
     this.p2pStopped = true
+    this.p2pPairedRemoteId = null
     if (this.p2pBackoffTimer !== null) {
       window.clearTimeout(this.p2pBackoffTimer)
       this.p2pBackoffTimer = null
@@ -971,8 +998,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       pair: async (info) => {
         const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
         const token = existing?.token ?? randomHex(24)
-        if (!existing) {
-          this.settings.peers.push({
+        let record = existing
+        if (!record) {
+          record = {
             id: info.deviceId,
             name: info.deviceName || 'device',
             address: '',
@@ -980,19 +1008,23 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
             platform: info.platform,
             hasServer: false,
             autoSync: true,
-          })
+          }
+          this.settings.peers.push(record)
+        }
+        const viaP2pHost = Boolean(this.p2pLink) && this.p2pRole === 'host' && this.p2pCode !== ''
+        if (viaP2pHost) {
+          record.address = `p2p:${info.deviceId}`
+          record.transport = 'p2p'
+          record.hasServer = false
+          this.p2pPairedRemoteId = info.deviceId
+        }
+        if (!existing) {
           await this.saveSettings()
           this.notify(this.t('toast.paired', { name: info.deviceName }))
           this.updateStatus()
           this.notifyPeersChanged()
-        }
-        if (this.p2pLink) {
-          const record = this.settings.peers.find((peer) => peer.id === info.deviceId)
-          if (record) {
-            record.address = `p2p:${info.deviceId}`
-            record.transport = 'p2p'
-            record.hasServer = false
-          }
+        } else if (viaP2pHost) {
+          await this.saveSettings()
         }
         return { token, peerId: this.state.deviceId }
       },

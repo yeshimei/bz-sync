@@ -96,11 +96,12 @@ export class P2pLink {
   start(): void {
     if (this.room || this.closed) return
     this.phase = 'starting'
+    const configuredRelays = (this.opts.relayUrls ?? []).map((url) => url.trim()).filter(Boolean)
     const config = {
       appId: this.opts.appId ?? DEFAULT_APP_ID,
       password: this.opts.password,
       relayConfig: {
-        urls: this.opts.relayUrls ?? DEFAULT_RELAY_URLS,
+        urls: configuredRelays.length > 0 ? configuredRelays : DEFAULT_RELAY_URLS,
         warnOnRelayFailure: false,
       },
       maxReceiveBytes: this.opts.maxReceiveBytes ?? DEFAULT_MAX_RECEIVE,

@@ -7,6 +7,7 @@ import {
   p2pRoomId,
 } from '../src/platform/p2p-room'
 import {
+  DEFAULT_RELAY_URLS,
   P2pLink,
   type BridgeRequest,
   type BridgeResponse,
@@ -33,6 +34,8 @@ class FakeAction {
 class FakeRoom {
   action = new FakeAction()
   peers: Record<string, unknown> = {}
+  joinConfig: Record<string, unknown> | null = null
+  joinedRoomId = ''
   leaveCalls = 0
   peerJoin: ((peerId: string) => void) | null = null
   peerLeave: ((peerId: string) => void) | null = null
@@ -68,16 +71,32 @@ class FakeRoom {
   }
 }
 
-function setup(peers: Record<string, unknown> = {}): { link: P2pLink; room: FakeRoom } {
+function setup(
+  peers: Record<string, unknown> = {},
+  opts: { relayUrls?: string[] } = {},
+): { link: P2pLink; room: FakeRoom } {
   const room = new FakeRoom()
   room.peers = peers
-  const join: JoinRoomFn = () => room as never
+  const join: JoinRoomFn = (config, roomId) => {
+    room.joinConfig = config
+    room.joinedRoomId = roomId
+    return room as never
+  }
   const link = new P2pLink(
-    { roomId: p2pRoomId('123456'), password: p2pPassword('123456') },
+    {
+      roomId: p2pRoomId('123456'),
+      password: p2pPassword('123456'),
+      ...(opts.relayUrls !== undefined ? { relayUrls: opts.relayUrls } : {}),
+    },
     join,
   )
   link.start()
   return { link, room }
+}
+
+function relayUrlsOf(room: FakeRoom): unknown {
+  const relayConfig = (room.joinConfig as { relayConfig?: { urls?: unknown } } | null)?.relayConfig
+  return relayConfig?.urls
 }
 
 describe('p2p link', () => {
@@ -151,6 +170,22 @@ describe('p2p link', () => {
     const join: JoinRoomFn = () => new FakeRoom() as never
     expect(() => new P2pLink({ roomId: '', password: 'x' }, join)).toThrow('p2p-room-required')
     expect(() => new P2pLink({ roomId: 'r', password: '' }, join)).toThrow('p2p-password-required')
+  })
+
+  it('falls back to built-in relay URLs when configured relayUrls is empty or blank', () => {
+    const empty = setup({}, { relayUrls: [] })
+    expect(relayUrlsOf(empty.room)).toEqual(DEFAULT_RELAY_URLS)
+    empty.link.close()
+    const blank = setup({}, { relayUrls: ['   ', ''] })
+    expect(relayUrlsOf(blank.room)).toEqual(DEFAULT_RELAY_URLS)
+    blank.link.close()
+  })
+
+  it('keeps explicit relay URLs unchanged', () => {
+    const explicit = ['wss://broker.example:8084/mqtt', 'ws://10.0.0.2:8083/mqtt']
+    const { link, room } = setup({}, { relayUrls: explicit })
+    expect(relayUrlsOf(room)).toEqual(explicit)
+    link.close()
   })
 
   it('binds a persistent paired device to the paired room', () => {
