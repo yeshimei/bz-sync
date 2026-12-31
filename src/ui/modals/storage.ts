@@ -21,6 +21,7 @@ import {
   switchControl,
 } from '../kit'
 import { BzsModal } from '../kit/modal'
+import { vSeg } from '../v2-widgets'
 import {
   isInsecureHttpEndpoint,
   maskSpaceCode,
@@ -66,9 +67,8 @@ function secretField(opts: {
     type: 'password',
     onChange: opts.onChange,
   })
-  if (opts.desc) f.root.append(h('div', { cls: 'bz-sync-row-meta', text: opts.desc }))
   let shown = false
-  const toggle = button('ghost', {
+  const toggle = button('ink', {
     label: '👁',
     cls: 'bz-sync-storage-secret-toggle',
     onClick: () => {
@@ -78,10 +78,11 @@ function secretField(opts: {
     },
   })
   toggle.replaceChildren(h('span', { text: opts.showLabel }))
-  const wrap = h('div', { cls: 'bz-sync-storage-secret-row', children: [f.input, toggle] })
-  f.root.replaceChildren(
-    ...Array.from(f.root.childNodes).map((node) => (node === f.input ? wrap : node)),
-  )
+  const wrap = h('div', { cls: 'bz-sync-storage-secret-row' })
+  const inputParent = f.input.parentNode
+  if (inputParent) inputParent.insertBefore(wrap, f.input)
+  wrap.append(f.input, toggle)
+  if (opts.desc) f.root.append(h('div', { cls: 'bz-sync-row-meta', text: opts.desc }))
   return { root: f.root, input: f.input }
 }
 
@@ -102,8 +103,10 @@ export class StorageEditModal extends BzsModal {
     initialKind?: 'webdav' | 's3',
   ) {
     super(host.app, {
-      heading: '',
+      heading: host.t(storageEditCopy(initialKind ?? (existing?.kind === 's3' ? 's3' : 'webdav'), existing !== null).title),
       size: 'md',
+      fullMobile: true,
+      className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-storage-modal',
     })
     this.host = host
     this.existing = existing
@@ -128,14 +131,13 @@ export class StorageEditModal extends BzsModal {
   }
 
   private refreshHeading(): void {
-    const t = this.host.t
+    if (!this.headingEl) return
     const copy = storageEditCopy(this.draft.kind, this.existing !== null)
-    const header = this.cardEl.firstElementChild
-    const titleEl = header?.firstElementChild
-    if (titleEl instanceof HTMLElement) titleEl.textContent = t(copy.title)
+    this.headingEl.textContent = this.host.t(copy.title)
   }
 
   private rerender(): void {
+    if (!this.bodyEl || !this.footerEl) return
     this.bodyEl.replaceChildren()
     this.footerEl.replaceChildren()
     this.fillBody()
@@ -262,30 +264,27 @@ export class StorageEditModal extends BzsModal {
       }),
     ])
 
-    const kindSwitch = h('div', { cls: 'bz-sync-storage-kind-row' }, [
-      button(this.draft.kind === 'webdav' ? 'primary' : 'plain', {
-        label: t('storage.kindWebdav'),
-        onClick: () => {
-          if (this.draft.kind !== 'webdav') {
-            this.draft.kind = 'webdav'
-            this.error = ''
-            this.refreshHeading()
-            this.rerender()
-          }
-        },
-      }),
-      button(this.draft.kind === 's3' ? 'primary' : 'plain', {
-        label: t('storage.kindS3'),
-        onClick: () => {
-          if (this.draft.kind !== 's3') {
-            this.draft.kind = 's3'
-            this.error = ''
-            this.refreshHeading()
-            this.rerender()
-          }
-        },
-      }),
-    ])
+    const kindSwitch = h('div', {
+      cls: 'bz-sync-storage-kind-tabs',
+      children: [
+        vSeg(
+          [
+            { id: 'webdav', label: t('storage.kindWebdav'), active: this.draft.kind === 'webdav' },
+            { id: 's3', label: t('storage.kindS3'), active: this.draft.kind === 's3' },
+          ],
+          (id) => {
+            const nextKind: 'webdav' | 's3' = id === 's3' ? 's3' : 'webdav'
+            if (nextKind !== this.draft.kind) {
+              this.draft.kind = nextKind
+              this.error = ''
+              this.notice = ''
+              this.refreshHeading()
+              this.rerender()
+            }
+          },
+        ),
+      ],
+    })
 
     const textField = (
       label: string,
@@ -320,6 +319,7 @@ export class StorageEditModal extends BzsModal {
         textField(t('storage.field.bucket'), this.draft.bucket, (v) => (this.draft.bucket = v)),
         textField(t('storage.field.region'), this.draft.region, (v) => (this.draft.region = v)),
         settingRow({
+          cls: 'bz-sync-urlstyle-row',
           title: t('storage.field.urlStyle'),
           desc: t('storage.field.urlStyleDesc'),
           control: h('div', { cls: 'bz-sync-storage-kind-row' }, [
@@ -406,7 +406,7 @@ export class StorageSpaceModal extends BzsModal {
   private error = ''
 
   constructor(host: SyncHost, storageId: string, onDone: () => void, prefill = '') {
-    super(host.app, { heading: '', size: 'md' })
+    super(host.app, { heading: host.t('storage.space.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-space-modal' })
     this.host = host
     this.storageId = storageId
     this.onDone = onDone

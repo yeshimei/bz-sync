@@ -10,6 +10,7 @@
 import type { VersionEntry } from '../../core/types'
 import type { VersionPreview } from '../../core/version-preview'
 import { formatBytes, formatDateTime } from '../common'
+import { dcodeBox, renderMarkdownSafe } from '../desktop-kit'
 import type { PageCtx } from '../contract'
 import {
   BzsModal,
@@ -33,10 +34,11 @@ export class VersionPreviewModal extends BzsModal {
   private readonly modalOptions: VersionPreviewOptions
   private status: PreviewStatus = 'loading'
   private preview: VersionPreview | null = null
+  private currentText: string | null = null
   private restoring = false
 
   constructor(ctx: PageCtx, options: VersionPreviewOptions) {
-    super(ctx.app, { heading: ctx.t('versionPreview.title'), size: 'md' })
+    super(ctx.app, { heading: ctx.t('versionPreview.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-verpreview-modal' })
     this.ctx = ctx
     this.modalOptions = options
   }
@@ -50,6 +52,15 @@ export class VersionPreviewModal extends BzsModal {
   private async loadPreview(): Promise<void> {
     try {
       this.preview = await this.ctx.host.previewVersion(this.modalOptions.version.hash)
+      if (!this.ctx.host.isMobile && this.preview?.kind === 'text') {
+        try {
+          const vault = this.ctx.app?.vault as unknown as { getAbstractFileByPath?: (p: string) => unknown; cachedRead?: (f: unknown) => Promise<string> } | undefined
+          const file = vault?.getAbstractFileByPath?.(this.modalOptions.version.path)
+          this.currentText = vault?.cachedRead && file ? await vault.cachedRead(file) : null
+        } catch {
+          this.currentText = null
+        }
+      }
       this.status = 'ready'
     } catch {
       this.status = 'error'
@@ -106,14 +117,20 @@ export class VersionPreviewModal extends BzsModal {
       return
     }
 
-    this.bodyEl.append(
-      h('div', { cls: 'bz-sync-preview-col' }, [
-        h('pre', { cls: 'bz-sync-preview-pre', text: preview.text }),
-        preview.truncated
-          ? h('div', { cls: 'bz-sync-row-meta', text: t('versions.preview.truncated') })
-          : null,
-      ]),
-    )
+    if (!this.ctx.host.isMobile) {
+      const prevCol = h('div', { cls: 'bz-sync-ver-mdcol' }, [h('div', { cls: 'bz-sync-mdbox-h', text: t('ui2.dsnapshotContent') }), h('div', { cls: 'bz-sync-ver-plain bz-sync-mdbox' }, [renderMarkdownSafe(preview.text)])])
+      const rightCol = this.currentText !== null ? dcodeBox(t('ui2.dcurrentVersion'), this.currentText) : dcodeBox(t('ui2.dsnapshotRaw'), preview.text)
+      this.bodyEl.append(h('div', { cls: 'bz-sync-ver-split' }, [prevCol, h('div', { cls: 'bz-sync-ver-diffcol' }, [rightCol])]))
+    } else {
+      this.bodyEl.append(
+        h('div', { cls: 'bz-sync-preview-col' }, [
+          h('pre', { cls: 'bz-sync-preview-pre', text: preview.text }),
+          preview.truncated
+            ? h('div', { cls: 'bz-sync-row-meta', text: t('versions.preview.truncated') })
+            : null,
+        ]),
+      )
+    }
   }
 
   private renderFooter(): void {

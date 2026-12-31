@@ -33,6 +33,8 @@ type TabId = 'nearby' | 'code' | 'p2p' | 'hub'
 export interface AddDeviceOptions {
   /** 配对成功后回调（来源页据此刷新设备列表）。 */
   onPaired?: () => void
+  /** 初始打开的子页（默认 nearby；code=配对码、p2p=房间码、hub=Hub 邀请）。 */
+  initialTab?: 'nearby' | 'code' | 'p2p' | 'hub'
 }
 
 type StatusKind = 'error' | 'ok' | 'muted'
@@ -50,9 +52,10 @@ export class AddDeviceModal extends BzsModal {
   private lastP2pState = ''
 
   constructor(ctx: PageCtx, options: AddDeviceOptions = {}) {
-    super(ctx.app, { heading: ctx.t('addDevice.title'), size: 'md' })
+    super(ctx.app, { heading: ctx.t('addDevice.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-adddevice-modal' })
     this.ctx = ctx
     this.opts = options
+    this.tab = options.initialTab ?? 'nearby'
   }
 
   override onOpen(): void {

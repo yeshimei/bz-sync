@@ -65,13 +65,15 @@ export interface SyncApi {
   pause(): Promise<ApiResult<null>>
   resume(): Promise<ApiResult<null>>
 
-  openCenter(): Promise<ApiResult<null>>
+  openCenter(page?: string): Promise<ApiResult<null>>
   openSettings(): Promise<ApiResult<null>>
   openConflicts(): Promise<ApiResult<null>>
   openVersions(path?: string): Promise<ApiResult<null>>
   openLedger(): Promise<ApiResult<null>>
   openPatrons(): Promise<ApiResult<null>>
   openChangelog(): Promise<ApiResult<null>>
+  openSupport(): Promise<ApiResult<null>>
+  openSettingsGroup?(groupId: string): Promise<ApiResult<null>>
   openLink(kind: SyncLinkKind): Promise<ApiResult<null>>
   links(): Record<SyncLinkKind, string>
 
@@ -164,9 +166,9 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
         return null
       }),
 
-    openCenter: (): Promise<ApiResult<null>> =>
+    openCenter: (page?: string): Promise<ApiResult<null>> =>
       wrap(async () => {
-        await host.openCenter()
+        await host.openCenter(page)
         return null
       }),
 
@@ -203,6 +205,21 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
     openChangelog: (): Promise<ApiResult<null>> =>
       wrap(async () => {
         await host.openChangelog()
+        return null
+      }),
+
+    openSupport: (): Promise<ApiResult<null>> =>
+      wrap(async () => {
+        if (host.openSupport) await host.openSupport()
+        else await host.openCenter('support')
+        return null
+      }),
+
+    openSettingsGroup: (groupId: string): Promise<ApiResult<null>> =>
+      wrap(async () => {
+        const g = text(groupId)
+        if (host.openSettingsGroup && g) await host.openSettingsGroup(g)
+        else await host.openCenter('settings')
         return null
       }),
 
@@ -276,6 +293,9 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
           break
         case 'openVersions':
           args = Array.isArray(p.args) ? p.args : [p.path]
+          break
+        case 'openCenter':
+          args = Array.isArray(p.args) ? p.args : typeof p.page === 'string' ? [p.page] : []
           break
         case 'openLink':
           args = Array.isArray(p.args) ? p.args : [p.kind]

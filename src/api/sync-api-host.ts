@@ -97,13 +97,17 @@ export interface SyncApiHost {
 
   /* ---------------- 界面入口 ---------------- */
 
-  openCenter(): void | Promise<void>
+  openCenter(page?: string): void | Promise<void>
   openSettings(): void | Promise<void>
   openConflicts(): void | Promise<void>
   openVersions(path?: string): void | Promise<void>
   openLedger(): void | Promise<void>
   openPatrons(): void | Promise<void>
   openChangelog(): void | Promise<void>
+  /** 打开支持作者弹窗；旧宿主缺省时 SyncApi 回落到 openCenter('support')。 */
+  openSupport?(): void | Promise<void>
+  /** 打开设置并定位到指定分组；旧宿主缺省时回落到 openCenter('settings')。 */
+  openSettingsGroup?(groupId: string): void | Promise<void>
   openLink(kind: SyncLinkKind): void | Promise<void>
   links(): Record<SyncLinkKind, string>
 

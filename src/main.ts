@@ -73,7 +73,9 @@ import { SyncSettingTab } from './ui/settings-tab'
 import { BzSyncShellView, VIEW_TYPE as SHELL_VIEW_TYPE } from './ui/shell-view'
 import { ConflictResolveModal } from './ui/modals/conflict-resolve'
 import { PatronsModal } from './ui/modals/patrons'
+import { SupportModal } from './ui/modals/support'
 import { openChangelogModal } from './ui/modals/changelog'
+import { openAnnouncementModal } from './ui/modals/announcement'
 import type { SyncHost } from './ui/host'
 import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
 import { StorageSpaceModal } from './ui/modals/storage'
@@ -163,7 +165,7 @@ import {
   videoTutorialUrl,
   openExternalUrl,
 } from './data/links'
-import { t as uiT, currentLocale, isChineseUI } from './i18n/index'
+import { t as uiT, currentLocale, isChineseUI, setLocale, type UiLocale } from './i18n/index'
 
 export default class BzSyncPlugin extends Plugin implements SyncHost {
   override settings: Settings = defaultSettings()
@@ -236,6 +238,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.version = this.manifest.version
     this.lang = moment.locale().toLowerCase().startsWith('zh') ? 'zh' : 'en'
     this.t = createT(this.lang)
+    this.applyUiLang(this.readUiLang())
     this.wireLicenseModules()
     this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
       void this.handlePairParams(params)
@@ -871,7 +874,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       pause: async () => this.setPaused(true),
       resume: async () => this.setPaused(false),
 
-      openCenter: async () => this.openCenter(),
+      openCenter: async (page?: string) => { this.openCenter(page) },
       openSettings: async () => this.openSettings(),
       openConflicts: async () => this.openConflicts(),
       openVersions: async (path) => this.openVersions(path ?? ''),
@@ -881,6 +884,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       },
       openChangelog: async () => {
         openChangelogModal(this.makeCtx())
+      },
+      openSupport: async () => {
+        this.openSupport()
+      },
+      openSettingsGroup: async (groupId?: string) => {
+        if (groupId) this.openSettingsGroup(groupId)
       },
       openLink: (kind) => {
         const url = this.syncLinks()[kind]
@@ -1009,7 +1018,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         return { ok: true, effects: [{ kind: 'command', command: 'bz-sync:sync-now' }] }
       case 'open-center':
       case 'openCenter':
-        this.openCenter()
+        this.openCenter(typeof record.page === 'string' ? record.page : undefined)
         return { ok: true }
       case 'open-conflicts':
       case 'openConflicts':
@@ -1030,7 +1039,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       }
       case 'open-versions':
       case 'openVersions':
-        this.openVersions('')
+        this.openVersions(typeof record.path === 'string' ? record.path : '')
+        return { ok: true }
+      case 'open-support':
+      case 'openSupport':
+        this.openSupport()
+        return { ok: true }
+      case 'open-settings':
+      case 'openSettings':
+        this.openSettingsGroup(typeof record.group === 'string' ? record.group : '')
         return { ok: true }
       default:
         return { ok: false, message: `未支持的动作：${action}` }
@@ -1150,6 +1167,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.registerCommand('pause', this.paused ? '恢复同步' : '暂停同步', () => this.setPaused(!this.paused))
     this.registerCommand('backup-now', '立即备份', () => void this.backupNow())
     this.registerCommand('check-license', '核对授权', () => void this.checkLicenseNow())
+  }
+
+  openAnnouncement(): void {
+    openAnnouncementModal(this.makeCtx())
   }
 
   openP2P(): void {
@@ -2585,17 +2606,72 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   // ───────────────────────────── 界面入口 ─────────────────────────────
 
-  openCenter(page?: PageId): void {
+  openCenter(page?: string): void {
+    if (page === 'announcement') {
+      this.openAnnouncement()
+      return
+    }
+    if (page === 'support') {
+      this.openSupport()
+      return
+    }
+    if (page === 'patrons') {
+      PatronsModal.open(this.app, this, uiT)
+      return
+    }
+    if (page === 'changelog') {
+      openChangelogModal(this.makeCtx())
+      return
+    }
     void this.revealShell(page)
   }
 
-  private async revealShell(page?: PageId): Promise<void> {
+  openSupport(): void {
+    new SupportModal(this.app, { host: this, t: uiT }).open()
+  }
+
+  private async revealShell(page?: string, group?: string, path?: string): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(SHELL_VIEW_TYPE)[0]
     const leaf = existing ?? this.app.workspace.getLeaf('tab')
-    if (!existing) await leaf.setViewState({ type: SHELL_VIEW_TYPE, active: true })
+    if (!existing) {
+      const state: Record<string, string> = { page: page ?? 'settings' }
+      if (group) state.group = group
+      if (path) state.path = path
+      await leaf.setViewState({ type: SHELL_VIEW_TYPE, active: true, state })
+    }
     await this.app.workspace.revealLeaf(leaf)
     const view = leaf.view
-    if (page && view instanceof BzSyncShellView) view.go(page)
+    if ((page || group || path) && view instanceof BzSyncShellView) {
+      view.openTarget(page ?? 'settings', group, path ? { path } : undefined)
+    }
+  }
+
+  private readUiLang(): UiLocale {
+    const raw = this.dataJson.uiLang
+    return raw === 'zh' || raw === 'en' || raw === 'auto' ? raw : 'auto'
+  }
+
+  private applyUiLang(pref: UiLocale): void {
+    setLocale(pref)
+    this.lang = (pref === 'auto' ? moment.locale().toLowerCase().startsWith('zh') : pref === 'zh') ? 'zh' : 'en'
+    this.t = createT(this.lang)
+  }
+
+  uiLang(): UiLocale {
+    return this.readUiLang()
+  }
+
+  async setUiLang(lang: 'auto' | 'zh' | 'en'): Promise<void> {
+    this.dataJson.uiLang = lang
+    this.applyUiLang(lang)
+    await this.persistDataJson()
+    for (const leaf of this.app.workspace.getLeavesOfType(SHELL_VIEW_TYPE)) {
+      if (leaf.view instanceof BzSyncShellView) leaf.view.refreshCurrent()
+    }
+  }
+
+  openSettingsGroup(groupId: string): void {
+    void this.revealShell('settings', groupId)
   }
 
   /** 给命令 / 设置门牌 / 弹窗用的最小页面上下文（新壳未打开时也能开弹窗）。 */
@@ -2606,6 +2682,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       t: uiT,
       openModal: (modal) => modal.open(),
       go: (page) => void this.revealShell(page),
+      goRecords: (sub) => void this.revealShell(sub === 'ledger' ? 'ledger' : sub),
+      openSettingsGroup: (groupId) => void this.revealShell('settings', groupId),
     }
   }
 
@@ -2643,8 +2721,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.engine.restoreVersions(items)
   }
 
-  openVersions(_path: string): void {
-    this.openCenter('versions')
+  openVersions(path: string): void {
+    void this.revealShell('versions', undefined, path || undefined)
   }
 
   openRestoreCenter(): void {
@@ -2658,9 +2736,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   openSettings(): void {
-    const setting = (this.app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting
-    setting.open()
-    setting.openTabById(this.manifest.id)
+    this.openCenter('settings')
   }
 
   registerWindowInterval(handle: number): void {
