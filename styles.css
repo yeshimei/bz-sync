@@ -5460,3 +5460,49 @@ body:not(.is-mobile) .bz-sync-modal-layer .bz-sync-modal .bz-sync-compare > * { 
 }
 body.is-mobile .bz-sync-urlstyle-row .bz-sync-storage-kind-row { flex-direction: column; }
 body.is-mobile .bz-sync-urlstyle-row .bz-sync-storage-kind-row button { flex: 0 0 auto; width: 100%; text-align: left; }
+
+/* ── UI v2 R6 外科修正：弹窗层级压过宿主 modal-bg 遮纱 + 存储分段样式 + 宽壳底部避让宿主状态栏浮块 ── */
+.bz-sync-modal-layer .bz-sync-modal {
+  position: relative;
+  z-index: 3;
+  background-color: var(--bz-sync-surface);
+}
+.bz-sync-storage-modal .bz-sync-modal-b,
+.bz-sync-storage-modal .bz-sync-modal-f {
+  background-color: transparent;
+}
+body:not(.is-mobile) .bz-sync-modal-layer .bz-sync-storage-modal .bz-sync-modal-f {
+  border-top: 1px solid var(--bz-sync-line);
+  padding: 12px 18px 14px;
+}
+body:not(.is-mobile) .bz-sync-modal-layer .bz-sync-storage-form > .bz-sync-storage-kind-tabs {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin-bottom: 2px;
+}
+.bz-sync-storage-kind-tabs,
+.bz-sync-storage-kind-tabs .bz-sync-vseg {
+  width: 100%;
+  min-width: 0;
+}
+.bz-sync-modal-layer .bz-sync-storage-kind-tabs button.bz-sync-vseg-item {
+  height: 36px;
+  min-height: 36px;
+  font-size: 12.5px;
+}
+body.is-mobile .bz-sync-storage-kind-tabs .bz-sync-vseg-item {
+  height: 40px;
+  min-height: 40px;
+}
+.bz-sync-storage-secret-row .bz-sync-storage-secret-toggle {
+  flex: 0 0 auto;
+  min-width: 62px;
+}
+/* 宿主 .status-bar 为 fixed 右下浮块（实测高约 39px、顶边距视口底 39px）；右侧主滚动区底部让出 48px，保证任何滚动位置按钮均在浮块上方 */
+.bz-sync-shell.bz-sync-dwide .bz-sync-dmain {
+  margin-bottom: 48px;
+  scroll-padding-bottom: 24px;
+}
+.bz-sync-shell.bz-sync-dwide {
+  background-color: var(--bz-sync-bg);
+}

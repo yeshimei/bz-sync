@@ -20,6 +20,7 @@ import { LICENSE_URL, QQ_GROUP_NUMBER, purchaseUrl, REPO_URL, videoTutorialUrl }
 import { aboutBarBadge, buildLicView } from '../lic-model'
 import { buildSettingsSummaries, type GroupSummaryItem, type SettingsGroupId } from '../settings-summary'
 import { toggleGroupOpen } from '../nav-model'
+import { retentionQuotaModel } from '../shell-mode'
 import { buildFoldGroup } from '../fold-group'
 import { buildLicGroup } from '../lic-group'
 import { buildAboutBar } from '../about-bar'
@@ -857,7 +858,14 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       const slotsText = paid ? t('ui2.dunlimited') : `${Math.min(devCount, freeLimit)} / ${freeLimit}`
       const slotsPct = paid ? 100 : Math.min(100, Math.round((devCount / freeLimit) * 100))
       const days = host.settings.versionRetentionDays
-      const daysPct = Math.min(100, Math.round((days / 30) * 100))
+      let oldestVersionAt: number | null = null
+      try {
+        const vers = host.allVersions?.() ?? []
+        for (const v of vers) if (typeof v.at === 'number' && v.at > 0 && (oldestVersionAt === null || v.at < oldestVersionAt)) oldestVersionAt = v.at
+      } catch {
+        oldestVersionAt = null
+      }
+      const retQuota = retentionQuotaModel({ isPaid: paid, configuredDays: days, oldestVersionAt })
       const makeMeter = (pct: number, extraCls = ''): HTMLElement =>
         h('div', {
           cls: ['bz-sync-meter', extraCls].filter(Boolean),
@@ -883,9 +891,9 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
                   h('div', { cls: 'bz-sync-quota-lbl', children: [h('span', { text: t('ui2.dquotaSlots') }), h('span', { text: slotsText })] }),
                   makeMeter(slotsPct),
                   h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeSlotsDesc', { n: freeLimit }) }),
-                  h('div', { cls: 'bz-sync-quota-lbl bz-sync-vmargin-top12', children: [h('span', { text: t('ui2.dplanRetention') }), h('span', { text: `${days} d` })] }),
-                  makeMeter(daysPct, 'bz-sync-meter-days'),
-                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeRetentionDesc', { days }) }),
+                  h('div', { cls: 'bz-sync-quota-lbl bz-sync-vmargin-top12', children: [h('span', { text: t('ui2.dplanRetention') }), h('span', { text: paid ? `${days} d` : t('ui2.dfreeRetentionVal', { days: retQuota.days }) })] }),
+                  makeMeter(retQuota.percent, 'bz-sync-meter-days'),
+                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeRetentionDesc', { days: retQuota.days, count: retQuota.count }) }),
                 ],
               }),
               vSetRow({ title: t('ui2.dplanRemote'), meta: t('gsum.storageSummaryConfigured', { n: (host.settings.storages ?? []).length }), valueText: paid ? t('ui2.dallOpen') : t('ui2.dhubRowLabel') }),

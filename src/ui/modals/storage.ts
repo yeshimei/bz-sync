@@ -21,6 +21,7 @@ import {
   switchControl,
 } from '../kit'
 import { BzsModal } from '../kit/modal'
+import { vSeg } from '../v2-widgets'
 import {
   isInsecureHttpEndpoint,
   maskSpaceCode,
@@ -67,7 +68,7 @@ function secretField(opts: {
     onChange: opts.onChange,
   })
   let shown = false
-  const toggle = button('ghost', {
+  const toggle = button('ink', {
     label: '👁',
     cls: 'bz-sync-storage-secret-toggle',
     onClick: () => {
@@ -263,30 +264,27 @@ export class StorageEditModal extends BzsModal {
       }),
     ])
 
-    const kindSwitch = h('div', { cls: 'bz-sync-storage-kind-row' }, [
-      button(this.draft.kind === 'webdav' ? 'primary' : 'plain', {
-        label: t('storage.kindWebdav'),
-        onClick: () => {
-          if (this.draft.kind !== 'webdav') {
-            this.draft.kind = 'webdav'
-            this.error = ''
-            this.refreshHeading()
-            this.rerender()
-          }
-        },
-      }),
-      button(this.draft.kind === 's3' ? 'primary' : 'plain', {
-        label: t('storage.kindS3'),
-        onClick: () => {
-          if (this.draft.kind !== 's3') {
-            this.draft.kind = 's3'
-            this.error = ''
-            this.refreshHeading()
-            this.rerender()
-          }
-        },
-      }),
-    ])
+    const kindSwitch = h('div', {
+      cls: 'bz-sync-storage-kind-tabs',
+      children: [
+        vSeg(
+          [
+            { id: 'webdav', label: t('storage.kindWebdav'), active: this.draft.kind === 'webdav' },
+            { id: 's3', label: t('storage.kindS3'), active: this.draft.kind === 's3' },
+          ],
+          (id) => {
+            const nextKind: 'webdav' | 's3' = id === 's3' ? 's3' : 'webdav'
+            if (nextKind !== this.draft.kind) {
+              this.draft.kind = nextKind
+              this.error = ''
+              this.notice = ''
+              this.refreshHeading()
+              this.rerender()
+            }
+          },
+        ),
+      ],
+    })
 
     const textField = (
       label: string,
