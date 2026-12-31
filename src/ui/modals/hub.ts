@@ -144,7 +144,7 @@ export class HubModal extends BzsModal {
         h('div', { cls: 'bz-sync-row-meta', text: `${uiT('hub.field.deviceId')}: ${hubCfg.deviceId}` }),
         h('div', {
           cls: 'bz-sync-row-meta',
-          text: `${this.host.t('storage.lastSuccess')}: ${hubCfg.lastSyncAt ? formatDateTime(hubCfg.lastSyncAt) : this.host.t('storage.neverSynced')}`,
+          text: this.host.t('storage.lastSuccess', { t: hubCfg.lastSyncAt ? formatDateTime(hubCfg.lastSyncAt) : this.host.t('storage.neverSynced') }),
         }),
         settingRow({
           title: uiT('hub.autoSync'),

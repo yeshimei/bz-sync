@@ -66,7 +66,6 @@ function secretField(opts: {
     type: 'password',
     onChange: opts.onChange,
   })
-  if (opts.desc) f.root.append(h('div', { cls: 'bz-sync-row-meta', text: opts.desc }))
   let shown = false
   const toggle = button('ghost', {
     label: '👁',
@@ -78,10 +77,11 @@ function secretField(opts: {
     },
   })
   toggle.replaceChildren(h('span', { text: opts.showLabel }))
-  const wrap = h('div', { cls: 'bz-sync-storage-secret-row', children: [f.input, toggle] })
-  f.root.replaceChildren(
-    ...Array.from(f.root.childNodes).map((node) => (node === f.input ? wrap : node)),
-  )
+  const wrap = h('div', { cls: 'bz-sync-storage-secret-row' })
+  const inputParent = f.input.parentNode
+  if (inputParent) inputParent.insertBefore(wrap, f.input)
+  wrap.append(f.input, toggle)
+  if (opts.desc) f.root.append(h('div', { cls: 'bz-sync-row-meta', text: opts.desc }))
   return { root: f.root, input: f.input }
 }
 
@@ -321,6 +321,7 @@ export class StorageEditModal extends BzsModal {
         textField(t('storage.field.bucket'), this.draft.bucket, (v) => (this.draft.bucket = v)),
         textField(t('storage.field.region'), this.draft.region, (v) => (this.draft.region = v)),
         settingRow({
+          cls: 'bz-sync-urlstyle-row',
           title: t('storage.field.urlStyle'),
           desc: t('storage.field.urlStyleDesc'),
           control: h('div', { cls: 'bz-sync-storage-kind-row' }, [

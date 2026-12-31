@@ -772,6 +772,7 @@ export const en: Record<string, string> = {
   "ui2.dsnapshotRaw": "Snapshot raw text",
   "ui2.failUnreachable": "Unreachable",
   "ui2.failTimeout": "Timed out",
+  "ui2.failAuth": "Auth failed",
   "ui2.connErrShort": "Conn. error",
   "ui2.platformDesktop": "Desktop",
   "ui2.platformMobile": "Mobile",

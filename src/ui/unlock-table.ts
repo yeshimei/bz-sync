@@ -52,7 +52,7 @@ export function buildPlanCompareTable(t: TFn): HTMLElement {
         cls: 'bz-sync-plan-row is-group',
         children: [
           h('span', { text: g.title }),
-          h('i', { cls: 'bz-sync-c pro' }),
+          h('i', { cls: 'bz-sync-c' }),
           h('i', { cls: 'bz-sync-c pro' }),
         ],
       }),

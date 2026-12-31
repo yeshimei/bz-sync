@@ -102,7 +102,7 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
         icon: 'download',
         title: t('ui2.updateHintReady', { ver: update.latest || '' }),
         sub: t('ui2.newVersionMeta', { ver: update.latest || '' }),
-        right: vBtn(t('update.goDownload'), { kind: 'pri', sm: true, onClick: () => host.openLink(RELEASE_URL) }),
+        right: vBtn(t('update.goDownload'), { kind: 'default', sm: true, onClick: () => host.openLink(RELEASE_URL) }),
       }),
     )
   }

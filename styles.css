@@ -5430,3 +5430,33 @@ body:not(.is-mobile) .bz-sync-modal-layer .bz-sync-modal .bz-sync-compare > * { 
 .bz-sync-ver-split .bz-sync-ver-plain, .bz-sync-ver-split .bz-sync-codebox, .bz-sync-ver-diffcol .bz-sync-codebox { max-height: 54vh; overflow: auto; }
 .bz-sync-ver-diffcol { min-width: 0; }
 .bz-sync-ver-split pre { max-height: 54vh; overflow: auto; }
+
+.bz-sync-shell .bz-sync-vsetrow > :last-child { margin-left: auto; flex-shrink: 0; }
+
+
+/* R5 real-device visual review fixes */
+.bz-sync-rlic .bz-sync-plan { display: block; }
+.bz-sync-unlock-modal .bz-sync-modal-b { overflow-y: auto; }
+.bz-sync-modal.bz-sync-qr-modal {
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+}
+.bz-sync-modal.bz-sync-qr-modal { width: min(480px, 92vw); }
+.bz-sync-urlstyle-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.bz-sync-urlstyle-row .bz-sync-storage-kind-row { width: 100%; }
+.bz-sync-urlstyle-row .bz-sync-storage-kind-row button {
+  flex: 1 1 auto;
+  border: 1px solid var(--bz-sync-line, var(--bz-sync-border));
+  background-color: var(--bz-sync-surface);
+  border-radius: 8px;
+  padding: 6px 12px;
+  height: auto;
+  min-height: 34px;
+  white-space: normal;
+}
+body.is-mobile .bz-sync-urlstyle-row .bz-sync-storage-kind-row { flex-direction: column; }
+body.is-mobile .bz-sync-urlstyle-row .bz-sync-storage-kind-row button { flex: 0 0 auto; width: 100%; text-align: left; }
