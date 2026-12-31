@@ -14,7 +14,7 @@ import {
 import { emptyState } from './core/state'
 import { newDeviceId, normalizeSettings, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
-import { toBase64 } from './core/bytes'
+import { toBase64, utf8Encode, utf8Decode } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
 import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
@@ -22,8 +22,8 @@ import type { VersionPreview } from './core/version-preview'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
 import { isSamePeerTarget, markPeerAddressGood, recordPeerDiscovery, selectPeerCandidateAddresses } from './core/peer-address'
-import { buildDiagnostics } from './core/diagnostics'
-import { writeDiagnosticsFiles } from './platform/diagnostics-export'
+import { buildDiagnostics, type DiagnosticsOutput } from './core/diagnostics'
+import { writeDiagnosticsToDataRoot } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import type { ApiDeps } from './platform/api'
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
@@ -46,16 +46,96 @@ import type { DiscoveredPeer } from './platform/discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
 import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
-import { RestoreCenterModal, VersionsModal } from './ui/versions'
 import { PluginStore } from './platform/storage'
 import { VaultPort } from './platform/vault-port'
 import { createT, type I18nKey, type Lang } from './i18n/strings'
-import { SyncCenterModal } from './ui/center'
 import { P2PModal } from './ui/p2p'
-import { ConflictCenterModal, ResolverModal } from './ui/conflicts'
-import { LogModal } from './ui/log'
 import { SyncSettingTab } from './ui/settings-tab'
+import { BzSyncShellView, VIEW_TYPE as SHELL_VIEW_TYPE } from './ui/shell-view'
+import { ConflictResolveModal } from './ui/modals/conflict-resolve'
+import { PatronsModal } from './ui/modals/patrons'
+import { openChangelogModal } from './ui/modals/changelog'
 import type { SyncHost } from './ui/host'
+
+// ── 232 业务层接线：授权引擎 / 数据根 / 门面 / 上岛 ──
+import {
+  setEntitlementBackend,
+  getLicenseState,
+  activateLicense,
+  applyOnlineResult,
+  deactivate,
+  markOffline,
+  licenseRecord,
+  type EntitlementSnapshot,
+  type ActivateResult,
+} from './license/entitlement'
+import {
+  setLicenseApiHttp,
+  licenseApiMeta,
+  activateOnline,
+  checkOnline,
+ deactivateOnline,
+  type LicenseApiResult,
+  type LicenseApiMeta,
+} from './license/license-api'
+import {
+  refreshLicenseApiConfig,
+  currentLicenseApiBase,
+  licenseConfigFetchedAt,
+  setLicenseApiBase,
+  setLicenseConfigHttp,
+} from './license/license-config'
+import { setRevokedHttp, refreshRevokedList } from './license/revoked'
+import {
+  setUpdateHttp,
+  setUpdateBackend,
+  ensureLatestVersion,
+  dismissUpdate,
+  updateState as pluginUpdateState,
+  hasUpdate,
+} from './license/plugin-update'
+import {
+  setChangelogHttp,
+  setChangelogBackend,
+  refreshChangelog,
+  currentChangelog,
+  currentAnnouncement,
+  changelogStatus,
+  type ChangelogRelease,
+  type ChangelogStatus,
+  type Announcement,
+} from './data/changelog'
+import { setPatronsHttp, setPatronsBackend, refreshPatrons, currentPatrons, type Patron } from './data/patrons'
+import { seedClock, noteSeen, noteServerTime } from './license/trusted-clock'
+import { createLicenseApiHttp, createTextHttp } from './platform/license-http'
+import { ensureDataRoot, summarizeUsage } from './platform/data-root'
+import { migrateLegacyStoreIfNeeded } from './platform/store-migration'
+import { relocateRoot, resolveDataRoot } from './platform/data-root-move'
+import { createBackup, restoreBackup, listBackups, type BackupFile } from './platform/backup-archive'
+import { runRetention } from './platform/retention'
+import { createSyncApi, type SyncApi } from './api/sync-api'
+import { createThrottledDomainEmitter } from './api/events'
+import { SyncSurface } from './integration/surface'
+import type { SyncSurfaceHost, SurfaceSettingsValue, SurfaceActResult } from './integration/surface-host'
+import { buildSyncSnap, type SnapshotSource } from './api/snapshot'
+import type {
+  SyncApiHost,
+  DeviceView,
+  ConflictView,
+  ConflictDetailView,
+  LicenseView,
+  SyncLinkKind,
+} from './api/sync-api-host'
+import type { PageId, PageCtx } from './ui/contract'
+import {
+  REPO_URL,
+  RELEASE_URL,
+  QQ_GROUP_NUMBER,
+  purchaseUrl,
+  videoTutorialUrl,
+  openExternalUrl,
+} from './data/links'
+import { t as uiT, currentLocale, isChineseUI } from './i18n/index'
 
 export default class BzSyncPlugin extends Plugin implements SyncHost {
   override settings: Settings = defaultSettings()
@@ -104,18 +184,50 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private lastConnectionKey = ''
   private networkSignature = ''
 
+  // ── 232 接线：授权 / 数据根 / 门面 / 上岛 ──
+  /** data.json 顶层原始载荷（授权、名单、更新、日志、支持者、数据根指针都平铺在这里，不塞进 settings） */
+  private dataJson: Record<string, unknown> = {}
+  /** 当前数据根（库内相对路径，归一后） */
+  private currentRoot = ''
+  /** 手动暂停同步（内存态；定时/自动轮询跳过，手动命令仍可执行） */
+  private paused = false
+  /** 本机所属库的稳定 id（落盘 dataJson，供在线授权 meta） */
+  private licenseVaultId = ''
+  /** 跨插件门面（bz-home 工作台经 plugins['bz-sync'].syncApi 探测） */
+  syncApi: SyncApi | null = null
+  private surface: SyncSurface | null = null
+  private readonly commandHandlers = new Map<string, () => void>()
+  private readonly commandList: Array<{ id: string; name: string }> = []
+  private readonly domainEmitter = createThrottledDomainEmitter(1_000)
+  private licenseCheckTimer: number | null = null
+  private retentionTimer: number | null = null
+
   override async onload(): Promise<void> {
     await this.loadSettings()
     this.version = this.manifest.version
     this.lang = moment.locale().toLowerCase().startsWith('zh') ? 'zh' : 'en'
     this.t = createT(this.lang)
+    this.wireLicenseModules()
     this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
       void this.handlePairParams(params)
     })
 
-    const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
     this.port = new VaultPort(this.app)
-    this.store = new PluginStore(this.port, `${dir}/.store`)
+    // 数据根：归一指针、建固定子目录与 manifest；把旧插件目录下的 .store 整体迁到数据根
+    this.currentRoot = resolveDataRoot(this.settings.dataRoot)
+    await ensureDataRoot(this.port, this.currentRoot)
+    try {
+      await migrateLegacyStoreIfNeeded(
+        this.port,
+        this.app.vault.configDir,
+        this.currentRoot,
+        Date.now(),
+        (message) => console.debug(`[bz sync] legacy store: ${message}`),
+      )
+    } catch (error) {
+      console.warn('[bz sync] legacy store migration skipped', error)
+    }
+    this.store = new PluginStore(this.port, this.currentRoot)
     const saved = await this.store.readJson<SyncState | null>('state.json', null)
     this.state = saved && saved.deviceId ? saved : emptyState(newDeviceId())
     if (!saved || !saved.deviceId) await this.saveState()
@@ -145,7 +257,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         if (peer.transport === 'p2p') return this.p2pRole === 'client'
         return peer.hasServer
       },
-      notifyConflicts: (count) => this.notify(this.t('toast.conflict', { n: count }), 6000),
+      notifyConflicts: (count) => {
+        this.notify(this.t('toast.conflict', { n: count }), 6000)
+        this.emitDomain()
+      },
       reloadPlugin: async (id) => {
         const plugins = (this.app as unknown as { plugins: { disablePlugin(id: string): Promise<void>; enablePlugin(id: string): Promise<void> } }).plugins
         if (!plugins) return
@@ -154,6 +269,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       },
       onStatus: () => this.updateStatus(),
       log: (message) => console.debug(`[bz sync] ${message}`),
+      dataRoot: () => this.currentRoot,
+      isPaused: () => this.paused,
     })
     this.lastConnectionKey = connectionSignature(this.settings)
 
@@ -162,7 +279,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.setupCommands()
     this.setupVaultEvents()
     this.addSettingTab(new SyncSettingTab(this, this))
-
+    this.registerView(SHELL_VIEW_TYPE, (leaf) => new BzSyncShellView(leaf, this))
     this.app.workspace.onLayoutReady(() => {
       void this.initEngine()
     })
@@ -180,7 +297,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   override onunload(): void {
-    this.engine?.dispose()
+    this.surface?.stop()
+    this.surface = null
+    if (this.licenseCheckTimer !== null) window.clearInterval(this.licenseCheckTimer)
+    if (this.retentionTimer !== null) window.clearInterval(this.retentionTimer)
+    this.licenseCheckTimer = null
+    this.retentionTimer = null
+ this.engine?.dispose()
     this.stopP2P()
     this.stopServer()
   }
@@ -197,20 +320,29 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     await this.restartServer()
     await this.autoStartP2P()
     this.updateStatus()
+    // 232：授权配置/名单/日志/支持者/更新 按顺序后台刷新；保留策略清理；门面与上岛接上
+    void this.startupLicenseRefresh()
+    void this.runRetention()
+    this.startLicenseTimers()
+    this.bootSyncIntegration()
     if (this.settings.autoSync) this.engine.scheduleSync(3000)
   }
 
   // ───────────────────────────── 设置与状态 ─────────────────────────────
 
   private async loadSettings(): Promise<void> {
-    const raw = (await this.loadData()) as { settings?: unknown } | Settings | null
+    const raw = (await this.loadData()) as Record<string, unknown> | Settings | null
+    const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    // 授权/名单/更新/日志/支持者/数据根指针等平铺在 data.json 顶层；settings 只是其中的一块
+    this.dataJson = { ...record }
+    delete this.dataJson.settings
     const candidate = raw && typeof raw === 'object' && 'settings' in raw ? (raw as { settings: unknown }).settings : raw
     const fallbackName = this.isMobile ? '我的手机' : '我的电脑'
     this.settings = normalizeSettings(candidate, fallbackName)
   }
 
   async saveSettings(opts: { internal?: boolean } = {}): Promise<void> {
-    await this.saveData({ version: 1, settings: this.settings })
+    await this.saveData({ version: 1, ...this.dataJson, settings: this.settings })
     const key = connectionSignature(this.settings)
     if (key !== this.lastConnectionKey) {
       this.lastConnectionKey = key
@@ -218,6 +350,637 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       if (!opts.internal) this.engine?.settingsChanged()
     }
     this.updateStatus()
+  }
+
+  /** 授权等后端直接写 data.json 顶层补丁：合并后随 settings 一起落盘 */
+  private async persistDataJson(): Promise<void> {
+    await this.saveData({ version: 1, ...this.dataJson, settings: this.settings })
+    this.updateStatus()
+  }
+
+  // ─────────────────────────── 授权引擎接线 ───────────────────────────
+
+  /** 启动时把持久化后端、HTTP 通道、可信时钟一次性接上（core 不碰 Obsidian / 浏览器）。 */
+  private wireLicenseModules(): void {
+    const backend = {
+      read: () => this.dataJson,
+      write: (patch: Record<string, unknown>) => {
+        Object.assign(this.dataJson, patch)
+        void this.persistDataJson()
+      },
+    }
+    // setEntitlementBackend 内部同时接上停用名单后端
+    setEntitlementBackend(backend)
+    setUpdateBackend(backend)
+    setChangelogBackend(backend)
+    setPatronsBackend(backend)
+
+    setLicenseApiHttp(createLicenseApiHttp())
+    const textHttp = createTextHttp()
+    setLicenseConfigHttp(textHttp)
+    setRevokedHttp(textHttp)
+    setUpdateHttp(textHttp)
+    setChangelogHttp(textHttp)
+    setPatronsHttp(textHttp)
+
+    const persistedBase = typeof this.dataJson.licenseApiBase === 'string' ? this.dataJson.licenseApiBase : ''
+    if (persistedBase) setLicenseApiBase(persistedBase)
+    seedClock(Number(this.dataJson.licenseCheckedAt) || 0)
+    noteSeen(Date.now())
+  }
+
+  /** 领域事件：节流后在 window/document 派发 bz:domain-changed（同步/冲突/设备/暂停/授权变化）。 */
+  private emitDomain(): void {
+    this.domainEmitter()
+  }
+
+  private emitLicenseChanged(): void {
+    this.emitDomain()
+  }
+
+  private ensureLicenseVaultId(): string {
+    let id = typeof this.dataJson.licenseVaultId === 'string' ? this.dataJson.licenseVaultId : ''
+    if (!id) {
+      try {
+        id = crypto.randomUUID()
+      } catch {
+        id = `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+      }
+      this.dataJson.licenseVaultId = id
+      void this.persistDataJson()
+    }
+    return id
+  }
+
+  /** 在线授权请求的公共环境信息；库名只给管理台辨认，不参与判定。 */
+  private licenseMeta(): LicenseApiMeta {
+    const installId = this.state?.deviceId ?? ''
+    let vaultLabel = ''
+    try {
+      vaultLabel = String(this.app.vault.getName() || '')
+    } catch {
+      vaultLabel = ''
+    }
+    const proc = this.nodeBuiltin('process') as { platform?: string } | null
+    const os =
+      proc?.platform ??
+      (Platform.isWin ? 'win32' : Platform.isMacOS ? 'darwin' : Platform.isLinux ? 'linux' : Platform.isIosApp ? 'ios' : Platform.isAndroidApp ? 'android' : '')
+    const obsidianVersion = (this.app as unknown as { version?: string }).version ?? ''
+    return licenseApiMeta(
+      installId,
+      this.version,
+      this.ensureLicenseVaultId(),
+      vaultLabel,
+      this.isMobile ? 'mobile' : 'desktop',
+      os,
+      obsidianVersion,
+      currentLocale(),
+      Intl.DateTimeFormat().resolvedOptions().timeZone,
+    )
+  }
+
+  private isLicenseEndpointUnavailable(res: LicenseApiResult): boolean {
+    const err = res.error ?? ''
+    return (
+      err === 'offline' ||
+      err === 'timeout' ||
+      err === 'server_error' ||
+      err === 'server_misconfigured' ||
+      /^http_\d+$/.test(err)
+    )
+  }
+
+  /** 把在线回包里的服务器时间顶进可信时钟高水位（ISO 串或 epoch 毫秒串都兼容）。 */
+  private noteResultServerTime(res: LicenseApiResult): void {
+    const raw = res.serverTime
+    if (!raw) return
+    const parsed = Date.parse(raw)
+    const t = Number.isFinite(parsed) && parsed > 0 ? parsed : Number(raw)
+    if (Number.isFinite(t) && t > 0) noteServerTime(t, Date.now())
+  }
+
+  /** 启动刷新顺序：授权地址配置 → 停用名单 → 更新日志 → 支持者 → 更新版本；随后在线核对一次。 */
+  private async startupLicenseRefresh(): Promise<void> {
+    try {
+      const cfg = await refreshLicenseApiConfig()
+      if (cfg.ok) {
+        this.dataJson.licenseApiBase = currentLicenseApiBase()
+        this.dataJson.licenseConfigAt = licenseConfigFetchedAt()
+        await this.persistDataJson()
+      }
+    } catch (error) {
+      console.warn('[bz sync] license config refresh failed', error)
+    }
+    void refreshRevokedList()
+    void refreshChangelog()
+    void refreshPatrons()
+    void ensureLatestVersion(this.version)
+      .then(() => this.emitLicenseChanged())
+      .catch(() => undefined)
+    await this.checkLicenseNow().catch(() => undefined)
+  }
+
+  private startLicenseTimers(): void {
+    if (this.licenseCheckTimer === null) {
+      this.licenseCheckTimer = window.setInterval(() => void this.checkLicenseNow(), 24 * 60 * 60 * 1000)
+    }
+    if (this.retentionTimer === null) {
+      this.retentionTimer = window.setInterval(() => void this.runRetention(), 24 * 60 * 60 * 1000)
+    }
+  }
+
+  // ──────────────────────── SyncHost 授权/数据根/界面面 ────────────────────────
+
+  getLicenseState(): EntitlementSnapshot {
+    return getLicenseState()
+  }
+
+  async activateLicense(code: string): Promise<ActivateResult> {
+    const result = await activateLicense(code)
+    if (!result.ok) {
+      this.emitLicenseChanged()
+      return result
+    }
+    try {
+      const online = await activateOnline(code.trim(), this.licenseMeta())
+      applyOnlineResult(online)
+      this.noteResultServerTime(online)
+    } catch (error) {
+      console.warn('[bz sync] online activate failed', error)
+    }
+    this.emitLicenseChanged()
+    return { ok: true, snapshot: getLicenseState() }
+  }
+
+  async deactivateLicense(): Promise<void> {
+    const record = licenseRecord()
+ if (record.licenseKey) {
+      try {
+        await deactivateOnline(record.licenseKey, this.state.deviceId)
+      } catch (error) {
+        console.warn('[bz sync] online deactivate failed', error)
+      }
+    }
+    deactivate()
+    this.emitLicenseChanged()
+  }
+
+  /** 立即在线核对授权；接口不可达时按离线处理，不把在线结论清掉。 */
+  async checkLicenseNow(): Promise<{ ok: boolean; error?: string }> {
+    const record = licenseRecord()
+    if (!record.licenseKey) return { ok: true }
+    try {
+      const res = await checkOnline(record.licenseKey, this.licenseMeta())
+      if (this.isLicenseEndpointUnavailable(res)) {
+        if (res.error === 'offline') markOffline()
+        return { ok: false, error: res.error ?? 'unavailable' }
+      }
+      applyOnlineResult(res)
+      this.noteResultServerTime(res)
+      this.emitLicenseChanged()
+      return res.ok ? { ok: true } : { ok: false, error: res.error ?? 'denied' }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  updateState(): { checkedAt: number; latest: string; notified: string; hasUpdate: boolean } {
+    const state = pluginUpdateState()
+    return {
+      checkedAt: state.checkedAt,
+      latest: state.latest,
+      notified: state.notified,
+      hasUpdate: hasUpdate(this.version, state.latest),
+    }
+  }
+
+  dismissUpdate(): void {
+    dismissUpdate(pluginUpdateState().latest)
+  }
+
+  changelog(): ChangelogRelease[] {
+    return currentChangelog()
+  }
+
+  announcement(): Announcement | null {
+    return currentAnnouncement()
+  }
+
+  patrons(): Patron[] {
+    return currentPatrons()
+  }
+
+  getDataRoot(): string {
+    return this.settings.dataRoot || ''
+  }
+
+  async setDataRoot(root: string): Promise<void> {
+    await this.changeDataRoot(root)
+  }
+
+  async backupNow(): Promise<{ file: string; bytes: number }> {
+    const dataJsonBytes = utf8Encode(JSON.stringify({ version: 1, ...this.dataJson, settings: this.settings }))
+    const result = await createBackup(this.port, this.currentRoot, {
+      dataJson: dataJsonBytes,
+      keep: this.settings.backupKeep,
+    })
+    return { file: result.path, bytes: result.bytes }
+  }
+
+  async restoreBackup(file?: string): Promise<{ restored: number }> {
+    const backups = await listBackups(this.port, this.currentRoot)
+    const target = file ? backups.find((b) => b.name === file || b.path === file) : backups[0]
+    if (!target) throw new Error('没有可用备份')
+    const bytes = await this.port.read(target.path)
+    const result = await restoreBackup(this.port, this.currentRoot, bytes, {
+      onDataJson: async (raw) => {
+        try {
+          const parsed = JSON.parse(utf8Decode(raw)) as Record<string, unknown>
+          this.dataJson = { ...parsed }
+          delete this.dataJson.settings
+        } catch {
+          /* 备份包里没有合法 data.json：保留现有授权状态 */
+        }
+      },
+    })
+    await this.persistDataJson()
+    return { restored: result.files }
+  }
+
+  /** 切换数据根：校验 → 迁移前备份 → 复制 + 逐字节校验 → 落盘指针 → 重建索引 → 清理旧目录。 */
+  private async changeDataRoot(root: string): Promise<{ root: string; moved: number }> {
+    const to = resolveDataRoot(root)
+    const from = this.currentRoot
+    if (to === from) return { root: this.currentRoot, moved: 0 }
+    const result = await relocateRoot(this.port, from, to, {
+      backup: async () => {
+        await this.backupNow()
+      },
+      persist: async () => {
+        this.settings.dataRoot = to
+        await this.saveSettings()
+        this.store.reRoot(to)
+        this.currentRoot = to
+      },
+      rollback: () => {
+        this.settings.dataRoot = from
+        this.store.reRoot(from)
+        this.currentRoot = from
+      },
+      afterPersist: async () => {
+        await this.engine.conflicts.load()
+        await this.engine.versions.load()
+      },
+    })
+    if (!result.ok) throw new Error(result.message)
+    this.emitDomain()
+    return { root: this.currentRoot, moved: result.moved }
+  }
+
+  go(page: PageId): void {
+    this.openCenter(page)
+  }
+
+  toast(message: string, _icon?: string): void {
+    new Notice(message, 4000)
+  }
+
+  isPaused(): boolean {
+    return this.paused
+  }
+
+  pause(): void {
+    this.setPaused(true)
+  }
+
+  resume(): void {
+    this.setPaused(false)
+  }
+
+  progress(): { done: number; total: number } | null {
+    return null
+  }
+
+  storageUsage(): { bytes: number; versions: number; backups: number } {
+    const usage = this.versionUsage()
+    return { bytes: usage.bytes, versions: usage.count, backups: 0 }
+  }
+
+  listBackups(): Promise<BackupFile[]> {
+    return listBackups(this.port, this.currentRoot)
+  }
+
+  changelogStatus(): ChangelogStatus {
+    return changelogStatus()
+  }
+
+  refreshChangelog(): Promise<boolean> {
+    return refreshChangelog({ force: true })
+  }
+
+  async resetSettings(): Promise<void> {
+    const keep = {
+      deviceName: this.settings.deviceName,
+      peers: this.settings.peers,
+      dataRoot: this.settings.dataRoot,
+    }
+    this.settings = { ...defaultSettings(), ...keep }
+    await this.saveSettings()
+    this.updateStatus()
+  }
+
+  openDataRootFolder(): void {
+    void this.app.workspace.openLinkText(this.currentRoot, '', false)
+  }
+
+  openLink(url: string): void {
+    openExternalUrl(url)
+  }
+
+  /** 手动暂停 / 恢复：只切内存标记并广播事件；定时与自动轮询由引擎 isPaused 钩子跳过。 */
+  private setPaused(next: boolean): void {
+    if (this.paused === next) return
+    this.paused = next
+    this.emitDomain()
+    this.updateStatus()
+  }
+
+  // ─────────────────────────── 保留策略清理 ───────────────────────────
+
+  private async runRetention(): Promise<void> {
+    try {
+      await runRetention(
+        this.port,
+        this.currentRoot,
+        {
+          versionRetentionDays: this.settings.versionRetentionDays,
+          versionRetentionCount: this.settings.versionRetentionCount,
+          conflictRetentionDays: this.settings.conflictRetentionDays,
+          trashRetentionDays: this.settings.trashRetentionDays,
+          backupKeep: this.settings.backupKeep,
+        },
+        Date.now(),
+        (message) => console.debug(`[bz sync] retention: ${message}`),
+      )
+    } catch (error) {
+      console.warn('[bz sync] retention failed', error)
+    }
+  }
+
+  // ──────────────────────── syncApi 门面 / 上岛 surface 接线 ────────────────────────
+
+  private bootSyncIntegration(): void {
+    if (!this.syncApi) this.syncApi = createSyncApi(this.syncApiHost())
+    if (!this.surface) {
+      this.surface = new SyncSurface(this.surfaceHost())
+      this.surface.start()
+    }
+  }
+
+  private syncApiHost(): SyncApiHost {
+    return {
+      version: this.version,
+      manifest: () => ({ id: this.manifest.id, name: this.manifest.name, version: this.version }),
+      listCommands: () => this.commandList,
+      executeCommand: (id) => this.executeCommand(id),
+
+      getStatus: () => {
+        const status = this.engine?.status()
+        const role = this.p2pRole ?? (this.server ? 'host' : null)
+        return {
+          role,
+          online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+          lastSyncAt: status?.lastSyncAt ?? null,
+          syncing: status?.syncing ?? false,
+          pendingConflicts: status?.conflicts ?? 0,
+          paused: this.paused,
+        }
+      },
+
+      collectSnapshot: async () => this.collectSnapshot(),
+
+      listDevices: (): DeviceView[] =>
+        this.settings.peers.map((peer) => ({
+          id: peer.id,
+          name: peer.name,
+          online: Boolean(peer.lastSuccessAt && Date.now() - peer.lastSuccessAt < 24 * 60 * 60 * 1000),
+          lastSeenAt: peer.lastSeenAt ?? peer.lastSuccessAt ?? null,
+          transport: peer.transport ?? 'http',
+          platform: peer.platform,
+        })),
+      unpairDevice: async (id) => this.removePeer(id),
+
+      listConflicts: (): ConflictView[] =>
+        this.engine.conflicts.list().map((conflict) => ({
+          id: conflict.id,
+          path: conflict.path,
+          kind: conflict.kind,
+          createdAt: conflict.createdAt,
+          summary: conflict.label,
+        })),
+      conflictDetail: (id): ConflictDetailView | null => {
+        const conflict = this.engine.conflicts.find(id)
+        if (!conflict) return null
+        return {
+          id: conflict.id,
+          kind: conflict.kind === 'record' ? 'record' : 'file',
+          path: conflict.path,
+          reason: conflict.reason,
+          createdAt: conflict.createdAt,
+          peerId: conflict.peerId,
+          peerName: conflict.peerName,
+          localSize: conflict.localSize,
+          remoteSize: conflict.remoteSize,
+          localMtime: conflict.localMtime,
+          remoteMtime: conflict.remoteMtime,
+          fields: conflict.fields,
+          summary: conflict.label,
+        }
+      },
+      resolveConflict: async (id, choice) => {
+        const conflict = this.engine.conflicts.find(id)
+        if (!conflict) return
+        if (conflict.kind === 'file') {
+          await this.engine.resolveFileConflict(id, choice)
+        } else {
+          const fields = conflict.fields ?? []
+          const choices = Object.fromEntries(
+            fields.map((field) => [field, choice === 'remote' ? 'remote' : 'local']),
+          ) as Record<string, 'local' | 'remote'>
+          await this.engine.resolveRecordConflict(id, choices)
+        }
+        this.emitDomain()
+      },
+
+      syncNow: async () => this.syncAll(),
+      pause: async () => this.setPaused(true),
+      resume: async () => this.setPaused(false),
+
+      openCenter: async () => this.openCenter(),
+      openSettings: async () => this.openSettings(),
+      openConflicts: async () => this.openConflicts(),
+      openVersions: async (path) => this.openVersions(path ?? ''),
+      openLedger: async () => this.openLogs(),
+      openPatrons: async () => {
+        PatronsModal.open(this.app, this, uiT)
+      },
+      openChangelog: async () => {
+        openChangelogModal(this.makeCtx())
+      },
+      openLink: (kind) => {
+        const url = this.syncLinks()[kind]
+        if (url) openExternalUrl(url)
+      },
+      links: () => this.syncLinks(),
+
+      backupNow: () => this.backupNow(),
+      restoreBackup: (file) => this.restoreBackup(file),
+      exportDiagnostics: async () => {
+        const written = await this.exportDiagnosticsToRoot()
+        return { path: written.markdownPath }
+      },
+      changeDataRoot: async (root) => this.changeDataRoot(root),
+      clearCache: async () => {
+        this.fileCache.clear()
+        this.fileCacheBytes = 0
+        void this.engine.gcBlobs()
+      },
+
+      licenseInfo: (): LicenseView => {
+        const snap = getLicenseState()
+        return {
+          tier: snap.tier === 'pro' || snap.tier === 'patron' ? snap.tier : 'free',
+          status: snap.tier,
+          exp: snap.exp ?? 0,
+          patron: Boolean(snap.patron),
+        }
+      },
+      activate: async (code) => {
+        const result = await this.activateLicense(code)
+        const snap = result.snapshot
+        return { tier: snap.tier === 'patron' ? 'patron' : 'pro', exp: snap.exp ?? 0 }
+      },
+      deactivate: async () => this.deactivateLicense(),
+      checkLicense: async () => {
+        const res = await this.checkLicenseNow()
+        return { status: getLicenseState().tier, checkedAt: res.ok ? Date.now() : 0 }
+      },
+    }
+  }
+
+  /** 收集快照碎片（交由 buildSyncSnap 收口脱敏）。 */
+  private async collectSnapshot(): Promise<SnapshotSource> {
+    const status = this.engine?.status()
+    const usage = await summarizeUsage(this.port, this.currentRoot)
+    const tail = await this.engine.ledgerTail(5)
+    const recent = tail.map((entry) => ({
+      at: entry.at,
+      ok: entry.result === 'ok',
+      files: 1,
+      ...(typeof entry.bytes === 'number' && entry.bytes > 0 ? { bytes: entry.bytes } : {}),
+    }))
+    const onlinePeers = this.settings.peers.filter(
+      (peer) => peer.lastSuccessAt && Date.now() - peer.lastSuccessAt < 24 * 60 * 60 * 1000,
+    ).length
+    const snap = getLicenseState()
+    const dirOf = (dir: string) => usage.dirs.find((item) => item.dir === dir)?.files ?? 0
+    return {
+      status: 'ok',
+      paused: this.paused,
+      syncing: status?.syncing ?? false,
+      online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      lastSyncAt: status?.lastSyncAt ?? null,
+      devices: { total: this.settings.peers.length, online: onlinePeers },
+      conflicts: status?.conflicts ?? 0,
+      recent,
+      storage: { bytes: usage.total.bytes, versions: dirOf('versions'), backups: dirOf('backup') },
+      license: { tier: snap.tier === 'pro' || snap.tier === 'patron' ? snap.tier : 'free', status: snap.tier },
+    }
+  }
+
+  /** 五类外链（github / 教程 / 更新日志 / 赞助 / QQ 群）。 */
+  private syncLinks(): Record<SyncLinkKind, string> {
+    return {
+      github: REPO_URL,
+      tutorial: videoTutorialUrl(isChineseUI()),
+      changelog: RELEASE_URL,
+      support: purchaseUrl(isChineseUI()),
+      qq: QQ_GROUP_NUMBER,
+    }
+  }
+
+  private surfaceHost(): SyncSurfaceHost {
+    return {
+      version: this.version,
+      homepage: REPO_URL,
+      snapshot: async () => buildSyncSnap(await this.collectSnapshot()),
+      act: (action, payload) => this.surfaceAct(action, payload),
+      runCommand: (id) => this.executeCommand(id),
+      readSettings: () => this.readIslandSettings(),
+      writeSetting: async (key, value) => this.writeIslandSetting(key, value),
+      t: (key, vars) => uiT(key, vars),
+    }
+  }
+
+  private readIslandSettings(): Record<string, SurfaceSettingsValue> {
+    const stored = (this.dataJson.islandSettings ?? {}) as Record<string, SurfaceSettingsValue>
+    return {
+      'cards.live': true,
+      'cards.conflicts': true,
+      'cards.ambient': true,
+      'privacy.mask': true,
+      ...stored,
+    }
+  }
+
+  private async writeIslandSetting(
+    key: string,
+    value: SurfaceSettingsValue,
+  ): Promise<{ ok: boolean; message?: string }> {
+    const current = (this.dataJson.islandSettings ?? {}) as Record<string, SurfaceSettingsValue>
+    current[key] = value
+    this.dataJson.islandSettings = current
+    await this.persistDataJson()
+    return { ok: true }
+  }
+
+  /** 上岛动作回传：归一到同步 / 中心 / 冲突 / 暂停恢复；未支持的动作返回 ok:false。 */
+  private surfaceAct(action: string, payload: unknown): SurfaceActResult {
+    const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+    switch (action) {
+      case 'sync-now':
+      case 'syncNow':
+        void this.syncAll()
+        return { ok: true, effects: [{ kind: 'command', command: 'bz-sync:sync-now' }] }
+      case 'open-center':
+      case 'openCenter':
+        this.openCenter()
+        return { ok: true }
+      case 'open-conflicts':
+      case 'openConflicts':
+        this.openConflicts()
+        return { ok: true }
+      case 'pause':
+        this.setPaused(true)
+        return { ok: true }
+      case 'resume':
+        this.setPaused(false)
+        return { ok: true }
+      case 'resolve-local':
+      case 'resolve-remote': {
+        const first = this.engine.conflicts.list()[0]
+        if (!first) return { ok: false, message: '没有待处理冲突' }
+        void this.syncApiHost().resolveConflict(first.id, action === 'resolve-local' ? 'local' : 'remote')
+        return { ok: true }
+      }
+      case 'open-versions':
+      case 'openVersions':
+        this.openVersions('')
+        return { ok: true }
+      default:
+        return { ok: false, message: `未支持的动作：${action}` }
+    }
+    void record
   }
 
   /** 每 2s 轻量比较网卡快照；地址变化后立即让失败设备重试（整体 ≤3s）。 */
@@ -293,47 +1056,36 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.addRibbonIcon('refresh-cw', this.t('app.name'), () => this.openCenter())
   }
 
+  /** 注册命令并登记进门面清单（完整 id = bz-sync:<shortId>），供 syncApi / 上岛按 id 回调查找。 */
+  private registerCommand(id: string, name: string, callback: () => void): void {
+    this.addCommand({ id, name, callback })
+    this.commandList.push({ id: `bz-sync:${id}`, name })
+    this.commandHandlers.set(`bz-sync:${id}`, callback)
+  }
+
+  private executeCommand(id: string): boolean {
+    const handler = this.commandHandlers.get(id)
+    if (!handler) return false
+    handler()
+    return true
+  }
+
   private setupCommands(): void {
-    this.addCommand({
-      id: 'open-center',
-      name: this.t('app.cmd.center'),
-      callback: () => this.openCenter(),
-    })
-    this.addCommand({
-      id: 'sync-now',
-      name: this.t('app.cmd.sync'),
-      callback: () => void this.syncAll(),
-    })
-    this.addCommand({
-      id: 'open-conflicts',
-      name: this.t('app.cmd.conflicts'),
-      callback: () => this.openConflicts(),
-    })
-    this.addCommand({
-      id: 'open-ledger',
-      name: this.t('app.cmd.logs'),
-      callback: () => this.openLogs(),
-    })
-    this.addCommand({
-      id: 'undo-last',
-      name: this.t('app.cmd.undo'),
-      callback: () => void this.undoLast(),
-    })
-    this.addCommand({
-      id: 'rescan',
-      name: this.t('settings.maint.rescan'),
-      callback: () => void this.rescan(),
-    })
-    this.addCommand({
-      id: 'export-diagnostics',
-      name: this.t('app.cmd.exportDiagnostics'),
-      callback: () => void this.exportDiagnostics(),
-    })
-    this.addCommand({
-      id: 'open-p2p',
-      name: this.t('p2p.title'),
-      callback: () => this.openP2P(),
-    })
+    this.registerCommand('open-center', this.t('app.cmd.center'), () => this.openCenter())
+    this.registerCommand('sync-now', this.t('app.cmd.sync'), () => void this.syncAll())
+    this.registerCommand('open-conflicts', this.t('app.cmd.conflicts'), () => this.openConflicts())
+    this.registerCommand('open-ledger', this.t('app.cmd.logs'), () => this.openLogs())
+    this.registerCommand('open-versions', '历史版本', () => this.openVersions(''))
+    this.registerCommand('open-settings', '设置', () => this.openSettings())
+    this.registerCommand('open-patrons', '支持者名单', () => PatronsModal.open(this.app, this, uiT))
+    this.registerCommand('open-changelog', '更新日志', () => openChangelogModal(this.makeCtx()))
+    this.registerCommand('undo-last', this.t('app.cmd.undo'), () => void this.undoLast())
+    this.registerCommand('rescan', this.t('settings.maint.rescan'), () => void this.rescan())
+    this.registerCommand('export-diagnostics', this.t('app.cmd.exportDiagnostics'), () => void this.exportDiagnostics())
+    this.registerCommand('open-p2p', this.t('p2p.title'), () => this.openP2P())
+    this.registerCommand('pause', this.paused ? '恢复同步' : '暂停同步', () => this.setPaused(!this.paused))
+    this.registerCommand('backup-now', '立即备份', () => void this.backupNow())
+    this.registerCommand('check-license', '核对授权', () => void this.checkLicenseNow())
   }
 
   openP2P(): void {
@@ -418,6 +1170,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.notify(this.t('toast.syncDone'))
     }
     this.updateStatus()
+    this.emitDomain()
   }
 
   async syncPeer(id: string): Promise<void> {
@@ -425,6 +1178,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (report.error) this.notify(this.syncErrorText(report.error), 7000)
     else this.notify(this.t('toast.syncDone'))
     this.updateStatus()
+    this.emitDomain()
   }
 
   private syncErrorText(code: string): string {
@@ -505,6 +1259,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     await this.saveState()
     this.updateStatus()
     this.notifyPeersChanged()
+    this.emitDomain()
     window.setTimeout(() => void this.engine.syncPeer(peer.id, true), 200)
   }
 
@@ -517,6 +1272,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.notify(this.t('toast.removePeer'))
     this.updateStatus()
     this.notifyPeersChanged()
+    this.emitDomain()
   }
 
   /** 设备列表变化（配对添加/移除/深链配对/对端接受请求）时通知已打开的设置页刷新。 */
@@ -1223,50 +1979,61 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   /** 导出脱敏诊断：markdown + json 写到插件目录的 diagnostics/ 下，提示所在目录。 */
+  /** 组装脱敏诊断输出（core/diagnostics 白名单脱敏）。 */
+  private async buildDiagnosticsOutput(): Promise<{ output: DiagnosticsOutput; now: number }> {
+    const now = Date.now()
+    const ledger = await this.engine.ledger.tail(2000)
+    const proc = this.nodeBuiltin('process') as { platform?: string } | null
+    const output = buildDiagnostics({
+      generatedAt: now,
+      version: this.manifest.version,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      os: proc?.platform,
+      port: this.server?.port ?? this.settings.port,
+      serverEnabled: this.settings.serverEnabled,
+      serverRunning: Boolean(this.server),
+      wsEnabled: this.settings.wsEnabled,
+      discoveryEnabled: this.settings.discoveryEnabled,
+      encryption: this.settings.encryption,
+      autoSync: this.settings.autoSync,
+      syncIntervalSec: this.settings.syncIntervalSec,
+      deviceName: this.settings.deviceName,
+      addresses: this.addressViews().map((view) => ({
+        name: view.name,
+        address: view.address,
+        usable: view.usable,
+        ...(view.reason ? { reason: view.reason } : {}),
+      })),
+      peers: this.settings.peers.map((peer) => ({
+        name: peer.name,
+        platform: peer.platform,
+        address: peer.address,
+        transport: peer.transport,
+        lastSyncAt: peer.lastSyncAt,
+        lastSuccessAt: peer.lastSuccessAt,
+        lastFailure: peer.lastFailure
+          ? { code: peer.lastFailure.code, at: peer.lastFailure.at }
+          : undefined,
+      })),
+      errors: ledger
+        .filter((entry) => entry.action === 'error' && entry.result === 'fail')
+        .map((entry) => ({ at: entry.at, peerName: entry.peerName, detail: entry.detail })),
+      serverError: this.serverError,
+    })
+    return { output, now }
+  }
+
+  /** 导出诊断到数据根 diagnostics/ 下（md + json 同名，带脱敏说明）。 */
+  private async exportDiagnosticsToRoot(): Promise<{ markdownPath: string }> {
+    const { output, now } = await this.buildDiagnosticsOutput()
+    const written = await writeDiagnosticsToDataRoot(this.port, this.currentRoot, output, now)
+    return { markdownPath: written.markdownPath }
+  }
+
   async exportDiagnostics(): Promise<void> {
     try {
-      const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/bz-sync`
-      const now = Date.now()
-      const ledger = await this.engine.ledger.tail(2000)
-      const proc = this.nodeBuiltin('process') as { platform?: string } | null
-      const output = buildDiagnostics({
-        generatedAt: now,
-        version: this.manifest.version,
-        platform: this.isMobile ? 'mobile' : 'desktop',
-        os: proc?.platform,
-        port: this.server?.port ?? this.settings.port,
-        serverEnabled: this.settings.serverEnabled,
-        serverRunning: Boolean(this.server),
-        wsEnabled: this.settings.wsEnabled,
-        discoveryEnabled: this.settings.discoveryEnabled,
-        encryption: this.settings.encryption,
-        autoSync: this.settings.autoSync,
-        syncIntervalSec: this.settings.syncIntervalSec,
-        deviceName: this.settings.deviceName,
-        addresses: this.addressViews().map((view) => ({
-          name: view.name,
-          address: view.address,
-          usable: view.usable,
-          ...(view.reason ? { reason: view.reason } : {}),
-        })),
-        peers: this.settings.peers.map((peer) => ({
-          name: peer.name,
-          platform: peer.platform,
-          address: peer.address,
-          transport: peer.transport,
-          lastSyncAt: peer.lastSyncAt,
-          lastSuccessAt: peer.lastSuccessAt,
-          lastFailure: peer.lastFailure
-            ? { code: peer.lastFailure.code, at: peer.lastFailure.at }
-            : undefined,
-        })),
-        errors: ledger
-          .filter((entry) => entry.action === 'error' && entry.result === 'fail')
-          .map((entry) => ({ at: entry.at, peerName: entry.peerName, detail: entry.detail })),
-        serverError: this.serverError,
-      })
-      const written = await writeDiagnosticsFiles(this.port, dir, output, now)
-      this.notify(this.t('toast.diagnosticsExported', { path: `${written.folder}/` }), 8000)
+      const { markdownPath } = await this.exportDiagnosticsToRoot()
+      this.notify(this.t('toast.diagnosticsExported', { path: `${markdownPath}/` }), 8000)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.notify(this.t('toast.diagnosticsFailed', { e: message }), 7000)
@@ -1279,16 +2046,36 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   // ───────────────────────────── 界面入口 ─────────────────────────────
 
-  openCenter(): void {
-    new SyncCenterModal(this).open()
+  openCenter(page?: PageId): void {
+    void this.revealShell(page)
+  }
+
+  private async revealShell(page?: PageId): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(SHELL_VIEW_TYPE)[0]
+    const leaf = existing ?? this.app.workspace.getLeaf('tab')
+    if (!existing) await leaf.setViewState({ type: SHELL_VIEW_TYPE, active: true })
+    await this.app.workspace.revealLeaf(leaf)
+    const view = leaf.view
+    if (page && view instanceof BzSyncShellView) view.go(page)
+  }
+
+  /** 给命令 / 设置门牌 / 弹窗用的最小页面上下文（新壳未打开时也能开弹窗）。 */
+  private makeCtx(): PageCtx {
+    return {
+      host: this,
+      app: this.app,
+      t: uiT,
+      openModal: (modal) => modal.open(),
+      go: (page) => void this.revealShell(page),
+    }
   }
 
   openConflicts(): void {
-    new ConflictCenterModal(this).open()
+    this.openCenter('conflicts')
   }
 
   openResolver(conflict: ConflictRecord): void {
-    new ResolverModal(this, conflict).open()
+    new ConflictResolveModal(this.makeCtx(), conflict).open()
   }
 
   fileVersions(path: string): VersionEntry[] {
@@ -1317,16 +2104,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.engine.restoreVersions(items)
   }
 
-  openVersions(path: string): void {
-    new VersionsModal(this, path).open()
+  openVersions(_path: string): void {
+    this.openCenter('versions')
   }
 
   openRestoreCenter(): void {
-    new RestoreCenterModal(this).open()
+    this.openCenter('versions')
   }
 
   openLogs(): void {
-    new LogModal(this).open()
+    this.openCenter('ledger')
   }
 
   openSettings(): void {

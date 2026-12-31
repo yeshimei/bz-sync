@@ -3,25 +3,38 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "局域网多设备同步：无感同步，冲突逐块逐条解决",
+  "description": "局域网与 P2P 多设备同步：安静同步，冲突逐块逐条解决",
   "license": "GPL-3.0-only",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
     "once": "node esbuild.config.mjs once",
+    "release": "node esbuild.config.mjs production",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit",
     "lint:obsidian": "node scripts/lint-obsidian.mjs",
-    "verify": "npm run typecheck && npm test"
+    "lint:css": "node scripts/lint-css.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "check:tooltip": "node scripts/check-tooltip-attrs.mjs",
+    "check:license": "node scripts/check-license.mjs",
+    "lint": "npm run lint:obsidian",
+    "verify": "npm run lint:obsidian && npm run check:i18n && npm run lint:css && npm run check:tooltip && npm run typecheck && npm test",
+    "gen:revoked": "node scripts/gen-revoked-builtin.mjs"
   },
   "devDependencies": {
-    "@trystero-p2p/mqtt": "0.27.0",
     "@types/node": "^22.10.0",
+    "@vitest/coverage-v8": "^2.1.9",
     "esbuild": "^0.28.2",
+    "jsdom": "^31.3.0",
     "obsidian": "^1.14.4",
-    "qrcode-generator": "^2.0.4",
     "typescript": "^5.7.0",
     "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "@trystero-p2p/mqtt": "0.27.0",
+    "fflate": "^0.8.2",
+    "qrcode-generator": "^2.0.4"
   }
 }

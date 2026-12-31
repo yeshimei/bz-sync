@@ -388,7 +388,7 @@ interface ConnState {
   remote: string
   peer: { id: string; token: string } | null
   authed: boolean
-  authTimer: ReturnType<typeof setTimeout> | null
+  authTimer: number | null
 }
 
 export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncServer {
@@ -416,7 +416,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
     pairRateLimit.prune()
     replayCache.prune()
   }
-  const sweepTimer = setInterval(sweep, 60_000)
+  const sweepTimer = window.setInterval(sweep, 60_000)
   ;(sweepTimer as unknown as { unref?: () => void }).unref?.()
 
   const onFrame = async (conn: ConnState, frame: WsFrame): Promise<void> => {
@@ -478,7 +478,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
         conn.peer = peer
         conn.authed = true
         if (conn.authTimer) {
-          clearTimeout(conn.authTimer)
+          window.clearTimeout(conn.authTimer)
           conn.authTimer = null
         }
         conn.socket.send(
@@ -550,7 +550,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
       authTimer: null,
     }
     conns.add(conn)
-    conn.authTimer = setTimeout(() => {
+    conn.authTimer = window.setTimeout(() => {
       if (!conn.authed) wire.close(4008, 'auth-timeout')
     }, AUTH_TIMEOUT_MS)
     ;(conn.authTimer as unknown as { unref?: () => void }).unref?.()
@@ -568,7 +568,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
     })
 
     wire.on('close', () => {
-      if (conn.authTimer) clearTimeout(conn.authTimer)
+      if (conn.authTimer) window.clearTimeout(conn.authTimer)
       conn.authTimer = null
       conns.delete(conn)
     })
@@ -586,7 +586,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
   return {
     port,
     close: () => {
-      clearInterval(sweepTimer)
+      window.clearInterval(sweepTimer)
       server.off?.('upgrade', onUpgrade)
       for (const conn of conns) conn.socket.close(1001, 'server-close')
       conns.clear()

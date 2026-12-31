@@ -13,9 +13,14 @@ Thumbs.db
 desktop.ini
 
 # 内部文档与过程产物
-AGENTS.md
+# AGENTS.md 入库（开发规约随仓库走）；docs/ 下只放行对外必需物：
+#   版本说明、授权配置、停用名单、README 引用的产品截图；其余内部设计 / 台账留在仓库外。
 docs/*
 !docs/note-v*.md
+!docs/license.json
+!docs/revoked.json
+!docs/images/
+!docs/images/**
 prototype/
 tmp/
 .scratch*

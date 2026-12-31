@@ -10,6 +10,8 @@ export interface IgnoreOptions {
   dataPaths?: Set<string>
   /** 当前库的配置目录（Vault#configDir；不一定是 .obsidian） */
   configDir?: string
+  /** 数据根目录（插件自己的状态/版本/冲突/备份等；同步必须跳过，避免把自己的目录传出去） */
+  dataRoot?: string
 }
 
 const IGNORE_PREFIXES = [
@@ -54,6 +56,7 @@ export function shouldIgnore(path: string, opts: IgnoreOptions = {}): boolean {
   const p = normalizeVaultPath(path)
   if (!p) return true
   if (opts.configDir && underFolder(p, opts.configDir)) return true
+  if (opts.dataRoot && underFolder(p, opts.dataRoot)) return true
   for (const prefix of IGNORE_PREFIXES) {
     if (p === prefix.slice(0, -1) || p.startsWith(prefix)) return true
   }

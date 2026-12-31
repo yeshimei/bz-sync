@@ -136,6 +136,18 @@ export interface Settings {
   deleteGuardMin: number
   /** 版本保留天数；默认 30，0=不限（仍受每路径 20 条/全局 100MB 限制） */
   versionRetentionDays: number
+  /** 历史版本全局保留份数上限；默认 100，0=不限 */
+  versionRetentionCount: number
+  /** 冲突暂存保留天数；默认 30，0=不限 */
+  conflictRetentionDays: number
+  /** 回收站保留天数；默认 30，0=不限 */
+  trashRetentionDays: number
+  /** 整库备份保留份数；默认 20 */
+  backupKeep: number
+  /** 是否自动轮换备份；默认 true */
+  backupAuto: boolean
+  /** 库内数据根（库根相对路径；空 = 默认 bz-sync） */
+  dataRoot: string
   /** P2P 直连：已配对设备重载后是否自动回连公共/自建信令 */
   p2pAutoReconnect: boolean
   /** P2P 信令 MQTT 地址；空数组用内置默认公共 broker，可填自建 wss 地址 */

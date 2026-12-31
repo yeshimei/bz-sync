@@ -23,6 +23,28 @@ export class Modal {
   onClose(): void {}
 }
 
+export class ItemView {
+  app: unknown
+  leaf: unknown
+  containerEl: HTMLElement
+  contentEl: HTMLElement
+  constructor(leaf: unknown) {
+    this.leaf = leaf
+    this.app = (leaf as { app?: unknown } | null)?.app
+    this.containerEl = {} as HTMLElement
+    this.contentEl = {} as HTMLElement
+  }
+  getViewType(): string {
+    return ''
+  }
+  getDisplayText(): string {
+    return ''
+  }
+  getIcon(): string {
+    return ''
+  }
+}
+
 export class Plugin {
   app: unknown
   manifest: unknown
@@ -30,6 +52,7 @@ export class Plugin {
     this.app = app
     this.manifest = manifest
   }
+  registerView(_type: string, _factory: unknown): void {}
   async loadData(): Promise<unknown> {
     return {}
   }
@@ -102,7 +125,15 @@ export function moment(): { locale(): string } {
   return { locale: () => 'zh' }
 }
 
-export const Platform = { isMobile: false, isDesktop: true }
+export const Platform = {
+  isMobile: false,
+  isDesktop: true,
+  isWin: process.platform === 'win32',
+  isMacOS: process.platform === 'darwin',
+  isLinux: process.platform === 'linux',
+  isIosApp: false,
+  isAndroidApp: false,
+}
 
 export class TFile {}
 export class TFolder {}

@@ -56,7 +56,7 @@ function wsEndpoint(address: string, path: string): string {
 interface PendingCall {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
-  timer: ReturnType<typeof setTimeout>
+  timer: number
 }
 
 export class WsPeerClient extends BasePeerClient<WsClientOptions> {
@@ -68,8 +68,8 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   private connectPromise: Promise<void> | null = null
   private connectResolve: (() => void) | null = null
   private connectReject: ((error: Error) => void) | null = null
-  private connectTimer: ReturnType<typeof setTimeout> | null = null
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private connectTimer: number | null = null
+  private reconnectTimer: number | null = null
   private reconnectDelay = 1_000
   private closedByUser = false
 
@@ -86,7 +86,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.connectPromise = new Promise<void>((resolve, reject) => {
       this.connectResolve = resolve
       this.connectReject = reject
-      this.connectTimer = setTimeout(() => this.failConnect('timeout'), this.opts.timeoutMs ?? 15_000)
+      this.connectTimer = window.setTimeout(() => this.failConnect('timeout'), this.opts.timeoutMs ?? 15_000)
       ;(this.connectTimer as unknown as { unref?: () => void }).unref?.()
 
       let socket: WebSocket
@@ -139,7 +139,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     if (this.reconnectTimer) return
     const delay = this.reconnectDelay
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, 10_000)
-    this.reconnectTimer = setTimeout(() => {
+    this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null
       void this.connect().catch(() => {
         /* onclose 会再次排程 */
@@ -149,7 +149,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   }
 
   private settleConnect(): void {
-    if (this.connectTimer) clearTimeout(this.connectTimer)
+    if (this.connectTimer) window.clearTimeout(this.connectTimer)
     this.connectTimer = null
     const resolve = this.connectResolve
     this.connectResolve = null
@@ -158,7 +158,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   }
 
   private failConnect(code: string): void {
-    if (this.connectTimer) clearTimeout(this.connectTimer)
+    if (this.connectTimer) window.clearTimeout(this.connectTimer)
     this.connectTimer = null
     const reject = this.connectReject
     this.connectResolve = null
@@ -176,7 +176,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
 
   private rejectAllCalls(code: string): void {
     for (const [, call] of this.pendingCalls) {
-      clearTimeout(call.timer)
+      window.clearTimeout(call.timer)
       call.reject(new SyncHttpError(code))
     }
     this.pendingCalls.clear()
@@ -198,7 +198,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         const call = this.pendingCalls.get(frame.id)
         if (!call) return
         this.pendingCalls.delete(frame.id)
-        clearTimeout(call.timer)
+        window.clearTimeout(call.timer)
         if (!frame.ok) {
           call.reject(new SyncHttpError(frame.error || 'server-error'))
           return
@@ -248,7 +248,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     const timeout = this.opts.timeoutMs ?? 30_000
 
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = window.setTimeout(() => {
         this.pendingCalls.delete(id)
         reject(new SyncHttpError('timeout'))
       }, timeout)
@@ -262,7 +262,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         socket.send(encodeWsFrame({ t: 'req', id, nonce, ts, body }))
       } catch {
         this.pendingCalls.delete(id)
-        clearTimeout(timer)
+        window.clearTimeout(timer)
         reject(new SyncHttpError('network'))
       }
     })
@@ -270,9 +270,9 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
 
   close(): void {
     this.closedByUser = true
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
-    if (this.connectTimer) clearTimeout(this.connectTimer)
+    if (this.connectTimer) window.clearTimeout(this.connectTimer)
     this.connectTimer = null
     this.authed = false
     const reject = this.connectReject
@@ -310,12 +310,12 @@ export async function pairWithPeerWs(opts: WsPairOptions): Promise<WsPairResult>
   return new Promise((resolve, reject) => {
     let settled = false
     let socket: WebSocket | null = null
-    let timer: ReturnType<typeof setTimeout> | null = null
+    let timer: number | null = null
     let sessionKey: Uint8Array | null = null
     const finish = (error: Error | null, value?: WsPairResult): void => {
       if (settled) return
       settled = true
-      if (timer) clearTimeout(timer)
+      if (timer) window.clearTimeout(timer)
       try {
         socket?.close()
       } catch {
@@ -326,7 +326,7 @@ export async function pairWithPeerWs(opts: WsPairOptions): Promise<WsPairResult>
       else reject(new SyncHttpError('pair-rejected'))
     }
 
-    timer = setTimeout(() => finish(new SyncHttpError('timeout')), timeout)
+    timer = window.setTimeout(() => finish(new SyncHttpError('timeout')), timeout)
     ;(timer as unknown as { unref?: () => void }).unref?.()
 
     try {
@@ -450,7 +450,7 @@ export async function helloPeerWs(opts: {
     const finish = (error: Error | null, value?: { deviceId: string; deviceName: string; platform: Platform }): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      window.clearTimeout(timer)
       try {
         socket?.close()
       } catch {
@@ -460,7 +460,7 @@ export async function helloPeerWs(opts: {
       else if (value) resolve(value)
       else reject(new SyncHttpError('bad-hello'))
     }
-    const timer = setTimeout(() => finish(new SyncHttpError('timeout')), timeout)
+    const timer = window.setTimeout(() => finish(new SyncHttpError('timeout')), timeout)
     ;(timer as unknown as { unref?: () => void }).unref?.()
     try {
       socket = new WebSocket(url)

@@ -1,0 +1,45 @@
+/* ============================================================
+ * bz sync · 页面契约（壳 ⇄ 页面批次的稳定签名）
+ *
+ * 本文件是后续并行页面批次的唯一签名来源：一旦落地不再改签名。
+ * 页面文件放 `src/ui/pages/<id>.ts`，导出
+ * `export function mount<Id>Page(ctx: PageCtx, root: HTMLElement): PageHandle`。
+ * ============================================================ */
+
+import type { App, Modal } from 'obsidian'
+
+import type { TFn } from '../i18n'
+import type { SyncHost } from './host'
+
+/** 壳内页面 id（与 contract-232 §4 一致；about 由顶栏动作进入） */
+export type PageId =
+  | 'overview'
+  | 'devices'
+  | 'conflicts'
+  | 'versions'
+  | 'trash'
+  | 'ledger'
+  | 'license'
+  | 'settings'
+  | 'about'
+
+/** 页面挂载上下文：宿主能力、应用实例、文案、弹窗与跳转都从这里拿。 */
+export interface PageCtx {
+  host: SyncHost
+  app: App
+  /** 新界面文案函数（见 src/i18n） */
+  t: TFn
+  /** 打开一个弹窗（由壳/宿主接管挂载与关闭） */
+  openModal(modal: Modal): void
+  /** 跳到壳内另一页 */
+  go(page: PageId): void
+}
+
+/** 页面生命周期句柄；refresh 可选（宿主数据变化时主动刷新）。 */
+export interface PageHandle {
+  destroy(): void
+  refresh?(): void
+}
+
+/** 页面工厂签名：每一页都照这个写。 */
+export type PageMount = (ctx: PageCtx, root: HTMLElement) => PageHandle

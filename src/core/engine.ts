@@ -111,6 +111,10 @@ export interface EngineDeps {
   clock?: EngineClock
   /** 是否处于前台；默认看 document.visibilityState（无 document 视为可见） */
   isForeground?: () => boolean
+  /** 当前数据根（库相对）；扫描与路径判定时排除，避免把自己的状态目录同步出去 */
+  dataRoot?: () => string
+  /** 手动暂停同步：定时与自动同步轮询在暂停时跳过（手动命令不受影响） */
+  isPaused?: () => boolean
 }
 
 /** 单台设备的退避快照：失败计数只在内存，重载后归零。 */
@@ -329,14 +333,14 @@ export class SyncEngine {
     const seen = new Set<string>()
     // 数据集合文件与忽略项从文件清单里摘掉：不产生墓碑，也不参与文件同步
     for (const path of Object.keys(this.deps.state.files)) {
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
         delete this.deps.state.files[path]
         changed = true
       }
     }
     const addedForMove: PathHash[] = []
     for (const entry of entries) {
-      if (shouldIgnore(entry.path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+      if (shouldIgnore(entry.path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
         continue
       }
       seen.add(entry.path)
@@ -397,7 +401,7 @@ export class SyncEngine {
     for (const [path, meta] of Object.entries(this.deps.state.files)) {
       if (meta.deleted) continue
       if (seen.has(path)) continue
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
       if (pendingLocalPaths.has(path)) continue
       missing.push({ path, hash: meta.hash })
     }
@@ -547,7 +551,7 @@ export class SyncEngine {
       // 任一已知文件消失都走全量 scanAll：统一做改名配对与本机批量删除拦截，绝不逐条直接写墓碑
       for (const path of paths) {
         if (!path) continue
-        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
         const st = await this.deps.port.stat(path)
         if (!st && this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
           await this.scanAll()
@@ -559,7 +563,7 @@ export class SyncEngine {
       for (const path of paths) {
         if (!path) continue
         if (this.dataPaths.has(path)) dataChanged = true
-        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) continue
+        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
         const st = await this.deps.port.stat(path)
         if (!st) {
           if (this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
@@ -592,6 +596,10 @@ export class SyncEngine {
     if (this.disposed) return
     const settings = this.deps.settings()
     if (!settings.autoSync) return
+    if (this.deps.isPaused?.()) {
+      if (this.syncTimer) window.clearTimeout(this.syncTimer)
+      return
+    }
     if (this.syncTimer) window.clearTimeout(this.syncTimer)
     this.syncTimer = window.setTimeout(() => {
       void this.syncAll(false)
@@ -605,6 +613,7 @@ export class SyncEngine {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const settings = this.deps.settings()
       if (!settings.autoSync) return
+      if (this.deps.isPaused?.()) return
       void this.syncAll(false)
     }
     this.intervalTimer = window.setInterval(tick, Math.max(10, this.deps.settings().syncIntervalSec) * 1000)
@@ -2382,7 +2391,7 @@ export class SyncEngine {
   private async restoreOne(path: string, hash: string, batchId: string, undoGroupId: string): Promise<string> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
       throw new Error('path-not-syncable')
     }
     const bytes = await this.blobs.get(hash)
@@ -2524,7 +2533,7 @@ export class SyncEngine {
   private async writeIncomingFile(path: string, bytes: Uint8Array, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
       throw new Error('path-not-syncable')
     }
     const meta = { ...this.peerVersionMeta(peerId), batchId: this.newVersionBatch('incoming') }
@@ -2550,7 +2559,7 @@ export class SyncEngine {
   private async deleteIncomingFile(path: string, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir })) {
+    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
       throw new Error('path-not-syncable')
     }
     await this.trashFile(clean, this.peerVersionMeta(peerId), this.newVersionBatch('delete'))

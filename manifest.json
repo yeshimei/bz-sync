@@ -3,8 +3,9 @@
   "name": "bz sync",
   "version": "0.1.0",
   "minAppVersion": "1.8.7",
-  "description": "Sync your vault, bz bill ledger and bz reader highlights/thoughts across devices on your own Wi-Fi. Quiet when clean, and when two devices really collide, you pick block by block.",
+  "description": "Sync your vault and bz plugin data across paired devices over LAN or P2P. Quiet when there's no difference; when both sides edited the same item, you pick what to keep block by block.",
   "author": "叫我包仔",
   "authorUrl": "https://github.com/yeshimei",
+  "fundingUrl": "https://wzyp.cn/shop/IFCEI5I3",
   "isDesktopOnly": false
 }

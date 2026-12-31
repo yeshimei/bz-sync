@@ -25,6 +25,12 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     deleteGuardPercent: 30,
     deleteGuardMin: 5,
     versionRetentionDays: 30,
+    versionRetentionCount: 100,
+    conflictRetentionDays: 30,
+    trashRetentionDays: 30,
+    backupKeep: 20,
+    backupAuto: true,
+    dataRoot: '',
     p2pAutoReconnect: true,
     p2pRelayUrls: [],
   }
@@ -52,6 +58,28 @@ export function connectionSignature(settings: Settings): string {
       transport: peer.transport ?? 'http',
     })),
   })
+}
+
+/** 数据根设置：空值回默认容器；绝对路径 / 上跳 / 点目录一律洗空，落到库内默认目录 */
+function normalizeDataRootSetting(raw: unknown): string {
+  const source = typeof raw === 'string' ? raw.trim() : ''
+  if (source === '') return ''
+  if (source.startsWith('/') || source.startsWith('\\') || /^[A-Za-z]:/.test(source)) return ''
+  const text = source
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .trim()
+  const parts = text.split('/')
+  if (parts.some((part) => part === '..' || part === '.' || part.startsWith('.') || part === '')) return ''
+  return parts.join('/')
+}
+
+/** 天数类裁剪口径：0=不限，坏值回落默认；上限 36500 天 */
+function normalizeRetentionDays(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.min(36500, Math.floor(raw))
+  }
+  return fallback
 }
 
 function normalizePeer(raw: unknown): PeerConfig | null {
@@ -157,6 +185,20 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
       value.versionRetentionDays >= 0
         ? Math.min(36500, Math.floor(value.versionRetentionDays))
         : base.versionRetentionDays,
+    versionRetentionCount:
+      typeof value.versionRetentionCount === 'number' &&
+      Number.isFinite(value.versionRetentionCount) &&
+      value.versionRetentionCount >= 0
+        ? Math.min(100000, Math.floor(value.versionRetentionCount))
+        : base.versionRetentionCount,
+    conflictRetentionDays: normalizeRetentionDays(value.conflictRetentionDays, base.conflictRetentionDays),
+    trashRetentionDays: normalizeRetentionDays(value.trashRetentionDays, base.trashRetentionDays),
+    backupKeep:
+      typeof value.backupKeep === 'number' && Number.isFinite(value.backupKeep) && value.backupKeep >= 1
+        ? Math.min(1000, Math.floor(value.backupKeep))
+        : base.backupKeep,
+    backupAuto: value.backupAuto !== false,
+    dataRoot: normalizeDataRootSetting(value.dataRoot),
     p2pAutoReconnect: value.p2pAutoReconnect !== false,
     p2pRelayUrls: Array.isArray(value.p2pRelayUrls)
       ? value.p2pRelayUrls

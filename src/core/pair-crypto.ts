@@ -6,10 +6,7 @@ import { concatBytes, fromBase64, toBase64, utf8Encode } from './bytes'
 import { randomBytes, timingSafeEqual } from './crypto'
 
 function subtle(): SubtleCrypto {
-  const c =
-    typeof window !== 'undefined'
-      ? window.crypto
-      : (globalThis as unknown as { crypto?: Crypto }).crypto
+  const c = typeof window !== 'undefined' ? window.crypto : undefined
   if (!c?.subtle) throw new Error('webcrypto-unavailable')
   return c.subtle
 }

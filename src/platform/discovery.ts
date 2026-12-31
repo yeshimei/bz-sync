@@ -79,7 +79,7 @@ export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
   const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true })
   const registry = new DiscoveryRegistry(opts.deviceId)
   let closed = false
-  let timer: ReturnType<typeof setInterval> | null = null
+  let timer: number | null = null
 
   const packet: DiscoveryPacket = {
     v: 1,
@@ -152,14 +152,14 @@ export function startDiscovery(opts: DiscoveryOptions): DiscoveryHandle {
       /* 某些系统/网络不允许广播，保留监听也好 */
     }
     announce()
-    timer = setInterval(announce, intervalMs)
+    timer = window.setInterval(announce, intervalMs)
     ;(timer as unknown as { unref?: () => void }).unref?.()
   })
 
   return {
     close: () => {
       closed = true
-      if (timer) clearInterval(timer)
+      if (timer) window.clearInterval(timer)
       timer = null
       try {
         socket.close()

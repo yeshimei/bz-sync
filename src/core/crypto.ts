@@ -3,8 +3,7 @@ import { concatBytes, fromBase64, toBase64, utf8Encode } from './bytes'
 import { sha256 } from './hash'
 
 function webCrypto(): Crypto | undefined {
-  if (typeof window !== 'undefined' && window.crypto) return window.crypto
-  return (globalThis as unknown as { crypto?: Crypto }).crypto
+  return typeof window !== 'undefined' ? window.crypto : undefined
 }
 
 export function hasWebCrypto(): boolean {

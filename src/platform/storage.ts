@@ -16,6 +16,16 @@ export class PluginStore {
     this.dir = dir.replace(/\/+$/, '')
   }
 
+  /** 数据根迁移后重定根目录；只换指针，读写语义与既有调用方不变 */
+  reRoot(dir: string): void {
+    this.dir = dir.replace(/\/+$/, '')
+  }
+
+  /** 当前存储根目录（库根相对） */
+  get rootDir(): string {
+    return this.dir
+  }
+
   pathOf(name: string): string {
     return `${this.dir}/${name}`
   }

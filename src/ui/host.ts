@@ -1,15 +1,32 @@
 /** UI 对主插件的最小依赖面：模态框和设置页都只认这个接口。 */
 import type { App } from 'obsidian'
 
+import type { Announcement, ChangelogRelease, ChangelogStatus } from '../data/changelog'
+import type { BackupFile } from '../platform/backup-archive'
+import type { Patron } from '../data/patrons'
 import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
 import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
 import type { VersionPreview } from '../core/version-preview'
+import type { ActivateResult, EntitlementSnapshot } from '../license/entitlement'
 import type { DiscoveredPeer } from '../platform/discovery'
 import type { LanPairHooks } from '../platform/lan-pair-client'
 import type { LanPairPendingView } from '../platform/lan-pairing'
 import type { LanAddressView } from '../platform/lan-address'
 import type { T } from './common'
+import type { PageId } from './contract'
+
+/** 插件更新提醒条状态（壳 / 总览读取）。 */
+export interface UpdateState {
+  /** 最近一次核对时间戳（0 = 未核对） */
+  checkedAt: number
+  /** 远端最新版本号 */
+  latest: string
+  /** 已告知过用户的版本号（忽略态比对用） */
+  notified: string
+  /** 是否有可更新版本 */
+  hasUpdate: boolean
+}
 
 export interface SyncHost {
   app: App
@@ -70,4 +87,62 @@ export interface SyncHost {
   registerWindowInterval?(handle: number): void
   /** 可选：设备列表/配置变更（配对添加、移除等）时通知已打开的设置页刷新；返回取消订阅。 */
   subscribePeersChanged?(listener: () => void): () => void
+
+  // ────────────────────────── 新界面壳读取面（主线程接线） ──────────────────────────
+
+  /** 当前授权快照（档位 / 设备数 / 有效期 / 离线宽限…） */
+  getLicenseState(): EntitlementSnapshot
+  /** 用激活码激活；返回 ok 与失败原因（接线到 entitlement.activateLicense） */
+  activateLicense(code: string): Promise<ActivateResult>
+  /** 解绑当前激活码（清掉落盘记录与内存态） */
+  deactivateLicense(): Promise<void>
+  /** 立即在线核对授权；返回是否成功与失败原因 */
+  checkLicenseNow(): Promise<{ ok: boolean; error?: string }>
+
+  /** 更新提醒条状态；无更新时 hasUpdate=false */
+  updateState(): UpdateState
+  /** 忽略当前版本提醒（落 notified 版本号） */
+  dismissUpdate(): void
+
+  /** 更新日志条目（远程 / 缓存 / 内置兜底，已按版本倒序） */
+  changelog(): ChangelogRelease[]
+  /** 服务端公告（无则 null） */
+  announcement(): Announcement | null
+  /** 支持者名单（远程 / 缓存 / 内置快照） */
+  patrons(): Patron[]
+
+  /** 数据根目录（空串 = 库内默认目录） */
+  getDataRoot(): string
+  /** 写入数据根目录并落盘 */
+  setDataRoot(root: string): Promise<void>
+  /** 立即整库备份；返回备份文件与字节数 */
+  backupNow(): Promise<{ file: string; bytes: number }>
+  /** 从备份恢复；返回恢复条目数 */
+  restoreBackup(file?: string): Promise<{ restored: number }>
+
+  /** 壳内跳转（页面批次通过 ctx.go 调用；宿主负责切换视图） */
+  go(page: PageId): void
+  /** 轻提示（壳内 Toast，区别于状态栏 Notify） */
+  toast(message: string, icon?: string): void
+  /** 外链打开（系统浏览器 / Electron shell） */
+  openLink(url: string): void
+
+  /** 可选：手动暂停态（总览页 paused 态判定） */
+  isPaused?(): boolean
+  /** 可选：暂停 / 恢复 */
+  pause?(): void
+  resume?(): void
+  /** 可选：同步进度；无进度源返回 null */
+  progress?(): { done: number; total: number } | null
+  /** 可选：数据占用汇总（版本 + 备份等） */
+  storageUsage?(): { bytes: number; versions: number; backups: number }
+  /** 可选：备份清单（备份与恢复弹窗） */
+  listBackups?(): Promise<BackupFile[]>
+  /** 可选：更新日志加载态与重试（四态弹窗） */
+  changelogStatus?(): ChangelogStatus
+  refreshChangelog?(): Promise<boolean>
+  /** 可选：设置恢复出厂默认（保留本机身份与已配对设备） */
+  resetSettings?(): Promise<void>
+  /** 可选：在文件管理器里定位数据根 */
+  openDataRootFolder?(): void
 }
