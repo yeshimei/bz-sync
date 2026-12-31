@@ -59,8 +59,9 @@ import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
 import { P2pLink, type JoinRoomFn } from './platform/p2p-link'
 import { p2pPairPassword, p2pPairRoomId, p2pPassword, p2pRoomId } from './platform/p2p-room'
 import { createP2pInboundHandler, shouldInitiateForPeer } from './platform/p2p-adapter'
-import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
+import { buildPairingLink, checkPairing, normalizePayload, parsePairingLink, type PairingPayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
+import { scanHttpDiscovery } from './platform/http-discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
 import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
@@ -189,6 +190,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private p2pModal: { close(): void } | null = null
 
   private discovery: { close(): void } | null = null
+  private httpDiscoveryRunning: Promise<void> | null = null
   private discovered = new DiscoveryRegistry()
   private readonly lanPairing = new LanPairingStore({
     ownerDeviceId: () => this.state?.deviceId ?? '',
@@ -1964,20 +1966,38 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   /** 手机扫码跳回来时走这里：先校验，再按 WS → HTTP 的顺序配对。 */
+  /** 解析二维码链接（obsidian://bz-sync-pair?... 或配对 JSON）并完成配对；供应用内扫码与粘贴链接调用。 */
+  async pairFromLink(link: string): Promise<{ ok: boolean; error?: string }> {
+    const trimmed = link.trim()
+    const payload = parsePairingLink(trimmed)
+    if (!payload) {
+      const error = this.t('pair.qrScanInvalid')
+      this.notify(error)
+      return { ok: false, error }
+    }
+    return this.runPairPayload(payload)
+  }
+
   private async handlePairParams(params: Record<string, string>): Promise<void> {
     const payload = normalizePayload(params)
     if (!payload) {
       this.notify(this.t('pair.fail', { e: 'bad-link' }))
       return
     }
+    await this.runPairPayload(payload)
+  }
+
+  private async runPairPayload(payload: PairingPayload): Promise<{ ok: boolean; error?: string }> {
     const check = checkPairing(payload, { now: Date.now(), selfDeviceId: this.state.deviceId })
     if (check === 'self') {
-      this.notify(this.t('pair.self'))
-      return
+      const error = this.t('pair.self')
+      this.notify(error)
+      return { ok: false, error }
     }
     if (check !== 'ok') {
-      this.notify(this.t('pair.expired'))
-      return
+      const error = this.t('pair.expired')
+      this.notify(error)
+      return { ok: false, error }
     }
 
     const platform = this.isMobile ? 'mobile' : 'desktop'
@@ -2009,8 +2029,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         })
         transport = 'http'
       } catch (error) {
-        this.notify(this.t('pair.fail', { e: diagnosisText(this.t, classifyFailure(error)) }), 7000)
-        return
+        const message = this.t('pair.fail', { e: diagnosisText(this.t, classifyFailure(error)) })
+        this.notify(message, 7000)
+        return { ok: false, error: message }
       }
     }
 
@@ -2036,6 +2057,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       })
     }
     this.notify(this.t('pair.success', { name: payload.deviceName }))
+    return { ok: true }
   }
 
   private nodeBuiltin(name: string): unknown {
@@ -2451,6 +2473,44 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (changed) void this.saveSettings().then(() => this.updateStatus())
   }
 
+  /**
+   * 手动/定时刷新附近设备（手机端「附近设备」页打开与停留期间调用）。
+   * 手机端没有本地 HTTP server 也不收发 UDP 广播，必须走 HTTP hello 主动探测。
+   * 并发重入时复用同一次扫描 Promise，避免叠加网段请求。
+   */
+  async refreshDiscovered(): Promise<void> {
+    if (this.settings.discoveryEnabled === false) return
+    if (!this.httpDiscoveryRunning) {
+      this.httpDiscoveryRunning = this.refreshHttpDiscovery().finally(() => {
+        this.httpDiscoveryRunning = null
+      })
+    }
+    await this.httpDiscoveryRunning
+  }
+
+  private async refreshHttpDiscovery(): Promise<void> {
+    const extraLocalIps: string[] = []
+    for (const view of this.addressViews()) {
+      if (view.usable && isPrivateLanIPv4(view.address) && !extraLocalIps.includes(view.address)) extraLocalIps.push(view.address)
+    }
+    const delivered = new Set<string>()
+    const priorityHosts = this.settings.peers.map((p) => hostOfAddress(p.address)).filter(Boolean)
+    const peers = await scanHttpDiscovery({
+      http: (req) => this.httpPost(req),
+      selfDeviceId: this.state.deviceId,
+      preferredPort: this.settings.port || DEFAULT_PORT,
+      extraLocalIps,
+      priorityHosts,
+      onFound: (peer) => {
+        delivered.add(peer.deviceId)
+        this.onDiscovered(peer)
+      },
+    })
+    for (const peer of peers) {
+      if (!delivered.has(peer.deviceId)) this.onDiscovered(peer)
+    }
+  }
+
   /** 最近 30 秒内还在广播、且不是自己的设备（按 deviceId 去重）。 */
   discoveredPeers(): DiscoveredPeer[] {
     return this.discovered.list(Date.now()).filter((peer) => peer.deviceId !== this.state.deviceId)
@@ -2490,12 +2550,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   /** S7 发现一键配对请求端：先 hello 核对发现身份，允许后落 peer（默认 WS）并启动首次同步。 */
   async pairDiscovered(peer: DiscoveredPeer, hooks: LanPairHooks = {}): Promise<void> {
-    if (this.isMobile) throw new SyncHttpError('pair-mobile-unsupported')
     if (this.activeLanPair) throw new SyncHttpError('pair-busy')
     if (peer.deviceId === this.state.deviceId) throw new SyncHttpError('pair-self')
     if (this.settings.peers.some((item) => item.id === peer.deviceId)) throw new SyncHttpError('already-paired')
     this.activeLanPair = true
     try {
+      // 手机端同样支持 S7 发现配对：作为请求方走 HTTP + WebCrypto ECDH，对端桌面弹确认码。
       const result = await pairWithPeerLan({
         address: peer.address,
         http: (req) => this.httpPost(req),
@@ -2507,7 +2567,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         onStatus: hooks.onStatus,
         signal: hooks.signal,
       })
-      // H2：落 peer 只用发现记录并经 hello + 解密响应双重校验过的 deviceId，不信任响应里的任意 peerId
+      // H2：落 peer 只用发现记录并经 hello + 解密响应双重校验过的 deviceId，不信任响应里的任意 peerId。
+      // 手机端无本地 server，主动连接走已验证可达的 HTTP 同步通道；桌面沿用 WS 优先。
       await this.addPeer({
         id: peer.deviceId,
         name: result.deviceName || peer.deviceName,
@@ -2516,9 +2577,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         platform: result.platform,
         hasServer: true,
         autoSync: true,
-        transport: 'ws',
+        transport: this.isMobile ? 'http' : 'ws',
       })
-      this.notify(this.t('pair.success', { name: result.deviceName || peer.deviceName }))
+      if (!this.isMobile) this.notify(this.t('pair.success', { name: result.deviceName || peer.deviceName }))
     } finally {
       this.activeLanPair = false
     }

@@ -4332,9 +4332,49 @@ body.is-mobile .bz-sync-modal-layer .bz-sync-modal.bz-sync-modal-full-m {
 }
 
 body.is-mobile .bz-sync-modal-full-m .bz-sync-modal-h {
-  padding: 12px 14px 10px;
+  padding: calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) + 12px) 14px 10px;
   border-bottom: 1px solid var(--bz-sync-line);
   background-color: var(--bz-sync-surface);
+}
+
+.bz-sync-qrscan-modal .bz-sync-qrscan-stage {
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 1;
+  margin: 0 auto 12px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--bz-sync-line);
+  background-color: var(--bz-sync-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bz-sync-qrscan-modal .bz-sync-qrscan-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bz-sync-qrscan-modal .bz-sync-qrscan-status {
+  font-size: 13px;
+  color: var(--bz-sync-muted, inherit);
+  margin: 0 0 12px;
+}
+
+.bz-sync-qrscan-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+.bz-sync-qrscan-open-btn {
+  width: 100%;
+  margin: 8px 0 12px;
 }
 
 body.is-mobile .bz-sync-modal-full-m .bz-sync-modal-title {

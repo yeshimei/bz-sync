@@ -487,6 +487,29 @@ describe('StorageEditModal & StorageSpaceModal real interactions', () => {
 })
 
 describe('AddDeviceModal & HubModal full tab and action branches', () => {
+  it('AddDeviceModal nearby tab triggers discovery on open and refreshes list when peers arrive', async () => {
+    const pc = { deviceId: 'pc-near', deviceName: '书房电脑', address: '192.168.1.45:8748', port: 8748, platform: 'desktop', lastSeenAt: Date.now() }
+    let nearby: unknown[] = []
+    const host = makeHost({
+      isMobile: true,
+      discoveredPeers: vi.fn(() => nearby),
+    })
+    ;(host.settings as unknown as { discoveryEnabled: boolean }).discoveryEnabled = true
+    const refreshMock = vi.fn(async () => { nearby = [pc] })
+    ;(host as unknown as { refreshDiscovered: () => Promise<void> }).refreshDiscovered = refreshMock
+
+    const ctx = makeCtx(host)
+    const m = new AddDeviceModal(ctx, { initialTab: 'nearby' })
+    const { el, close } = mountModal(m)
+    await flush()
+    expect(refreshMock.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(el.textContent).toContain('书房电脑')
+
+    nearby = [{ ...pc, deviceId: 'pc-near-2', deviceName: '另一台电脑', address: '192.168.1.46:8748' }]
+    ;(m as unknown as { refreshState(): void }).refreshState()
+    expect(el.textContent).toContain('另一台电脑')
+    close()
+  })
   it('AddDeviceModal switches all 4 tabs and renders pair QR / P2P / Hub invite', async () => {
     vi.spyOn(LanPairModal.prototype, 'open').mockImplementation(() => undefined)
     for (const initialTab of ['nearby', 'code', 'p2p', 'hub'] as const) {

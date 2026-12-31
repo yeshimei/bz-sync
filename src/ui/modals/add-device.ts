@@ -8,6 +8,8 @@
 import { helloPeer, pairWithPeer, SyncHttpError } from '../../platform/client'
 import { pairWithPeerWs } from '../../platform/ws-client'
 import { classifyFailure, normalizeAddress } from '../../core/diagnosis'
+import { DEFAULT_PORT } from '../../core/settings'
+import type { HttpFn } from '../../platform/client'
 import { isPrivateLanIPv4, hostOfAddress } from '../../platform/lan-address'
 import { hubErrorI18nKey } from '../../platform/hub-client'
 import type { PeerConfig } from '../../core/types'
@@ -15,6 +17,7 @@ import type { DiscoveredPeer } from '../../platform/discovery'
 import type { PageCtx } from '../contract'
 import { diagnosisText, formatLanAddress, platformLabel } from '../common'
 import { LanPairModal } from '../lan-pair'
+import { QrScanModal } from './qr-scan'
 import {
   BzsModal,
   button,
@@ -50,6 +53,8 @@ export class AddDeviceModal extends BzsModal {
   private status: { kind: StatusKind; text: string } | null = null
   private timer: number | null = null
   private lastP2pState = ''
+  private lastNearbySignature = ''
+  private lastDiscoveryKickAt = 0
 
   constructor(ctx: PageCtx, options: AddDeviceOptions = {}) {
     super(ctx.app, { heading: ctx.t('addDevice.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-adddevice-modal' })
@@ -61,6 +66,7 @@ export class AddDeviceModal extends BzsModal {
   override onOpen(): void {
     super.onOpen()
     this.render()
+    if (this.tab === 'nearby') this.triggerDiscovery()
     this.timer = window.setInterval(() => this.refreshState(), 1000)
   }
 
@@ -70,13 +76,51 @@ export class AddDeviceModal extends BzsModal {
     super.onClose()
   }
 
+  private nearbyCandidates(): DiscoveredPeer[] {
+    const pairedIds = new Set(this.ctx.host.settings.peers.map((peer) => peer.id))
+    return this.ctx.host
+      .discoveredPeers()
+      .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
+  }
+
+  private nearbySignature(): string {
+    return this.nearbyCandidates()
+      .map((peer) => `${peer.deviceId}|${peer.address}|${peer.deviceName}|${peer.platform}`)
+      .join(';')
+  }
+
+  private triggerDiscovery(): void {
+    this.lastDiscoveryKickAt = Date.now()
+    const host = this.ctx.host
+    if (!host.refreshDiscovered) return
+    void host
+      .refreshDiscovered()
+      .then(() => {
+        if (!this.busy) this.refreshState()
+      })
+      .catch(() => {
+        // 探测失败保持现有列表，下一轮定时器再试
+      })
+  }
+
   /** 定时刷新 P2P 状态与附近设备列表；状态变化才重绘，避免打断输入。 */
   private refreshState(): void {
-    if (this.tab !== 'p2p') return
-    const snapshot = JSON.stringify(this.ctx.host.p2pState())
-    if (snapshot === this.lastP2pState) return
-    this.lastP2pState = snapshot
-    this.render()
+    if (this.tab === 'p2p') {
+      const snapshot = JSON.stringify(this.ctx.host.p2pState())
+      if (snapshot !== this.lastP2pState) {
+        this.lastP2pState = snapshot
+        this.render()
+      }
+      return
+    }
+    if (this.tab !== 'nearby') return
+    const signature = this.nearbySignature()
+    if (signature !== this.lastNearbySignature) {
+      this.lastNearbySignature = signature
+      this.render()
+    }
+    // 停留在附近页时每 12 秒补扫一轮，电脑中途开机或首轮超时时也能自动出现
+    if (!this.busy && Date.now() - this.lastDiscoveryKickAt >= 12000) this.triggerDiscovery()
   }
 
   private render(): void {
@@ -119,6 +163,7 @@ export class AddDeviceModal extends BzsModal {
     }
 
     this.renderFooter()
+    if (this.tab === 'nearby') this.lastNearbySignature = this.nearbySignature()
   }
 
 
@@ -169,11 +214,8 @@ export class AddDeviceModal extends BzsModal {
   }
 
   private renderNearby(): void {
-    const { host, t } = this.ctx
-    const pairedIds = new Set(host.settings.peers.map((peer) => peer.id))
-    const nearby: DiscoveredPeer[] = host
-      .discoveredPeers()
-      .filter((peer) => !pairedIds.has(peer.deviceId) && isPrivateLanIPv4(hostOfAddress(peer.address)))
+    const { t } = this.ctx
+    const nearby = this.nearbyCandidates()
 
     if (nearby.length === 0) {
       this.bodyEl.append(
@@ -181,6 +223,10 @@ export class AddDeviceModal extends BzsModal {
           icon: 'monitor',
           title: t('addDevice.nearbyEmpty'),
           actions: [
+            button('primary', {
+              label: t('settings.server.refresh'),
+              onClick: () => this.triggerDiscovery(),
+            }),
             button('plain', {
               label: t('addDevice.code'),
               onClick: () => {
@@ -250,7 +296,13 @@ export class AddDeviceModal extends BzsModal {
       )
     } else {
       this.bodyEl.append(
-        h('div', { cls: 'bz-sync-row-meta bz-sync-note-line', text: t('pair.serverOff') }),
+        h('div', { cls: 'bz-sync-row-meta bz-sync-note-line', text: t('pair.qrClientHint') }),
+        button('primary', {
+          cls: 'bz-sync-qrscan-open-btn',
+          icon: 'qr-code',
+          label: t('pair.qrTitle'),
+          onClick: () => this.openQrScan(),
+        }),
       )
     }
 
@@ -406,7 +458,8 @@ export class AddDeviceModal extends BzsModal {
       this.render()
       return
     }
-    const address = normalizeAddress(rawAddress)
+    let address = normalizeAddress(rawAddress)
+    if (!address) address = await this.probeBareAddress(rawAddress, host.engine.deps.http)
     if (!address) {
       this.status = { kind: 'error', text: diagnosisText(t, 'address-invalid') }
       this.render()
@@ -454,6 +507,7 @@ export class AddDeviceModal extends BzsModal {
           platform: host.isMobile ? 'mobile' : 'desktop',
           encryption: host.settings.encryption,
           expectedDeviceId: hello.deviceId,
+          timeoutMs: 8000,
         })
       } catch (error) {
         const code = error instanceof SyncHttpError ? error.code : ''
@@ -495,5 +549,37 @@ export class AddDeviceModal extends BzsModal {
       this.busy = false
       this.render()
     }
+  }
+
+  private openQrScan(): void {
+    new QrScanModal(this.ctx.host, {
+      onPaired: () => {
+        this.close()
+        this.opts.onPaired?.()
+      },
+    }).open()
+  }
+
+  /** 用户只填 IP 不带端口时，按偏好端口与常见顺延端口做 hello 探测，找到真实同步端口。 */
+  private async probeBareAddress(rawAddress: string, http: HttpFn): Promise<string> {
+    const bare = rawAddress.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')
+    if (!bare || bare.includes(':')) return ''
+    const ports: number[] = []
+    for (const port of [this.ctx.host.settings.port, DEFAULT_PORT, DEFAULT_PORT + 1]) {
+      if (typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535 && !ports.includes(port)) {
+        ports.push(port)
+      }
+    }
+    for (const port of ports) {
+      const candidate = normalizeAddress(`${bare}:${port}`)
+      if (!candidate) return ''
+      try {
+        await helloPeer({ address: candidate, http, timeoutMs: 2000 })
+        return candidate
+      } catch {
+        // 该端口未开同步服务，继续尝试下一个
+      }
+    }
+    return ''
   }
 }

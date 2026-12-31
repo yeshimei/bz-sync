@@ -3,11 +3,15 @@ import { Modal, Setting } from 'obsidian'
 
 import { qrElement } from '../platform/qr-code'
 import { formatLanAddress, makeButton, makeCard } from './common'
+import { field } from './kit'
 import type { SyncHost } from './host'
+import { QrScanModal } from './modals/qr-scan'
 
 export class PairQrModal extends Modal {
   private host: SyncHost
   private address = ''
+  private linkText = ''
+  private linkError = ''
 
   constructor(host: SyncHost) {
     super(host.app)
@@ -29,6 +33,36 @@ export class PairQrModal extends Modal {
     const t = this.host.t
     const el = this.contentEl
     el.empty()
+    if (!this.host.server) {
+      // 手机端没有本地同步 server，出不了自己的二维码；改为引导连接电脑（应用内扫码 / 粘贴二维码链接）
+      this.modalEl.addClass('bz-sync-modal-layer')
+      el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
+      el.createDiv({ text: t('pair.qrClientHint'), cls: 'bz-sync-muted bz-sync-note' })
+      const scanRow = el.createDiv('bz-sync-qrscan-actions')
+      makeButton(scanRow, t('pair.qrTitle'), () => {
+        // 先关掉当前二维码弹窗再开扫码页，避免两个全屏弹窗叠在一起
+        this.close()
+        new QrScanModal(this.host).open()
+      }, 'bz-sync-btn bz-sync-btn-primary')
+      el.appendChild(field({
+        label: t('pair.qrLinkLabel'),
+        placeholder: t('pair.qrLinkPlaceholder'),
+        value: this.linkText,
+        mono: true,
+        onChange: (value) => {
+          this.linkText = value
+        },
+      }).root)
+      if (this.linkError) {
+        el.createDiv({ text: this.linkError, cls: 'bz-sync-status-error' })
+      }
+      const footer = el.createDiv('bz-sync-footer')
+      makeButton(footer, t('pair.qrLinkConnect'), () => {
+        void this.connectLink()
+      }, 'bz-sync-btn bz-sync-btn-primary')
+      makeButton(footer, t('pair.qrDone'), () => this.close(), 'bz-sync-btn bz-sync-btn-ghost')
+      return
+    }
     el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
     el.createDiv({ text: t('pair.qrDesc'), cls: 'bz-sync-muted bz-sync-note' })
 
@@ -84,5 +118,19 @@ export class PairQrModal extends Modal {
       this.host.notify(t('pair.qrCopied'))
     }, 'bz-sync-btn bz-sync-btn-ghost')
     makeButton(footer, t('pair.qrDone'), () => this.close(), 'bz-sync-btn bz-sync-btn-primary')
+  }
+
+  private async connectLink(): Promise<void> {
+    const link = this.linkText.trim()
+    if (!link) return
+    const result = this.host.pairFromLink
+      ? await this.host.pairFromLink(link)
+      : { ok: false, error: this.host.t('pair.qrScanInvalid') }
+    if (result.ok) {
+      this.close()
+      return
+    }
+    this.linkError = result.error || this.host.t('pair.qrScanInvalid')
+    this.render()
   }
 }

@@ -70,6 +70,10 @@ export interface SyncHost {
   pairLink(address?: string): string
   showPairQr(): void
   discoveredPeers(): DiscoveredPeer[]
+  /** 手动触发一次局域网 HTTP 设备发现（手机端无 UDP 广播/本地 server 时的主发现通道） */
+  refreshDiscovered?(): Promise<void>
+  /** 通过二维码链接（obsidian://bz-sync-pair?... 或 JSON）完成配对，返回结果供 UI 展示 */
+  pairFromLink?(link: string): Promise<{ ok: boolean; error?: string }>
   /** S7 发现一键配对（hello 核对 deviceId → 确认码等待 → 允许后落 peer 默认 WS 并触发首次同步） */
   pairDiscovered(peer: DiscoveredPeer, hooks?: LanPairHooks): Promise<void>
   /** 对端桌面待确认的发现配对请求（仅在内存，含 UI 展示的一次性确认码） */
