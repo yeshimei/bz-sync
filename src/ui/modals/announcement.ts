@@ -1,16 +1,16 @@
 /* ============================================================
  * 站内公告弹窗（src/ui/modals/announcement.ts）
  *
- * 数据来自 host.announcement()（可多块：文本 / 图片 / 链接 / 视频 / 站内动作）；
- * 新路径由 resolveAnnouncement 完成过滤与选文，resolved 传入扁平块；
- * 兼容旧版服务端 notice 转换产物（L10nText 按当前语言选文）。
+ * 2026-12-31 起与其余五插件同一套版式：品牌章 + kicker、衬线大标题、
+ * 可选摘要、单列正文（文字 / 图片 / 链接卡片 / 视频 / 站内动作）、底栏
+ * 「知道了」；桌面居中、手机底部抽屉。授权公告级别 warning / error
+ * 换橙 / 红强调色；dismissible=false 且带动作时锁死关闭，只能点动作收场。
  *
- * 调用签名：
- *   openAnnouncementModal(ctx, announcement?, resolved?) → AnnouncementModal
- *   省略 announcement 时读 host.announcement()；为 null 则不开窗。
+ * 数据来自 host.announcement()（新路径 resolved 传入扁平块；兼容旧版
+ * 服务端 notice 转换产物）。
  * ============================================================ */
 
-import { BzsModal, button, dot, h, stack } from '../kit'
+import { Modal } from 'obsidian'
 import type { PageCtx } from '../contract'
 import type {
   Announcement,
@@ -20,79 +20,126 @@ import type {
   ResolvedBlock,
 } from '../../data/changelog'
 import { currentLocale } from '../../i18n'
+import { mountHtml } from '../kit/html'
+import { h } from '../kit/h'
 import { openChangelogModal } from './changelog'
 
 function legacyText(text: L10nText): string {
   return currentLocale() === 'en' ? text.en || text.zh : text.zh
 }
 
-const SEVERITY_DOT: Record<Announcement['severity'], 'ok' | 'warn' | 'danger' | 'idle'> = {
-  info: 'idle',
-  warning: 'warn',
-  error: 'danger',
-}
-
 const VIDEO_EXT_RE = /\.(mp4|webm|ogv|ogg|mov)(?:[?#].*)?$/i
+const QQ_GROUP_ACTION = 'qq-group:'
+const PLAY_SVG =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5v11l9-5.5-9-5.5z" fill="currentColor"/></svg>'
 
 function isVideoFile(href: string): boolean {
   return VIDEO_EXT_RE.test(href)
 }
 
-export class AnnouncementModal extends BzsModal {
+function esc(s: string): string {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+export class AnnouncementModal extends Modal {
   private readonly ctx: PageCtx
   private readonly announcement: Announcement | null
   private readonly resolved: ResolvedAnnouncement | null
+  private cardEl!: HTMLElement
+  private readonly closable: boolean
 
   constructor(
     ctx: PageCtx,
     announcement?: Announcement | null,
     resolved?: ResolvedAnnouncement | null,
   ) {
-    super(ctx.app, {
-      heading: ctx.t('announcement.title'),
-      size: 'md',
-      sheet: true,
-      sheetKind: 'bz-sync-announce-modal',
-    })
+    super(ctx.app)
     this.ctx = ctx
     this.announcement = announcement ?? ctx.host.announcement()
     this.resolved = resolved ?? null
+    this.closable = this.computeClosable()
   }
 
-  protected override fillBody(): void {
-    const t = this.ctx.t
-    if (!this.announcement) return
-
-    const title = this.resolved?.title ?? (this.announcement.title ? legacyText(this.announcement.title) : '')
-    const summary = this.resolved?.summary ?? null
-    const blocks = this.resolved
-      ? this.resolved.blocks.map((b) => this.renderResolvedBlock(b))
-      : this.announcement.blocks.map((b) => this.renderLegacyBlock(b))
-
-    this.bodyEl.append(
-      stack([
-        h('div', {
-          cls: 'bz-sync-announce-head',
-          children: [
-            dot(SEVERITY_DOT[this.announcement.severity]),
-            h('div', { cls: 'bz-sync-row-main' }, [
-              h('div', { cls: 'bz-sync-row-title', text: title || t('announcement.title') }),
-              summary ? h('div', { cls: 'bz-sync-row-meta bz-sync-announce-text', text: summary }) : null,
-            ]),
-          ],
-        }),
-        ...blocks,
-      ]),
+  private computeClosable(): boolean {
+    const ann = this.announcement
+    if (!ann) return true
+    const blocks: ResolvedBlock[] = this.resolved
+      ? this.resolved.blocks
+      : ann.blocks.map((b) => this.toResolved(b))
+    const hasAction = blocks.some(
+      (b) => b.type === 'link' || b.type === 'action' || (b.type === 'video' && !isVideoFile(b.href)),
     )
-
-    this.setFooter([button('primary', { label: t('announcement.close'), onClick: () => this.close() })])
+    return ann.dismissible !== false || !hasAction
   }
 
-  private renderLegacyBlock(block: NormalizedBlock): HTMLElement {
-    if (block.type === 'text') {
-      return h('div', { cls: 'bz-sync-row-meta bz-sync-announce-text', text: legacyText(block.text) })
+  override onOpen(): void {
+    const layer = this.containerEl
+    layer.classList.add('bz-sync-modal-layer', 'bz-sync-sheet-layer')
+    const ann = this.announcement
+    const severity = ann?.severity === 'warning' || ann?.severity === 'error' ? ann.severity : 'info'
+    this.cardEl = h('section')
+    this.cardEl.className = `bz-sync-ann-card bz-sync-ann-sev-${severity}`
+    this.cardEl.setAttribute('role', 'dialog')
+    this.cardEl.setAttribute('aria-modal', 'true')
+    this.cardEl.setAttribute('aria-labelledby', 'bz-sync-ann-title')
+    layer.append(this.cardEl)
+    this.fill()
+    if (this.closable) {
+      layer.addEventListener('click', (event) => {
+        if (event.target === layer) this.close()
+      })
+      layer.addEventListener('keydown', this.onKeyDown)
     }
-    return this.renderResolvedBlock(this.toResolved(block))
+  }
+
+  override onClose(): void {
+    this.containerEl.removeEventListener('keydown', this.onKeyDown)
+    this.containerEl.classList.remove('bz-sync-modal-layer', 'bz-sync-sheet-layer')
+    this.containerEl.replaceChildren()
+  }
+
+  private readonly onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape' && this.closable) {
+      event.stopPropagation()
+      this.close()
+    }
+  }
+
+  private fill(): void {
+    const ann = this.announcement
+    if (!ann) return
+    const t = this.ctx.t
+    const title = this.resolved?.title ?? (ann.title ? legacyText(ann.title) : '')
+    const summary = this.resolved?.summary ?? null
+    const blocks: ResolvedBlock[] = this.resolved
+      ? this.resolved.blocks
+      : ann.blocks.map((b) => this.toResolved(b))
+    const blocksHtml = blocks.map((b) => this.blockHtml(b)).join('')
+    mountHtml(this.cardEl,
+      '<div class="bz-sync-ann">' +
+      '<div class="bz-sync-ann-head">' +
+      '<div class="bz-sync-ann-brand"><span class="bz-sync-ann-seal">BZ</span>' +
+      `<span class="bz-sync-ann-kicker">BZ SYNC · ${esc(t('announcement.title'))}</span></div>` +
+      (this.closable
+        ? `<button class="bz-sync-ann-x" type="button" data-role="anclose"><span class="bz-sync-sr-only">${esc(t('action.close'))}</span>×</button>`
+        : '') +
+      '</div>' +
+      '<div class="bz-sync-ann-scroll">' +
+      `<h1 class="bz-sync-ann-title" id="bz-sync-ann-title">${esc(title || t('announcement.title'))}</h1>` +
+      (summary ? `<p class="bz-sync-ann-summary">${esc(summary)}</p>` : '') +
+      `<div class="bz-sync-ann-body">${blocksHtml}</div>` +
+      '</div>' +
+      (this.closable
+        ? '<div class="bz-sync-ann-foot">' +
+          `<button class="bz-sync-ann-close" type="button" data-role="anclose">${esc(t('announcement.close'))}</button>` +
+          '</div>'
+        : '') +
+      '</div>')
+
+    this.cardEl.querySelectorAll<HTMLImageElement>('.bz-sync-ann-fig img').forEach((img) => {
+      img.addEventListener('error', () => img.closest('.bz-sync-ann-fig')?.remove())
+    })
+    this.cardEl.addEventListener('click', (e) => this.handleClick(e))
   }
 
   private toResolved(block: NormalizedBlock): ResolvedBlock {
@@ -110,60 +157,60 @@ export class AnnouncementModal extends BzsModal {
     }
   }
 
-  private renderResolvedBlock(block: ResolvedBlock): HTMLElement {
+  private blockHtml(block: ResolvedBlock): string {
+    const t = this.ctx.t
     switch (block.type) {
       case 'text':
-        return h('div', { cls: 'bz-sync-row-meta bz-sync-announce-text', text: block.text })
+        return `<p class="bz-sync-ann-p">${esc(block.text)}</p>`
       case 'image':
-        return h('img', { cls: 'bz-sync-announce-image', attr: { src: block.src, alt: '' } })
-      case 'link':
-        if (block.href.startsWith('qq-group:')) return this.renderQqLink(block)
-        return button('plain', {
-          label: block.text,
-          icon: 'external',
-          onClick: () => this.ctx.host.openLink(block.href),
-        })
-      case 'video':
-        return this.renderVideo(block.href)
+        return `<figure class="bz-sync-ann-fig"><img src="${esc(block.src)}" alt="${esc(t('announcement.title'))}" loading="lazy" referrerpolicy="no-referrer"></figure>`
+      case 'link': {
+        const arrow = block.href.startsWith(QQ_GROUP_ACTION) ? '' : '<span class="bz-sync-ann-link-arrow">↗</span>'
+        return `<button class="bz-sync-ann-link" type="button" data-role="anopen" data-href="${esc(block.href)}">` +
+          `<span class="bz-sync-ann-link-text">${esc(block.text)}</span>${arrow}</button>`
+      }
       case 'action':
-        return this.renderAction(block.action, block.text)
+        return `<button class="bz-sync-ann-link bz-sync-ann-action" type="button" data-role="anaction" data-action="${block.action}">` +
+          `<span class="bz-sync-ann-link-text">${esc(block.text)}</span></button>`
+      case 'video':
+        if (isVideoFile(block.href)) {
+          return `<video class="bz-sync-ann-video" src="${esc(block.href)}" controls preload="metadata"></video>`
+        }
+        return `<button class="bz-sync-ann-video-card" type="button" data-role="anopen" data-href="${esc(block.href)}">` +
+          `<span class="bz-sync-ann-play">${PLAY_SVG}</span>` +
+          `<span class="bz-sync-ann-video-text">${esc(t('announcement.video'))}</span></button>`
     }
   }
 
-  private renderQqLink(block: Extract<ResolvedBlock, { type: 'link' }>): HTMLElement {
-    return button('plain', {
-      label: block.text,
-      icon: 'users',
-      onClick: () => this.copyQqGroup(block.href),
-    })
-  }
-
-  private copyQqGroup(href: string): void {
-    const num = href.replace(/^qq-group:/, '')
-    void navigator.clipboard?.writeText(num)
-    this.ctx.host.notify(this.ctx.t('announcement.qqCopied'))
-  }
-
-  private renderVideo(href: string): HTMLElement {
-    if (isVideoFile(href)) {
-      return h('video', { cls: 'bz-sync-announce-video', attr: { src: href, controls: '' } })
+  private handleClick(e: MouseEvent): void {
+    const target = e.target as HTMLElement | null
+    if (!target?.closest) return
+    if (target.closest('[data-role="anclose"]')) {
+      if (this.closable) this.close()
+      return
     }
-    return button('plain', {
-      label: this.ctx.t('announcement.video'),
-      icon: 'external',
-      onClick: () => this.ctx.host.openLink(href),
-    })
-  }
-
-  private renderAction(action: 'settings' | 'changelog', text: string): HTMLElement {
-    return button('ink', {
-      label: text,
-      onClick: () => {
-        this.close()
-        if (action === 'settings') this.ctx.host.openSettings()
-        else openChangelogModal(this.ctx, {})
-      },
-    })
+    const action = target.closest<HTMLElement>('[data-role="anaction"]')
+    if (action) {
+      const which = action.dataset.action
+      this.close()
+      if (which === 'settings') this.ctx.host.openSettings()
+      else if (which === 'changelog') openChangelogModal(this.ctx, {})
+      return
+    }
+    const open = target.closest<HTMLElement>('[data-role="anopen"]')
+    if (open) {
+      const href = open.dataset.href || ''
+      if (!href) return
+      if (href.startsWith(QQ_GROUP_ACTION)) {
+        const num = href.replace(QQ_GROUP_ACTION, '').trim()
+        if (num) void navigator.clipboard?.writeText(num)
+        this.ctx.host.notify(this.ctx.t('announcement.qqCopied'))
+        if (!this.closable) this.close()
+        return
+      }
+      this.ctx.host.openLink(href)
+      if (!this.closable) this.close()
+    }
   }
 }
 
