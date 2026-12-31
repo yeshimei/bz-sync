@@ -235,6 +235,9 @@ export const zh: Record<string, string> = {
 
   /* 公告 / 日志 / 支持者 */
   'announcement.title': '公告',
+  'announcement.close': '知道了',
+  'announcement.qqCopied': '群号已复制',
+  'announcement.video': '打开视频',
   'changelog.title': '更新日志',
   'changelog.loading': '正在加载…',
   'changelog.error': '更新日志加载失败',

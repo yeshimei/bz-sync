@@ -131,6 +131,7 @@ import {
   type ChangelogRelease,
   type ChangelogStatus,
   type Announcement,
+  type AnnouncementTier,
 } from './data/changelog'
 import { setPatronsHttp, setPatronsBackend, refreshPatrons, currentPatrons, type Patron } from './data/patrons'
 import { seedClock, noteSeen, noteServerTime } from './license/trusted-clock'
@@ -601,6 +602,23 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   announcement(): Announcement | null {
     return currentAnnouncement()
+  }
+
+  getAnnouncementTier(): AnnouncementTier {
+    const snap = getLicenseState()
+    // 已解锁：pro / patron / 离线宽限 grace；其余（free / expired / revoked / invalid 等）按 basic。
+    const unlocked = snap.tier === 'pro' || snap.tier === 'patron' || snap.tier === 'grace'
+    if (!unlocked) return 'basic'
+    return snap.patron ? 'sponsor' : 'pro'
+  }
+
+  announcementSeenId(): string {
+    return typeof this.dataJson.announcementSeenId === 'string' ? this.dataJson.announcementSeenId : ''
+  }
+
+  recordAnnouncementSeen(id: string): void {
+    this.dataJson.announcementSeenId = id
+    void this.persistDataJson()
   }
 
   patrons(): Patron[] {

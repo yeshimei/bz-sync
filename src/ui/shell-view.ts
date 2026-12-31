@@ -19,6 +19,13 @@ import { createUpdateBar, type UpdateBarHandle } from './update-bar'
 import { openChangelogModal } from './modals/changelog'
 import { SupportModal } from './modals/support'
 import { openAnnouncementModal } from './modals/announcement'
+import { resolveAnnouncement } from '../data/changelog'
+import {
+  isAnnouncementSeen,
+  markAnnouncementSeen,
+  readSeenIdsFromAdapter,
+  type SeenAdapter,
+} from '../data/announcement-seen'
 import { mountConflictsPage } from './pages/conflicts'
 import { mountDevicesPage } from './pages/devices'
 import { mountLedgerPage } from './pages/ledger'
@@ -135,8 +142,7 @@ export class BzSyncShellView extends ItemView {
     this.activatePage(this.current)
     if (!this.announced) {
       this.announced = true
-      const notice = this.host.announcement()
-      if (notice) window.setTimeout(() => openAnnouncementModal(this.makeCtx(), notice), 400)
+      void this.checkAnnouncement()
     }
   }
 
@@ -228,6 +234,28 @@ export class BzSyncShellView extends ItemView {
   /** 支持作者弹窗（顶栏 / 溢出菜单共用）。 */
   private openSupport(): void {
     new SupportModal(this.app, { host: this.host, t }).open()
+  }
+
+  /** 打开同步中心时查一次公告：过滤 / 选文 / 已读判定，通过后开窗并记已读。 */
+  private async checkAnnouncement(): Promise<void> {
+    const parsed = this.host.announcement()
+    if (!parsed) return
+    const resolved = resolveAnnouncement(parsed, {
+      now: new Date(),
+      plugin: 'bz-sync',
+      tier: this.host.getAnnouncementTier(),
+      locale: navigator.language || '',
+    })
+    if (!resolved) return
+    const adapter = this.app.vault.adapter as SeenAdapter
+    // once 公告：判已读 + 记已读；非 once 每次都查、不落已读记录。
+    const ids = parsed.once ? await readSeenIdsFromAdapter(adapter) : []
+    if (parsed.once && isAnnouncementSeen(ids, resolved.id, this.host.announcementSeenId())) return
+    if (parsed.once) {
+      await markAnnouncementSeen(adapter, ids, resolved.id)
+      this.host.recordAnnouncementSeen(resolved.id)
+    }
+    openAnnouncementModal(this.makeCtx(), parsed, resolved)
   }
 }
 

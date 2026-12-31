@@ -7,7 +7,7 @@
  * ============================================================ */
 
 import type { LicenseNotice } from '../license/license-api'
-import type { Announcement, AnnouncementBlock } from './changelog'
+import type { Announcement } from './changelog'
 
 export interface AnnouncementFallback {
   title?: string
@@ -32,7 +32,7 @@ export function licenseNoticeToAnnouncement(
 ): Announcement {
   const title = notice.title?.trim() || fallback.title || 'bz sync'
   const body = notice.body?.trim() || ''
-  const blocks: AnnouncementBlock[] = body
+  const blocks: Announcement['blocks'] = body
     ? [{ type: 'text', text: { zh: body, en: body } }]
     : []
   const href = sanitizeHref(notice.actionUrl || '')
@@ -44,7 +44,13 @@ export function licenseNoticeToAnnouncement(
     notice.severity === 'warning' || notice.severity === 'error' ? notice.severity : 'info'
   return {
     id: notice.id,
+    from: null,
+    until: null,
+    plugins: [],
+    tiers: [],
+    langs: [],
     title: { zh: title, en: title },
+    summary: null,
     blocks,
     severity,
     dismissible: notice.dismissible,
