@@ -48,7 +48,7 @@ export class AnnouncementModal extends BzsModal {
     announcement?: Announcement | null,
     resolved?: ResolvedAnnouncement | null,
   ) {
-    super(ctx.app, { heading: ctx.t('announcement.title'), size: 'md' })
+    super(ctx.app, { heading: ctx.t('announcement.title'), size: 'md', sheet: true, sheetKind: 'announcement', className: 'bz-sync-v2-modal bz-sync-announcement-modal' })
     this.ctx = ctx
     this.announcement = announcement ?? ctx.host.announcement()
     this.resolved = resolved ?? null
@@ -80,7 +80,10 @@ export class AnnouncementModal extends BzsModal {
       ]),
     )
 
-    this.setFooter([button('primary', { label: t('announcement.close'), onClick: () => this.close() })])
+    this.setFooter([
+      button('ghost', { label: t('about.changelog'), onClick: () => { this.close(); openChangelogModal(this.ctx) } }),
+      button('primary', { label: t('announcement.close'), onClick: () => this.close() }),
+    ])
   }
 
   private renderLegacyBlock(block: NormalizedBlock): HTMLElement {

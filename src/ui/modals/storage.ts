@@ -104,6 +104,8 @@ export class StorageEditModal extends BzsModal {
     super(host.app, {
       heading: '',
       size: 'md',
+      fullMobile: true,
+      className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-storage-modal',
     })
     this.host = host
     this.existing = existing
@@ -406,7 +408,7 @@ export class StorageSpaceModal extends BzsModal {
   private error = ''
 
   constructor(host: SyncHost, storageId: string, onDone: () => void, prefill = '') {
-    super(host.app, { heading: '', size: 'md' })
+    super(host.app, { heading: '', size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-space-modal' })
     this.host = host
     this.storageId = storageId
     this.onDone = onDone

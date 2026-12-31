@@ -36,7 +36,7 @@ export class VersionPreviewModal extends BzsModal {
   private restoring = false
 
   constructor(ctx: PageCtx, options: VersionPreviewOptions) {
-    super(ctx.app, { heading: ctx.t('versionPreview.title'), size: 'md' })
+    super(ctx.app, { heading: ctx.t('versionPreview.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-verpreview-modal' })
     this.ctx = ctx
     this.modalOptions = options
   }

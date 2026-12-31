@@ -38,7 +38,7 @@ export class ChangelogModal extends BzsModal {
   private reloading = false
 
   constructor(ctx: PageCtx, options?: ChangelogOptions) {
-    super(ctx.app, { heading: ctx.t('changelog.title'), size: 'lg' })
+    super(ctx.app, { heading: ctx.t('changelog.title'), size: 'lg', sheet: true, sheetKind: 'changelog', className: 'bz-sync-v2-modal bz-sync-changelog-modal' })
     this.ctx = ctx
     this.opts = options ?? {}
   }

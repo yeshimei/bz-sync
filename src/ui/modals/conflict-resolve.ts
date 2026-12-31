@@ -45,7 +45,7 @@ export class ConflictResolveModal extends BzsModal {
   private merging = false
 
   constructor(ctx: PageCtx, conflict: ConflictRecord, options: ConflictResolveOptions = {}) {
-    super(ctx.app, { heading: ctx.t('resolver.title'), size: 'lg' })
+    super(ctx.app, { heading: ctx.t('resolver.title'), size: 'lg', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-resolver-modal' })
     this.ctx = ctx
     this.conflict = conflict
     this.opts = options

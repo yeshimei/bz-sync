@@ -46,7 +46,7 @@ export class BackupModal extends BzsModal {
   private busy: Busy = null
 
   constructor(ctx: PageCtx, options: BackupModalOptions = {}) {
-    super(ctx.app, { heading: ctx.t('backup.title'), size: 'md' })
+    super(ctx.app, { heading: ctx.t('backup.title'), size: 'md', className: 'bz-sync-v2-modal bz-sync-backup-modal' })
     this.ctx = ctx
     this.modalOptions = options
   }

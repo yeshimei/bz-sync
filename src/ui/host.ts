@@ -88,7 +88,11 @@ export interface SyncHost {
   exportDiagnostics(): Promise<void>
   cleanResolved(): Promise<void>
   gc(): Promise<void>
-  openCenter(): void
+  openCenter(page?: string): void
+  /** 当前持久化界面语言偏好（auto 跟随 Obsidian）。 */
+  uiLang?(): 'auto' | 'zh' | 'en'
+  /** 切换界面语言并立即应用到已打开的同步壳与弹窗。 */
+  setUiLang?(lang: 'auto' | 'zh' | 'en'): Promise<void>
   openConflicts(): void
   openLogs(): void
   openResolver(conflict: ConflictRecord): void

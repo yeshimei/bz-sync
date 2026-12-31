@@ -97,7 +97,7 @@ export interface SyncApiHost {
 
   /* ---------------- 界面入口 ---------------- */
 
-  openCenter(): void | Promise<void>
+  openCenter(page?: string): void | Promise<void>
   openSettings(): void | Promise<void>
   openConflicts(): void | Promise<void>
   openVersions(path?: string): void | Promise<void>

@@ -1,195 +1,226 @@
 /* ============================================================
- * bz sync · 设备页
+ * 「设备」页（src/ui/pages/devices.ts）
  *
- * 设备列表（平台图标 / 名称 / 平台·在线状态·上次同步）+ 空态添加入口；
- * 测试连接、立即同步、移除均走 host 真实方法；移除走二次确认。
+ * 1:1 对应冻结原型 pageDevices：
+ * - 按钮组：添加设备 + 配对码/房间码 + 我的二维码 + 连接 Hub（全部打开真实弹窗）；
+ * - 本机配对码横幅：真实 ensurePairCode() + 地址 + 复制 / 刷新；
+ * - 已配对设备列表（在线 / 离线状态、地址与最近同步时间；点击进设备详情弹窗，
+ *   弹窗内立即同步 / 测试连接 / 移除配对均调用真实 host 方法）；
+ * - 直连存储空间成员卡（真实 engine.status().storages[].devices）+ 说明。
  * ============================================================ */
-import {
-  button,
-  card,
-  cardHeader,
-  ConfirmDangerModal,
-  dot,
-  empty,
-  h,
-  iconEl,
-  row,
-  stack,
-  type DotTone,
-} from '../kit'
+
+import { BzsModal, ConfirmDangerModal, h } from '../kit'
+import type { PeerConfig, StorageDeviceStatus } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
-import { diagnosisText, formatRelative, platformLabel } from '../common'
-import { peerConnectionState, type Diagnosis } from '../../core/diagnosis'
-import type { PeerConfig } from '../../core/types'
+import { formatRelative } from '../common'
+import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
 import { AddDeviceModal } from '../modals/add-device'
+import { HubModal } from '../modals/hub'
+import { isPeerOnline } from './overview'
+
+export class DeviceDetailModal extends BzsModal {
+  private readonly ctx: PageCtx
+  private readonly peer: PeerConfig
+  private busyText = ''
+  private resultText = ''
+
+  constructor(ctx: PageCtx, peer: PeerConfig) {
+    super(ctx.app, {
+      heading: ctx.t('ui2.deviceDetailTitle'),
+      size: 'sm',
+      className: 'bz-sync-v2-modal bz-sync-devdetail-modal',
+    })
+    this.ctx = ctx
+    this.peer = peer
+  }
+
+  protected override fillBody(): void {
+    const { t } = this.ctx
+    const p = this.peer
+    this.bodyEl.append(
+      vBanner({
+        icon: p.platform === 'mobile' ? 'smartphone' : 'monitor',
+        title: p.name,
+        sub: `${p.address}${p.id ? ` · ${p.id.slice(0, 8)}` : ''}`,
+      }),
+      h('div', {
+        cls: 'bz-sync-devdetail-kv',
+        children: [
+          h('div', { text: t('ui2.lastSeenAt', { time: p.lastSuccessAt ? formatRelative(p.lastSuccessAt, t) : t('ui2.neverSync') }) }),
+          ...(p.platform ? [h('div', { text: p.platform === 'mobile' ? 'Mobile' : 'Desktop' })] : []),
+          ...(this.resultText ? [h('div', { cls: 'bz-sync-devdetail-result', text: this.resultText })] : []),
+        ],
+      }),
+    )
+  }
+
+  override onOpen(): void {
+    super.onOpen()
+    this.renderActions()
+  }
+
+  private renderActions(): void {
+    const { host, t } = this.ctx
+    const p = this.peer
+    this.setFooter([
+      vBtn(this.busyText || t('ui2.testThis'), {
+        kind: 'ghost',
+        onClick: () => {
+          if (this.busyText) return
+          this.busyText = t('ui2.checkingConn')
+          this.renderActions()
+          void host.testPeer(p.id).then((d) => {
+            this.busyText = ''
+            this.resultText = d.ok ? t('ui2.testOkInline', { name: p.name }) : t('ui2.testFailInline', { name: p.name, msg: String(d.code) })
+            this.bodyEl.replaceChildren()
+            this.fillBody()
+            this.renderActions()
+          })
+        },
+      }),
+      vBtn(t('ui2.syncThis'), {
+        kind: 'pri',
+        onClick: () => {
+          void host.syncPeer(p.id).then(() => {
+            this.close()
+          })
+        },
+      }),
+      vBtn(t('ui2.removeThis'), {
+        kind: 'danger',
+        onClick: () => {
+          this.close()
+          new ConfirmDangerModal(this.ctx.app, {
+            heading: t('ui2.removeThis'),
+            description: `${p.name} · ${p.address || ''}`,
+            confirmLabel: t('action.remove'),
+            cancelLabel: t('action.cancel'),
+            onConfirm: () => {
+              void host.removePeer(p.id).then(() => host.toast(`${t('action.remove')}: ${p.name}`))
+            },
+          }).open()
+        },
+      }),
+    ])
+  }
+}
 
 export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
   const { host, t } = ctx
+  let alive = true
+  let codeInfo = host.ensurePairCode()
 
-  const testing = new Set<string>()
-  const results = new Map<string, Diagnosis>()
-  let timer: number | null = null
-  let unsubscribe: (() => void) | null = null
-
-  const refresh = (): void => render()
-
-  const openAddDevice = (): void => {
-    ctx.openModal(new AddDeviceModal(ctx, { onPaired: refresh }))
+  const refreshAll = (): void => {
+    if (alive) render()
   }
 
-  const confirmRemove = (peer: PeerConfig): void => {
-    new ConfirmDangerModal(ctx.app, {
-      heading: t('confirm.dangerTitle'),
-      description: t('confirm.removePeer', { name: peer.name }),
-      confirmLabel: t('action.remove'),
-      cancelLabel: t('action.cancel'),
-      onConfirm: () => {
-        void host
-          .removePeer(peer.id)
-          .then(() => {
-            results.delete(peer.id)
-            refresh()
-          })
-          .catch(() => undefined)
-      },
-    }).open()
-  }
+  const unsub = host.subscribePeersChanged?.(() => refreshAll())
 
-  const testPeer = (peer: PeerConfig): void => {
-    if (testing.has(peer.id)) return
-    testing.add(peer.id)
-    render()
-    void host
-      .testPeer(peer.id)
-      .then((result) => {
-        results.set(peer.id, result)
-      })
-      .catch(() => {
-        /* 宿主已提示失败，界面保留上次持久化记录 */
-      })
-      .finally(() => {
-        testing.delete(peer.id)
-        render()
-      })
-  }
-
-  const peerRow = (peer: PeerConfig): HTMLElement => {
-    const status = host.engine.status().peers.find((entry) => entry.peer.id === peer.id)
-    const syncing = Boolean(status?.syncing)
-    const state = peerConnectionState(peer, syncing)
-    const tone: DotTone =
-      state === 'ok' ? 'ok' : state === 'failed' ? 'danger' : state === 'syncing' ? 'warn' : 'idle'
-    const stateText =
-      state === 'ok'
-        ? t('devices.online')
-        : state === 'failed'
-          ? t('devices.offline')
-          : state === 'syncing'
-            ? t('state.syncing')
-            : t('devices.never')
-
-    const lastSync = peer.lastSuccessAt
-      ? t('devices.lastSync', { t: formatRelative(peer.lastSuccessAt, t) })
-      : t('devices.never')
-
-    const meta = h('div', { cls: 'bz-sync-row-meta' }, [
-      h('span', { text: platformLabel(t, peer.platform) }),
-      h('span', { cls: 'bz-sync-device-sep', text: '·' }),
-      dot(tone),
-      h('span', { cls: 'bz-sync-device-state', text: stateText }),
-      h('span', { cls: 'bz-sync-device-sep', text: '·' }),
-      h('span', { text: lastSync }),
-    ])
-
-    const children: HTMLElement[] = [meta]
-    const shown = results.get(peer.id)
-    if (shown) {
-      children.push(
-        h('div', {
-          cls: ['bz-sync-row-meta', shown.ok ? 'bz-sync-device-ok' : 'bz-sync-device-fail'],
-          text: shown.ok
-            ? t('center.testOk', {
-                name: shown.deviceName ?? peer.name,
-                platform: platformLabel(t, shown.platform),
-              })
-            : t('center.testFailed', { e: diagnosisText(t, shown.code) }),
-        }),
-      )
+  const copyPairCode = async (): Promise<void> => {
+    try {
+      await navigator.clipboard?.writeText(codeInfo.code)
+    } catch {
+      /* 剪贴板受限时仍显示提示 */
     }
+    host.toast(t('ui2.copiedPairCode'))
+  }
 
-    const actions: HTMLElement[] = [
-      button('ghost', {
-        label: testing.has(peer.id) ? t('center.testing') : t('action.test'),
-        disabled: testing.has(peer.id),
-        onClick: () => testPeer(peer),
-      }),
-    ]
-    if (peer.hasServer) {
-      actions.push(
-        button('ghost', {
-          label: t('action.syncNow'),
-          disabled: syncing,
-          onClick: () => void host.syncPeer(peer.id),
-        }),
-      )
-    }
-    actions.push(
-      button('danger', { label: t('action.remove'), onClick: () => confirmRemove(peer) }),
-    )
-
-    return row({
-      leading: iconEl(peer.platform === 'mobile' ? 'smartphone' : 'monitor', 'bz-sync-device-icon'),
-      title: peer.name,
-      children,
-      actions,
-    })
+  const openAdd = (initialTab: 'nearby' | 'code' | 'p2p' | 'hub' = 'nearby'): void => {
+    ctx.openModal(new AddDeviceModal(ctx, { initialTab, onPaired: refreshAll }))
   }
 
   const render = (): void => {
-    root.replaceChildren()
-    const peers = host.settings.peers
+    if (!alive) return
+    const peers = host.settings.peers ?? []
+    const eng = host.engine.status()
 
-    if (peers.length === 0) {
-      root.append(
-        card({
-          children: [
-            empty({
-              icon: 'users',
-              title: t('devices.empty'),
-              actions: [
-                button('primary', { icon: 'plus', label: t('action.addDevice'), onClick: openAddDevice }),
-              ],
-            }),
-          ],
-        }),
-      )
-      return
+    const memberMap = new Map<string, StorageDeviceStatus & { storageName: string }>()
+    for (const st of eng.storages ?? []) {
+      for (const dev of st.devices) {
+        const key = dev.deviceId || dev.deviceName
+        if (!memberMap.has(key)) memberMap.set(key, { ...dev, storageName: st.storage.name || st.storage.endpoint })
+      }
     }
+    const members = [...memberMap.values()]
 
-    root.append(
-      card({
+    const btnsTop = vBtnRow([
+      vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', grow: true, onClick: () => openAdd('nearby') }),
+      vBtn(t('ui2.scanPair'), { kind: 'ghost', icon: 'qr-code', grow: true, onClick: () => openAdd('code') }),
+    ])
+    const btnsBottom = vBtnRow([
+      vBtn(t('ui2.p2pRoomShort'), { kind: 'ghost', icon: 'globe', grow: true, onClick: () => openAdd('p2p') }),
+      vBtn(t('ui2.qrCodeShort'), { kind: 'ghost', icon: 'qr-code', grow: true, onClick: () => host.showPairQr() }),
+      vBtn(t('ui2.connectHub'), { kind: 'ghost', icon: 'server', grow: true, onClick: () => { new HubModal(host, refreshAll).open() } }),
+    ])
+
+    const bannerCard = vBanner({
+      icon: 'key-round',
+      title: t('ui2.pairCodeTitle', { code: codeInfo.code }),
+      sub: `${t('ui2.valid10m')} · ${host.addresses().slice(0, 2).join(' / ')}`,
+      right: vBtnRow([
+        vBtn(t('ui2.copyBtn'), { kind: 'plain', sm: true, onClick: () => { void copyPairCode() } }),
+        vBtn(t('ui2.refreshCode'), {
+          kind: 'plain',
+          sm: true,
+          onClick: () => {
+            codeInfo = host.refreshPairCode()
+            render()
+          },
+        }),
+      ]),
+    })
+
+    const peerRows: HTMLElement[] = peers.length
+      ? peers.map((p) => {
+          const online = isPeerOnline(p)
+          const meta = p.lastSuccessAt ? t('ui2.deviceSubLan', { addr: p.address || p.id.slice(0, 8) }) : `${p.address} · ${t('ui2.neverSync')}`
+          return vListRow({
+            icon: p.platform === 'mobile' ? 'smartphone' : 'monitor',
+            iconMuted: !online,
+            title: p.name,
+            meta,
+            badge: online ? t('ui2.online') : t('ui2.offlineShort'),
+            tone: online ? 'ok' : 'base',
+            onClick: () => ctx.openModal(new DeviceDetailModal(ctx, p)),
+          })
+        })
+      : [vEmptyCompact('laptop', t('ui2.noDevices'), t('ui2.noDevicesSub'))]
+
+    const memberRows: HTMLElement[] = members.length
+      ? members.map((m) =>
+          vListRow({
+            icon: m.platform === 'mobile' ? 'smartphone' : 'monitor',
+            title: m.deviceName || m.deviceId.slice(0, 8),
+            meta: `${m.storageName} · ${t('ui2.revLabel', { n: m.rev })}`,
+            badge: m.isSelf ? t('settings.local') : t('ui2.member'),
+            tone: m.isSelf ? 'accent' : 'base',
+            chev: false,
+          }),
+        )
+      : [h('div', { cls: 'bz-sync-vcard-note-pad', text: t('ui2.storageMembersNote') })]
+
+    root.replaceChildren(
+      h('div', {
+        cls: 'bz-sync-vpage bz-sync-v2',
         children: [
-          cardHeader(t('devices.title'), [
-            button('primary', { icon: 'plus', label: t('action.addDevice'), onClick: openAddDevice }),
-          ]),
-          stack(peers.map(peerRow)),
+          btnsTop,
+          btnsBottom,
+          bannerCard,
+          vCard(t('ui2.pairedDevices', { n: peers.length }), peerRows),
+          vCard(t('ui2.storageMembers'), memberRows),
+          vNote(t('ui2.storageMembersNote')),
         ],
       }),
     )
   }
 
   render()
-  timer = window.setInterval(refresh, 1500)
-  unsubscribe = host.subscribePeersChanged?.(refresh) ?? null
 
   return {
     destroy(): void {
-      if (timer !== null) window.clearInterval(timer)
-      timer = null
-      unsubscribe?.()
-      unsubscribe = null
-      root.replaceChildren()
+      alive = false
+      if (unsub) unsub()
     },
-    refresh,
+    refresh: render,
   }
 }

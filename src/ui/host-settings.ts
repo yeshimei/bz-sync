@@ -18,6 +18,12 @@ export function afterHostSettingsClosed(host: SyncHost): void {
   if (inSettings) {
     host.app.workspace.onLayoutReady(() => host.openCenter())
   } else {
-    host.openCenter()
+    try {
+      const settingApi = (host.app as unknown as { setting?: { close?: () => void } }).setting
+      settingApi?.close?.()
+    } catch {
+      // 宿主未暴露关闭设置弹窗接口时忽略
+    }
+    host.openSettings()
   }
 }

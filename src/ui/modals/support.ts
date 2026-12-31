@@ -30,7 +30,7 @@ export class SupportModal extends BzsModal {
   private readonly openPatrons?: () => void
 
   constructor(app: App, opts: SupportModalOptions) {
-    super(app, { heading: opts.t('support.title'), size: 'md' })
+    super(app, { heading: opts.t('support.title'), size: 'md', sheet: true, sheetKind: 'support', className: 'bz-sync-v2-modal bz-sync-support-modal' })
     this.host = opts.host
     this.t = opts.t
     this.openPatrons = opts.openPatrons

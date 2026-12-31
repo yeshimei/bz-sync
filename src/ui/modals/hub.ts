@@ -45,7 +45,7 @@ export class HubModal extends BzsModal {
   private busy = false
 
   constructor(host: SyncHost, onDone: () => void, prefillLink = '') {
-    super(host.app, { heading: '', size: 'lg' })
+    super(host.app, { heading: '', size: 'lg', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-hub-modal' })
     this.host = host
     this.onDone = onDone
     this.hubUrl = host.hubStatus?.().hubUrl ?? host.settings.hub?.hubUrl ?? host.settings.hubServerUrl ?? ''

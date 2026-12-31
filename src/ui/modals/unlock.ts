@@ -1,27 +1,29 @@
 /* ============================================================
- * 解锁 / 激活弹窗（src/ui/modals/unlock.ts）
+ * 「查看功能对照」解锁弹窗（1:1 复刻 bz Reader overlayUnlock）
  *
- * 输入态 → host.activateLicense(code)；按失败原因分别给文案与出路；
- * 成功态展示成功圆标 + 文案。功能对照表只读 plan.ts，不另写阈值。
+ * - 标题行：高级版 +（已激活状态字）+ 关闭钮；
+ * - 正文：一句档位说明 + 紧凑 3 列对照表（3 分组 15 行 + 合计行，
+ *   plan-head sticky 吸顶，窄屏列头副标题隐藏）；
+ * - 固定底栏（mfoot 纵向列布局、与正文同底色）：
+ *   激活码行（与 licGrp 共用 buildLicCodeRow）+ 行下小号红/绿状态文字
+ *   + 购买与 QQ 群框（去购买主按钮 + QQ 群号复制按钮）。
  *
- * 调用签名：
- *   openUnlockModal(ctx, opts?) → UnlockModal
- *   opts.onActivated?(snapshot)：激活成功回调（页面据此刷新）
+ * 桌面与移动端同 DOM、同功能动作；移动端仅按 reader 规则调整内边距与字号。
  * ============================================================ */
 
-import { BzsModal, button, clear, field, h, iconEl, type FieldHandle } from '../kit'
+import { BzsModal, h } from '../kit'
 import type { PageCtx } from '../contract'
-import type { ActivateResult, EntitlementSnapshot, FailReason } from '../../license/entitlement'
-import { PLAN_GROUPS, PLAN_TABLE, type PlanCell, type PlanRow } from '../../license/plan'
-import { purchaseUrl } from '../../data/links'
-import { isChineseUI, type TFn } from '../../i18n'
+import type { EntitlementSnapshot, FailReason } from '../../license/entitlement'
+import { QQ_GROUP_NUMBER, purchaseUrl, qqGroupUrl } from '../../data/links'
+import { isChineseUI } from '../../i18n'
+import { buildLicView } from '../lic-model'
+import { buildLicCodeRow } from '../lic-group'
+import { buildPlanCompareTable } from '../unlock-table'
 
 export interface UnlockOptions {
   /** 激活成功回调（页面刷新 / 跳走由壳决定）。 */
   onActivated?: (snapshot: EntitlementSnapshot) => void
 }
-
-type UnlockState = 'input' | 'success'
 
 const ERR_KEY: Record<FailReason, string> = {
   empty: 'unlock.err.empty',
@@ -35,170 +37,178 @@ const ERR_KEY: Record<FailReason, string> = {
   busy: 'unlock.err.env',
 }
 
-/** 对照表行（按 PLAN_GROUPS 顺序展开，行键必须在 PLAN_TABLE 中）。 */
-function planRows(): PlanRow[] {
-  return PLAN_GROUPS.flatMap((group) =>
-    group.rows
-      .map((key) => PLAN_TABLE.find((row) => row.key === key))
-      .filter((row): row is PlanRow => Boolean(row)),
-  )
-}
-
-function planCell(cell: PlanCell, row: PlanRow, col: 'free' | 'pro', t: TFn): HTMLElement {
-  if (cell === 'yes') {
-    return h('span', { cls: 'bz-sync-plan-yes' }, [iconEl('check')])
-  }
-  if (cell === 'part') {
-    const i18nKey = `part.${row.key}`
-    const i18nText = t(i18nKey)
-    const note = col === 'free' ? row.freeNote : row.proNote
-    const label = i18nText !== i18nKey ? i18nText : note ?? ''
-    return h('span', { cls: 'bz-sync-plan-part', text: label })
-  }
-  return h('span', { cls: 'bz-sync-plan-no', text: '—' })
-}
-
-/**
- * 功能对照表：宽版为三列表格；<720px 由 CSS 切到纵向卡片。
- * 表格与卡片两份 DOM 同源，行数据只取 plan.ts。
- */
-export function renderPlanCompare(t: TFn): HTMLElement {
-  const rows = planRows()
-
-  const head = h('tr', {}, [
-    h('th', { cls: 'l', text: t('unlock.planCompare') }),
-    h('th', { text: t('license.free') }),
-    h('th', { text: t('license.pro') }),
-  ])
-
-  const body = rows.map((row) =>
-    h('tr', {}, [
-      h('td', { cls: 'l', text: t(`plan.${row.key}`) }),
-      h('td', {}, [planCell(row.free, row, 'free', t)]),
-      h('td', {}, [planCell(row.pro, row, 'pro', t)]),
-    ]),
-  )
-
-  const table = h('table', { cls: 'bz-sync-plan' }, [h('thead', {}, [head]), h('tbody', {}, body)])
-
-  const cards = rows.map((row) =>
-    h('div', { cls: 'bz-sync-plan-card' }, [
-      h('div', { cls: 'bz-sync-plan-card-name', text: t(`plan.${row.key}`) }),
-      h('div', { cls: 'bz-sync-plan-card-cols' }, [
-        h('span', { cls: 'bz-sync-plan-card-col' }, [
-          h('span', { cls: 'bz-sync-plan-card-col-label', text: t('license.free') }),
-          planCell(row.free, row, 'free', t),
-        ]),
-        h('span', { cls: 'bz-sync-plan-card-col' }, [
-          h('span', { cls: 'bz-sync-plan-card-col-label', text: t('license.pro') }),
-          planCell(row.pro, row, 'pro', t),
-        ]),
-      ]),
-    ]),
-  )
-
-  return h('div', { cls: 'bz-sync-plan-wrap' }, [table, h('div', { cls: 'bz-sync-plan-cards' }, cards)])
-}
-
 export class UnlockModal extends BzsModal {
   private readonly ctx: PageCtx
   private readonly opts: UnlockOptions
-  private field: FieldHandle | null = null
-  private state: UnlockState = 'input'
-  private submitting = false
+  private relicense = false
+  private busy = false
+  private msgText = ''
+  private msgOk = false
 
   constructor(ctx: PageCtx, options?: UnlockOptions) {
-    super(ctx.app, { heading: ctx.t('unlock.title'), size: 'lg' })
+    super(ctx.app, {
+      heading: ctx.t('lic.pro'),
+      size: 'lg',
+      className: 'bz-sync-rlic bz-sync-unlock-modal',
+    })
     this.ctx = ctx
     this.opts = options ?? {}
   }
 
-  protected override fillBody(): void {
-    this.renderBody()
-    this.renderFooter()
+  override onOpen(): void {
+    this.containerEl.classList.add('bz-sync-unlock-layer')
+    super.onOpen()
   }
 
-  private renderBody(): void {
-    clear(this.bodyEl)
-    const t = this.ctx.t
+  protected override fillBody(): void {
+    const { host, t } = this.ctx
+    const view = buildLicView(host.getLicenseState(), { relicense: this.relicense }, t)
 
-    if (this.state === 'success') {
-      this.bodyEl.append(
+    if (view.paid && this.headingEl) {
+      const stateSpan = this.headingEl.parentElement?.querySelector('.bz-sync-unlock-state')
+      if (!stateSpan) {
+        const el = h('span', { cls: 'bz-sync-unlock-state bz-sync-mini', text: t('unlock.activated') })
+        this.headingEl.insertAdjacentElement('afterend', el)
+      } else {
+        stateSpan.textContent = t('unlock.activated')
+      }
+    }
+
+    this.bodyEl.replaceChildren(
+      h('div', { cls: 'bz-sync-unlock-intro', text: view.paid ? t('unlock.introPaid') : t('unlock.introFree') }),
+      buildPlanCompareTable(t),
+    )
+    this.renderFoot(view)
+  }
+
+  private renderFoot(view: ReturnType<typeof buildLicView>): void {
+    const { t } = this.ctx
+    const licBlock = h('div', { cls: 'bz-sync-unlock-licrow', children: [
+      buildLicCodeRow(view, t, {
+        onActivate: (code) => void this.activate(code),
+        onRelicense: () => {
+          this.relicense = true
+          this.msgText = ''
+          this.renderBodyOnly()
+          const input = this.footerEl.querySelector('input[data-role="license"]')
+          if (input instanceof HTMLInputElement) {
+            input.focus()
+          }
+        },
+        onClear: () => void this.deactivate(),
+      }),
+      ...(this.msgText
+        ? [h('div', { cls: this.msgOk ? 'bz-sync-unlock-err is-ok' : 'bz-sync-unlock-err', attr: { id: 'bz-sync-unlock-err' }, text: this.msgText })]
+        : []),
+    ] })
+
+    const footNodes: Node[] = [licBlock]
+    if (!view.paid) {
+      const buyBox = h('div', {
+        cls: 'bz-sync-unlock-buy',
+        children: [
+          h('button', {
+            cls: 'bz-sync-btn pri',
+            attr: { type: 'button', 'data-action': 'buy-pro' },
+            text: t('lic.buy'),
+            events: { click: () => this.buy() },
+          }),
+          ...(isChineseUI()
+            ? [
+                h('button', {
+                  cls: 'bz-sync-btn bz-sync-unlock-groupbtn',
+                  attr: { type: 'button', 'data-action': 'copy-group' },
+                  text: t('unlock.qqPromo'),
+                  events: { click: () => void this.copyGroup() },
+                }),
+              ]
+            : []),
+        ],
+      })
+      footNodes.push(buyBox)
+    } else {
+      footNodes.push(
         h('div', {
-          cls: 'bz-sync-unlock-success',
+          cls: 'bz-sync-unlock-foot-row',
           children: [
-            h('span', { cls: 'bz-sync-unlock-success-badge' }, [iconEl('check')]),
-            h('div', { cls: 'bz-sync-card-title', text: t('unlock.success') }),
-            h('div', { cls: 'bz-sync-row-meta', text: t('unlock.welcome') }),
+            h('span', { cls: 'bz-sync-mini', text: t('unlock.allOnLeft') }),
+            ...(isChineseUI()
+              ? [
+                  h('button', {
+                    cls: 'bz-sync-btn',
+                    attr: { type: 'button', 'data-action': 'open-group' },
+                    text: t('unlock.qqPromo'),
+                    events: { click: () => this.ctx.host.openLink(qqGroupUrl()) },
+                  }),
+                ]
+              : []),
           ],
         }),
       )
-      return
     }
-
-    this.field = field({
-      label: t('unlock.codeLabel'),
-      mono: true,
-      placeholder: t('unlock.placeholder'),
-      onEnter: () => void this.submit(),
-    })
-    this.bodyEl.append(this.field.root, renderPlanCompare(t))
+    this.setFooter(footNodes)
   }
 
-  private renderFooter(): void {
-    const t = this.ctx.t
-
-    if (this.state === 'success') {
-      this.setFooter([
-        button('primary', { label: t('action.close'), onClick: () => this.close() }),
-      ])
-      return
+  private renderBodyOnly(): void {
+    const { host, t } = this.ctx
+    const view = buildLicView(host.getLicenseState(), { relicense: this.relicense }, t)
+    const stateSpan = this.headingEl?.parentElement?.querySelector('.bz-sync-unlock-state')
+    if (stateSpan) {
+      stateSpan.textContent = view.paid ? t('unlock.activated') : ''
+      stateSpan.classList.toggle('is-empty', !view.paid)
     }
-
-    this.setFooter([
-      button('ghost', {
-        label: t('unlock.buy'),
-        onClick: () => this.ctx.host.openLink(purchaseUrl(isChineseUI())),
-      }),
-      button('primary', {
-        label: t('unlock.activate'),
-        disabled: this.submitting,
-        onClick: () => void this.submit(),
-      }),
-    ])
+    this.bodyEl.replaceChildren(
+      h('div', { cls: 'bz-sync-unlock-intro', text: view.paid ? t('unlock.introPaid') : t('unlock.introFree') }),
+      buildPlanCompareTable(t),
+    )
+    this.renderFoot(view)
   }
 
-  private showError(reason: FailReason): void {
-    this.field?.setError(this.ctx.t(ERR_KEY[reason] ?? 'unlock.err.env'))
+  private async activate(code: string): Promise<void> {
+    if (this.busy) return
+    this.busy = true
+    this.msgText = ''
+    this.msgOk = false
+    try {
+      const res = await this.ctx.host.activateLicense(code)
+      if (res.ok) {
+        this.relicense = false
+        this.msgOk = true
+        this.msgText = this.ctx.t('unlock.successInline')
+        this.renderBodyOnly()
+        this.opts.onActivated?.(res.snapshot)
+      } else {
+        this.msgOk = false
+        this.msgText = this.ctx.t(ERR_KEY[res.fail ?? 'invalid'])
+        this.renderBodyOnly()
+      }
+    } finally {
+      this.busy = false
+    }
   }
 
-  private async submit(): Promise<void> {
-    if (this.submitting || this.state === 'success') return
-    const code = this.field?.input.value.trim() ?? ''
-    if (!code) {
-      this.showError('empty')
-      return
+  private async deactivate(): Promise<void> {
+    await this.ctx.host.deactivateLicense()
+    this.relicense = false
+    this.msgText = ''
+    this.msgOk = false
+    this.renderBodyOnly()
+  }
+
+  private buy(): void {
+    this.ctx.host.openLink(purchaseUrl(isChineseUI()))
+  }
+
+  private async copyGroup(): Promise<void> {
+    try {
+      await navigator.clipboard?.writeText(QQ_GROUP_NUMBER)
+    } catch {
+      /* 剪贴板不可用时仍给出群号提示 */
     }
-
-    this.submitting = true
-    this.renderFooter()
-    const result: ActivateResult = await this.ctx.host.activateLicense(code)
-    this.submitting = false
-
-    if (result.ok) {
-      this.state = 'success'
-      this.renderBody()
-      this.renderFooter()
-      this.opts.onActivated?.(result.snapshot)
-      return
-    }
-
-    this.showError(result.fail ?? 'env')
-    this.renderFooter()
+    this.ctx.host.toast(this.ctx.t('lic.copyGroupOk', { num: QQ_GROUP_NUMBER }))
   }
 }
 
-/** 供壳 / 其他页面直接调用：构造并打开解锁弹窗。 */
 export function openUnlockModal(ctx: PageCtx, options?: UnlockOptions): UnlockModal {
   const modal = new UnlockModal(ctx, options)
   ctx.openModal(modal)

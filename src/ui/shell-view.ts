@@ -1,75 +1,60 @@
 /* ============================================================
- * bz sync · 自有壳（ItemView）
+ * bz sync · 自有壳 ItemView（UI v2 4 主导航 + 设置视图）
  *
- * 单视图壳：顶栏（品牌 + 页签 + 右侧动作）+ 内容区 + 移动端底栏。
- * 页面按 contract.ts 签名挂载；本批次 8 个导航页 + about 均为占位实现。
+ * 结构（1:1 对齐冻结原型壳）：
+ * - 顶部一条紧凑导航：左侧 4 段 seg「同步 | 设备(冲突数角标挂在冲突) | 冲突 | 记录」，
+ *   右侧「立即同步」主按钮（桌面带字、移动图标）+ 齿轮设置按钮（在设置视图时点亮）；
+ * - 无授权 / 设置 / 关于文字页签，无任何端底部 tabbar，无重复品牌头；
+ * - 「记录」内部维护 versions / trash / ledger 子 tab（跨页面切换保留）；
+ * - 设置折叠组 openGroups 在壳内跨重绘保留（默认全收起）。
  *
- * 接线：main.ts 用 `new BzSyncShellView(leaf, host)` 注册视图并打开。
+ * 兼容 main.ts 与 SyncApi 的旧入口：go(page: PageId)、openTarget(target, group?)、
+ * goRecords(sub)、openSettingsView(groupId?)、refreshCurrent()。
  * ============================================================ */
 
-import { ItemView, type Modal, type WorkspaceLeaf } from 'obsidian'
-
-import { t } from '../i18n'
-import { h, iconButton, iconEl } from './kit'
-import type { PageCtx, PageHandle, PageId, PageMount } from './contract'
-import type { SyncHost } from './host'
-
-import { mountAboutPage } from './pages/about'
-import { createUpdateBar, type UpdateBarHandle } from './update-bar'
-import { openChangelogModal } from './modals/changelog'
-import { SupportModal } from './modals/support'
-import { openAnnouncementModal } from './modals/announcement'
-import { resolveAnnouncement } from '../data/changelog'
+import { ItemView, type ViewStateResult, type WorkspaceLeaf } from 'obsidian'
+import { h, iconEl } from './kit'
+import { t as uiT } from '../i18n'
+import type { PageId, PageHandle } from './contract'
+import type { PageCtx } from './contract'
 import {
-  isAnnouncementSeen,
-  markAnnouncementSeen,
-  readSeenIdsFromAdapter,
-  type SeenAdapter,
-} from '../data/announcement-seen'
-import { mountConflictsPage } from './pages/conflicts'
-import { mountDevicesPage } from './pages/devices'
-import { mountLedgerPage } from './pages/ledger'
-import { mountLicensePage } from './pages/license'
+  navKeyForRoute,
+  recordsSubOrDefault,
+  resolveCenterTarget,
+  type NavKey,
+  type RecordsSub,
+  type ShellRoute,
+} from './nav-model'
 import { mountOverviewPage } from './pages/overview'
+import { mountDevicesPage } from './pages/devices'
+import { mountConflictsPage } from './pages/conflicts'
+import { mountRecordsPage } from './pages/records'
 import { mountSettingsPage } from './pages/settings'
-import { mountTrashPage } from './pages/trash'
-import { mountVersionsPage } from './pages/versions'
+import type { SyncHost } from './host'
 
 export const VIEW_TYPE = 'bz-sync-shell'
 
-/** 导航页签顺序（about 不在页签里，由顶栏动作进入）。 */
-const NAV_ITEMS: ReadonlyArray<{ id: PageId; icon: string }> = [
-  { id: 'overview', icon: 'refresh-cw' },
-  { id: 'devices', icon: 'monitor' },
-  { id: 'conflicts', icon: 'alert' },
-  { id: 'versions', icon: 'history' },
-  { id: 'trash', icon: 'trash' },
-  { id: 'ledger', icon: 'scroll-text' },
-  { id: 'license', icon: 'key-round' },
-  { id: 'settings', icon: 'gear' },
-]
-
-const PAGE_REGISTRY: Record<PageId, PageMount> = {
-  overview: mountOverviewPage,
-  devices: mountDevicesPage,
-  conflicts: mountConflictsPage,
-  versions: mountVersionsPage,
-  trash: mountTrashPage,
-  ledger: mountLedgerPage,
-  license: mountLicensePage,
-  settings: mountSettingsPage,
-  about: mountAboutPage,
+interface PersistedViewState {
+  page?: string
+  recordsSub?: string
+  group?: string
 }
 
 export class BzSyncShellView extends ItemView {
   private readonly host: SyncHost
-  private current: PageId = 'overview'
+  private route: ShellRoute = { page: 'overview' }
+  private recordsSub: RecordsSub = 'versions'
+  private openGroups: string[] = []
+  private lastMainPage: NavKey = 'overview'
+  private syncingTop = false
+
+  /** 兼容旧代码可能读取的当前页（PageId 语义）。 */
+  page: PageId = 'overview'
+
+  private topbarEl: HTMLElement | null = null
+  private scrollEl: HTMLElement | null = null
+  private pageHostEl: HTMLElement | null = null
   private handle: PageHandle | null = null
-  private pageRoot!: HTMLElement
-  private navButtons = new Map<PageId, HTMLButtonElement>()
-  private overflowMenu: HTMLElement | null = null
-  private updateBar: UpdateBarHandle | null = null
-  private announced = false
 
   constructor(leaf: WorkspaceLeaf, host: SyncHost) {
     super(leaf)
@@ -81,183 +66,264 @@ export class BzSyncShellView extends ItemView {
   }
 
   override getDisplayText(): string {
-    return t('app.name')
+    return uiT('entry.name')
+  }
+
+  override getIcon(): string {
+    return 'refresh-cw'
+  }
+
+  override getState(): Record<string, unknown> {
+    return {
+      page: this.route.page,
+      recordsSub: this.recordsSub,
+      openGroups: [...this.openGroups],
+    }
+  }
+
+  override async setState(state: unknown, result: ViewStateResult): Promise<void> {
+    const st = (state && typeof state === 'object' ? state : {}) as PersistedViewState & { openGroups?: unknown }
+    if (Array.isArray(st.openGroups)) {
+      this.openGroups = st.openGroups.filter((x): x is string => typeof x === 'string')
+    }
+    if (st.recordsSub) this.recordsSub = recordsSubOrDefault(st.recordsSub)
+    if (this.topbarEl) {
+      this.applyTarget(st.page ?? 'overview', st.group, true)
+    } else if (st.page) {
+      const r = resolveCenterTarget(st.page)
+      if (r.openGroup && !this.openGroups.includes(r.openGroup)) this.openGroups.push(r.openGroup)
+      this.route = { ...r, ...(r.page === 'records' ? { recordsSub: r.recordsSub ?? this.recordsSub } : {}) }
+      this.page = this.legacyPageId(this.route)
+    }
+    if (st.group && !this.openGroups.includes(st.group)) this.openGroups.push(st.group)
+    await super.setState({ page: this.route.page, recordsSub: this.recordsSub, openGroups: [...this.openGroups] }, result)
   }
 
   override async onOpen(): Promise<void> {
-    this.contentEl.classList.add('bz-sync-shell')
-
-    const nav = h('nav', { cls: 'bz-sync-nav' })
-    for (const item of NAV_ITEMS) {
-      const btn = h(
-        'button',
-        {
-          cls: ['bz-sync-nav-tab'],
-          attr: { type: 'button', 'data-page': item.id },
-          events: { click: () => this.go(item.id) },
-          children: [iconEl(item.icon), t(`nav.${item.id}`)],
-        },
-      )
-      this.navButtons.set(item.id, btn)
-      nav.append(btn)
-    }
-
-    const actions = h('div', { cls: 'bz-sync-top-actions' })
-    actions.append(
-      iconButton('info', { cls: 'bz-sync-action-aux', label: t('nav.about'), onClick: () => this.go('about') }),
-      iconButton('history', { cls: 'bz-sync-action-aux', label: t('about.changelog'), onClick: () => this.openChangelog() }),
-      iconButton('heart', { cls: 'bz-sync-action-aux', label: t('about.support'), onClick: () => this.openSupport() }),
-      iconButton('refresh-cw', { cls: 'bz-sync-action-sync', label: t('action.syncNow'), onClick: () => this.refresh() }),
-      this.buildOverflow(),
-    )
-
-    const brand = h('div', {
-      cls: 'bz-sync-brand',
-      children: [h('span', { cls: 'bz-sync-brand-mark', children: [iconEl('refresh-cw')] }), t('app.name')],
+    this.contentEl.replaceChildren()
+    this.contentEl.classList.add('bz-sync-shell', 'bz-sync-v2-shell')
+    this.topbarEl = h('div', { cls: 'bz-sync-vtopbar' })
+    this.pageHostEl = h('div', { cls: 'bz-sync-page-host' })
+    this.scrollEl = h('div', {
+      cls: 'bz-sync-scroll',
+      children: [this.pageHostEl, h('div', { cls: 'bz-sync-bottom-pad' })],
     })
-
-    const topbar = h('header', { cls: 'bz-sync-topbar', children: [brand, nav, actions] })
-
-    this.pageRoot = h('div', { cls: 'bz-sync-page' })
-    const body = h('div', { cls: 'bz-sync-body', children: [this.pageRoot] })
-    this.updateBar = createUpdateBar(this.host, t)
-    body.prepend(this.updateBar.el)
-
-    const tabbar = h('nav', { cls: 'bz-sync-tabbar' })
-    for (const item of NAV_ITEMS) {
-      tabbar.append(
-        h(
-          'button',
-          {
-            cls: ['bz-sync-tabbar-item'],
-            attr: { type: 'button', 'data-page': item.id },
-            events: { click: () => this.go(item.id) },
-            children: [iconEl(item.icon), h('span', { text: t(`nav.${item.id}`) })],
-          },
-        ),
-      )
-    }
-
-    this.contentEl.append(topbar, body, tabbar)
-    this.activatePage(this.current)
-    if (!this.announced) {
-      this.announced = true
-      void this.checkAnnouncement()
-    }
+    this.contentEl.append(this.topbarEl, this.scrollEl)
+    this.renderTopbar()
+    this.mountCurrentPage()
   }
 
   override async onClose(): Promise<void> {
-    this.handle?.destroy()
-    this.handle = null
-    this.updateBar?.destroy()
-    this.updateBar = null
-    this.navButtons.clear()
+    this.destroyPage()
+    this.topbarEl = null
+    this.scrollEl = null
+    this.pageHostEl = null
   }
 
-  /** 切到壳内某页（页面批次通过 ctx.go 复用）。 */
-  go(page: PageId): void {
-    this.activatePage(page)
+  private isMobileDevice(): boolean {
+    return this.host.isMobile
   }
 
-  private buildOverflow(): HTMLElement {
-    const items: ReadonlyArray<{ label: string; onPick: () => void }> = [
-      { label: t('nav.about'), onPick: () => this.go('about') },
-      { label: t('about.changelog'), onPick: () => this.openChangelog() },
-      { label: t('about.support'), onPick: () => this.openSupport() },
-    ]
-    this.overflowMenu = h('div', {
-      cls: 'bz-sync-overflow',
-      children: items.map((item) =>
-        h('div', {
-          cls: 'bz-sync-overflow-item',
-          attr: { role: 'menuitem' },
-          events: {
-            click: () => {
-              item.onPick()
-              this.closeOverflow()
-            },
-          },
-          text: item.label,
-        }),
-      ),
-    })
-    const menuButton = iconButton('ellipsis', {
-      label: t('action.more'),
-      onClick: () => this.toggleOverflow(),
-    })
-    return h('div', { cls: 'bz-sync-overflow-wrap', children: [menuButton, this.overflowMenu] })
-  }
-
-  private toggleOverflow(): void {
-    if (this.overflowMenu?.classList.contains('is-open')) this.closeOverflow()
-    else this.overflowMenu?.classList.add('is-open')
-  }
-
-  private closeOverflow(): void {
-    this.overflowMenu?.classList.remove('is-open')
+  private legacyPageId(route: ShellRoute): PageId {
+    switch (route.page) {
+      case 'overview':
+        return 'overview'
+      case 'devices':
+        return 'devices'
+      case 'conflicts':
+        return 'conflicts'
+      case 'records':
+        return this.recordsSub
+      case 'settings':
+        return 'settings'
+    }
   }
 
   private makeCtx(): PageCtx {
     return {
       host: this.host,
       app: this.app,
-      t,
-      openModal: (modal: Modal) => modal.open(),
-      go: (page: PageId) => this.go(page),
+      t: uiT,
+      openModal: (modal) => modal.open(),
+      go: (page) => this.go(page),
+      goRecords: (sub) => this.goRecords(sub),
+      openSettingsGroup: (id) => this.openSettingsGroup(id),
     }
   }
 
-  private activatePage(page: PageId): void {
+  /** 旧 PageId 入口兼容映射。 */
+  go(page: PageId): void {
+    this.openTarget(page)
+  }
+
+  goRecords(sub: RecordsSub): void {
+    this.recordsSub = sub
+    this.openTarget('records')
+  }
+
+  openSettingsGroup(groupId: string): void {
+    this.applyTarget('settings', groupId)
+  }
+
+  openSettingsView(groupId?: string): void {
+    this.applyTarget('settings', groupId)
+  }
+
+  refreshCurrent(): void {
+    if (!this.topbarEl || !this.pageHostEl) return
+    this.renderTopbar()
+    this.mountCurrentPage()
+  }
+
+  /** 统一外部 / API 目标入口：支持 overview/devices/conflicts/records/versions/trash/ledger/settings/license 等。 */
+  openTarget(target?: string, group?: string): void {
+    this.applyTarget(target ?? 'overview', group)
+  }
+
+  private applyTarget(input: string, group?: string, fromState = false): void {
+    const resolved = resolveCenterTarget(input)
+    const nextPage = resolved.page
+    if (nextPage === 'records') {
+      if (resolved.recordsSub) this.recordsSub = resolved.recordsSub
+      else if (input === 'records') {
+        // 保持当前子 tab
+      } else {
+        this.recordsSub = recordsSubOrDefault(input)
+      }
+    }
+
+    if (nextPage === 'settings') {
+      const g = group ?? resolved.openGroup
+      if (g && !this.openGroups.includes(g)) this.openGroups = [...this.openGroups, g]
+    } else {
+      this.lastMainPage = navKeyForRoute({ page: nextPage }) ?? this.lastMainPage
+    }
+
+    this.route = { page: nextPage }
+    this.page = this.legacyPageId(this.route)
+    if (!fromState || this.topbarEl) {
+      this.renderTopbar()
+      this.mountCurrentPage()
+    }
+  }
+
+  private destroyPage(): void {
     this.handle?.destroy()
     this.handle = null
-    this.current = page
-    this.pageRoot.replaceChildren()
-
-    const mount = PAGE_REGISTRY[page]
-    this.handle = mount(this.makeCtx(), this.pageRoot)
-    this.updateBar?.refresh()
-
-    for (const [id, button] of this.navButtons) {
-      button.classList.toggle('is-on', id === page)
-    }
   }
 
-  private refresh(): void {
-    void this.host.syncAll()
+  private runTopSync(): void {
+    if (this.syncingTop) return
+    this.syncingTop = true
+    this.renderTopbar()
+    void Promise.resolve(this.host.syncAll())
+      .catch(() => undefined)
+      .finally(() => {
+        this.syncingTop = false
+        if (this.topbarEl) this.renderTopbar()
+        this.handle?.refresh?.()
+      })
   }
 
-  /** 更新日志弹窗（顶栏 / 溢出菜单共用）。 */
-  private openChangelog(): void {
-    openChangelogModal(this.makeCtx(), { onReloaded: () => this.updateBar?.refresh() })
-  }
+  private renderTopbar(): void {
+    if (!this.topbarEl) return
+    const nav = navKeyForRoute(this.route)
+    const conflictsCount = this.host.engine.listConflicts().length
 
-  /** 支持作者弹窗（顶栏 / 溢出菜单共用）。 */
-  private openSupport(): void {
-    new SupportModal(this.app, { host: this.host, t }).open()
-  }
+    const items: Array<{ id: NavKey; label: string; count?: number }> = [
+      { id: 'overview', label: uiT('nav.sync') },
+      { id: 'devices', label: uiT('nav.devices') },
+      { id: 'conflicts', label: uiT('nav.conflicts'), count: conflictsCount },
+      { id: 'records', label: uiT('nav.records') },
+    ]
 
-  /** 打开同步中心时查一次公告：过滤 / 选文 / 已读判定，通过后开窗并记已读。 */
-  private async checkAnnouncement(): Promise<void> {
-    const parsed = this.host.announcement()
-    if (!parsed) return
-    const resolved = resolveAnnouncement(parsed, {
-      now: new Date(),
-      plugin: 'bz-sync',
-      tier: this.host.getAnnouncementTier(),
-      locale: navigator.language || '',
+    const seg = h('div', {
+      cls: 'bz-sync-vseg',
+      attr: { 'data-role': 'main-nav' },
+      children: items.map((it) =>
+        h('button', {
+          cls: ['bz-sync-vseg-item', nav === it.id ? 'is-active' : ''].filter(Boolean),
+          attr: { type: 'button', 'data-nav': it.id },
+          events: { click: () => this.openTarget(it.id) },
+          children: [
+            h('span', { text: it.label }),
+            ...(it.count && it.count > 0 ? [h('span', { cls: 'bz-sync-vseg-count', text: String(it.count) })] : []),
+          ],
+        }),
+      ),
     })
-    if (!resolved) return
-    const adapter = this.app.vault.adapter as SeenAdapter
-    // once 公告：判已读 + 记已读；非 once 每次都查、不落已读记录。
-    const ids = parsed.once ? await readSeenIdsFromAdapter(adapter) : []
-    if (parsed.once && isAnnouncementSeen(ids, resolved.id, this.host.announcementSeenId())) return
-    if (parsed.once) {
-      await markAnnouncementSeen(adapter, ids, resolved.id)
-      this.host.recordAnnouncementSeen(resolved.id)
+
+    const syncBtn = this.isMobileDevice()
+      ? h('button', {
+          cls: 'bz-sync-viconbtn bz-sync-top-sync-m',
+          attr: { type: 'button', 'data-action': 'top-sync' },
+          events: { click: () => this.runTopSync() },
+          children: [iconEl('refresh-cw'), h('span', { cls: 'bz-sync-sr-only', text: uiT('action.syncNow') })],
+        })
+      : h('button', {
+          cls: ['bz-sync-vbtn', 'bz-sync-vbtn-pri', 'bz-sync-vbtn-sm', 'bz-sync-top-sync-d'].filter(Boolean),
+          attr: { type: 'button', 'data-action': 'top-sync' },
+          events: { click: () => this.runTopSync() },
+          children: [iconEl('refresh-cw'), h('span', { text: uiT('action.syncNow') })],
+        })
+
+    const gearBtn = h('button', {
+      cls: ['bz-sync-viconbtn', this.route.page === 'settings' ? 'is-on' : ''].filter(Boolean),
+      attr: { type: 'button', 'data-action': 'open-settings-gear' },
+      events: {
+        click: () => {
+          if (this.route.page === 'settings') {
+            this.openTarget(this.lastMainPage)
+          } else {
+            this.applyTarget('settings')
+          }
+        },
+      },
+      children: [iconEl('settings'), h('span', { cls: 'bz-sync-sr-only', text: uiT('ui2.navSettings') })],
+    })
+
+    this.topbarEl.replaceChildren(
+      h('div', {
+        cls: 'bz-sync-vtopbar-inner',
+        children: [seg, h('div', { cls: 'bz-sync-vtop-actions', children: [syncBtn, gearBtn] })],
+      }),
+    )
+  }
+
+  private mountCurrentPage(): void {
+    if (!this.pageHostEl) return
+    this.destroyPage()
+    const ctx = this.makeCtx()
+    const hostEl = this.pageHostEl
+    hostEl.replaceChildren()
+    switch (this.route.page) {
+      case 'overview':
+        this.handle = mountOverviewPage(ctx, hostEl)
+        break
+      case 'devices':
+        this.handle = mountDevicesPage(ctx, hostEl)
+        break
+      case 'conflicts':
+        this.handle = mountConflictsPage(ctx, hostEl)
+        break
+      case 'records':
+        this.handle = mountRecordsPage(ctx, hostEl, {
+          sub: this.recordsSub,
+          onSubChange: (sub) => {
+            this.recordsSub = sub
+            this.page = sub
+          },
+        })
+        break
+      case 'settings':
+        this.handle = mountSettingsPage(ctx, hostEl, {
+          isMobile: this.isMobileDevice(),
+          openGroups: this.openGroups,
+          onOpenGroupsChange: (ids) => {
+            this.openGroups = ids
+          },
+        })
+        break
     }
-    openAnnouncementModal(this.makeCtx(), parsed, resolved)
   }
 }
-
-/** 供 main.ts 引用的类型再导出。 */
-export type { PageCtx, PageHandle, PageId, PageMount } from './contract'

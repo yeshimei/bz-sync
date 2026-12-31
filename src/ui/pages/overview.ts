@@ -1,53 +1,43 @@
 /* ============================================================
- * 总览页（壳第 1 页）
+ * 「同步」首页（src/ui/pages/overview.ts）
  *
- * 五态：空闲 / 同步中 / 已暂停 / 离线 / 有冲突。
- * 状态、设备数、冲突数、最近记录全部读 host / engine 真实字段，
- * 不写死样例数据。暂停 / 继续 / 实时进度等宿主尚未暴露的能力走
- * 可选扩展点（HostExtras），主线程接线后自动生效，未接线时按兜底
- * 行为渲染，不报错。
+ * 1:1 对应冻结原型 pageSync：
+ * - 状态 Hero（状态点 + 标题 + 进度条 + 副文案 + 立即同步/暂停/继续）；
+ * - 4 格紧凑统计条（在线设备 / 待处理冲突 / 远端通道 / 历史版本）；
+ * - 存储与远端卡（真实 storages + Hub 行 + 管理按钮，空时紧凑空态）；
+ * - 设备卡（前 3 台真实已配对设备，点行去设备页）；
+ * - 最近动态卡（真实 ledgerTail）+ 底部配置隐私说明。
  * ============================================================ */
 
-import {
-  button,
-  card,
-  cardHeader,
-  dot,
-  empty,
-  errorBox,
-  h,
-  iconEl,
-  inkButton,
-  row,
-  stack,
-  stat,
-  statGrid,
-  skeletonLines,
-} from '../kit'
+import { h } from '../kit'
+import type { LedgerEntry, PeerConfig } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
-import type { SyncHost } from '../host'
-import { peerConnectionState } from '../../core/diagnosis'
-import type { ConflictRecord, LedgerEntry } from '../../core/types'
 import { formatBytes, formatDateTime, formatRelative } from '../common'
-import { StorageSpaceModal } from '../modals/storage'
-import { storageEndpointLabel, storageErrorText } from '../storage-ui'
-import { hubErrorI18nKey } from '../../platform/hub-client'
+import { RELEASE_URL } from '../../data/links'
+import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
+import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
+import { openChangelogModal } from '../modals/changelog'
 
-type OverviewState = 'idle' | 'syncing' | 'paused' | 'offline' | 'conflict'
+export type OverviewStateKind = 'syncing' | 'paused' | 'offline' | 'idle'
 
-/** 宿主待补的可选扩展点；缺省时页面走兜底行为。 */
-interface HostExtras {
-  /** 当前是否处于手动暂停态 */
-  isPaused?: () => boolean
-  /** 暂停当前同步 */
-  pause?: () => void
-  /** 继续（恢复）同步 */
-  resume?: () => void
-  /** 实时进度 done/total；无进度源时返回 null */
-  progress?: () => { done: number; total: number } | null
+export function progressWidthClass(pct: number): string {
+  const n = Math.max(0, Math.min(100, Math.round(pct)))
+  if (n <= 4) return 'bz-sync-pw-0'
+  if (n <= 25) return 'bz-sync-pw-25'
+  if (n <= 50) return 'bz-sync-pw-50'
+  if (n <= 65) return 'bz-sync-pw-62'
+  if (n <= 85) return 'bz-sync-pw-75'
+  return 'bz-sync-pw-100'
 }
 
-const LEDGER_ACTION_KEY: Record<LedgerEntry['action'], string> = {
+export function isPeerOnline(p: PeerConfig, now: number = Date.now()): boolean {
+  if (p.lastSuccessAt && (!p.lastFailure || p.lastSuccessAt > p.lastFailure.at)) {
+    return now - p.lastSuccessAt < 10 * 60_000
+  }
+  return Boolean(p.lastSeenAt && now - p.lastSeenAt < 10 * 60_000)
+}
+
+const LEDGER_LABEL: Record<string, string> = {
   'sync-start': 'ledger.syncStart',
   'sync-end': 'ledger.syncEnd',
   pull: 'ledger.pull',
@@ -62,324 +52,251 @@ const LEDGER_ACTION_KEY: Record<LedgerEntry['action'], string> = {
   'server-start': 'log.action.server-start',
 }
 
-const CONFLICT_REASON_KEY: Record<ConflictRecord['reason'], string> = {
-  'both-modified': 'conflicts.reason.both',
-  'delete-modify': 'conflicts.reason.delete',
-  'add-add': 'conflicts.reason.add',
-  'field-conflict': 'conflicts.reason.field',
-}
-
-const RECENT_LIMIT = 6
-const CONFLICT_PREVIEW_LIMIT = 3
-
-function resolveState(
-  syncing: boolean,
-  conflictCount: number,
-  peerCount: number,
-  onlineCount: number,
-  paused: boolean,
-): OverviewState {
-  if (conflictCount > 0) return 'conflict'
-  if (syncing) return 'syncing'
-  if (paused) return 'paused'
-  if (peerCount > 0 && onlineCount === 0) return 'offline'
-  return 'idle'
-}
-
 export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
-  const host = ctx.host
-  const t = ctx.t
-  const extras = host as unknown as HostExtras
+  const { host, t } = ctx
+  let alive = true
+  let syncingLocal = false
+  let entries: LedgerEntry[] = []
+  let ledgerLoaded = false
 
-  let disposed = false
-  let recentStack: HTMLElement | null = null
+  const openStorage = (cfgId?: string): void => {
+    const s = host.settings
+    const cfg = cfgId ? (s.storages ?? []).find((item) => item.id === cfgId) ?? null : null
+    new StorageEditModal(host, cfg, () => render(), cfg ? undefined : 'webdav').open()
+  }
 
-  function render(): void {
-    if (disposed) return
-    root.replaceChildren()
+  const loadLedger = (): void => {
+    host.engine
+      .ledgerTail(5)
+      .then((list) => {
+        if (!alive) return
+        entries = list.slice().reverse().slice(0, 4)
+        ledgerLoaded = true
+        render()
+      })
+      .catch(() => {
+        ledgerLoaded = true
+      })
+  }
 
-    const status = host.engine.status()
-    const openConflicts = host.engine.listConflicts().filter((item) => item.status === 'open')
-    const conflictCount = openConflicts.length
-    const peers = status.peers
-    const onlineCount = peers.filter((peer) => {
-      const connection = peerConnectionState(peer.peer, peer.syncing)
-      return connection === 'ok' || connection === 'syncing'
-    }).length
+  const render = (): void => {
+    if (!alive) return
+    const s = host.settings
+    const eng = host.engine.status()
+    const conflicts = host.engine.listConflicts().length
+    const hub = host.hubStatus?.()
     const usage = host.versionUsage()
-    const state = resolveState(
-      status.syncing,
-      conflictCount,
-      peers.length,
-      onlineCount,
-      extras.isPaused?.() ?? false,
-    )
+    const paused = host.isPaused?.() ?? false
+    const prog = host.progress?.()
+    const onlineNet = typeof navigator === 'undefined' || navigator.onLine !== false
 
-    root.append(renderStatusCard(state, status, openConflicts))
+    const kind: OverviewStateKind = syncingLocal || prog || (eng.syncing && !paused) ? 'syncing' : paused ? 'paused' : !onlineNet ? 'offline' : 'idle'
+    const titleText =
+      kind === 'syncing' ? t('ui2.syncing') : kind === 'paused' ? t('ui2.paused') : kind === 'offline' ? t('ui2.offline') : t('ui2.allSync')
 
-    if (state === 'conflict') {
-      root.append(renderConflictCard(openConflicts))
-    }
+    const peers = s.peers ?? []
+    const onlinePeers = peers.filter((p) => isPeerOnline(p)).length
+    const onlineDevices = 1 + onlinePeers
 
-    root.append(
-      statGrid([
-        stat({
-          label: t('overview.devices'),
-          value: String(peers.length),
-          sub: peers.length === 0 ? t('devices.empty') : `${onlineCount} ${t('devices.online')}`,
-        }),
-        stat({
-          label: t('overview.conflicts'),
-          value: String(conflictCount),
-          sub: conflictCount > 0 ? t('state.conflict') : '',
-        }),
-        stat({
-          label: t('overview.storage'),
-          value: formatBytes(usage.bytes),
-          sub: usage.count > 0 ? String(usage.count) : '',
-        }),
-      ]),
-    )
+    const subText =
+      kind === 'syncing'
+        ? t('ui2.syncBusySub')
+        : kind === 'paused'
+          ? t('ui2.syncPausedSub')
+          : kind === 'offline'
+            ? t('ui2.offlineHeroSub')
+            : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlineDevices })
 
-    const storages = status.storages ?? []
-    if (storages.length > 0) root.append(renderStoragesCard(storages))
-    if (host.settings.hub?.token) root.append(renderHubCard())
+    const pct = prog && prog.total > 0 ? Math.round((prog.done / Math.max(1, prog.total)) * 100) : kind === 'idle' ? 100 : 62
 
-    recentStack = h('div', { cls: 'bz-sync-stack' })
-    root.append(card({ children: [cardHeader(t('overview.lastRecord')), recentStack] }))
-    void loadRecent()
-  }
-
-
-
-  function renderHubCard(): HTMLElement {
-    const hs = host.hubStatus?.()
-    return card({
-      children: [
-        cardHeader(t('hub.cardTitle'), [
-          inkButton({
-            label: t('hub.action.open'),
-            onClick: () => host.openHubModal?.(),
-          }),
-        ]),
-        row({
-          title: hs?.vaultId || t('hub.device.name'),
-          meta: [
-            hs?.hubUrl ?? '',
-            hs?.lastSyncAt ? lastSyncText(hs.lastSyncAt) : t('storage.neverSynced'),
-            hs?.lastError ? t(hubErrorI18nKey(hs.lastError), { code: hs.lastError }) : '',
-          ].filter(Boolean).join(' · '),
-          actions: [
-            button('plain', {
-              label: hs?.syncing ? t('hub.action.syncing') : t('hub.action.sync'),
-              onClick: () => void host.syncHubNow?.().then(() => render()),
-            }),
-          ],
-        }),
-      ],
-    })
-  }
-
-  function renderStoragesCard(storages: NonNullable<ReturnType<SyncHost['engine']['status']>['storages']>): HTMLElement {
-    return card({
-      children: [
-        cardHeader(t('storage.heading'), [
-          inkButton({
-            label: t('storage.space'),
-            onClick: () => {
-              const first = storages[0]?.storage.id
-              if (!first) return
-              new StorageSpaceModal(host, first, () => render()).open()
-            },
-          }),
-        ]),
-        stack(
-          storages.map((item) =>
-            row({
-              title: item.storage.name || item.storage.endpoint,
-              meta: [
-                storageEndpointLabel(item.storage),
-                item.syncing ? t('storage.syncing') : lastSyncText(item.lastSyncAt),
-                item.devices.length > 0 ? t('storage.devices', { n: item.devices.length }) : '',
-                item.lastError ? storageErrorText(t, item.lastError) : '',
-              ].filter(Boolean).join(' · '),
-              actions: [
-                button('plain', {
-                  label: t('storage.sync'),
-                  onClick: () => void host.syncStorage?.(item.storage.id).then(() => render()),
-                }),
-              ],
-            }),
-          ),
-        ),
-      ],
-    })
-  }
-
-  function renderStatusCard(
-    state: OverviewState,
-    status: ReturnType<SyncHost['engine']['status']>,
-    conflicts: ConflictRecord[],
-  ): HTMLElement {
-    let leading: HTMLElement
-    const main = h('div', { cls: 'bz-sync-row-main' })
-    const title = h('div', { cls: 'bz-sync-card-title' })
-    const meta = h('div', { cls: 'bz-sync-row-meta' })
-    main.append(title, meta)
-    const actions = h('div', { cls: 'bz-sync-status-actions' })
-    const children: HTMLElement[] = []
-
-    switch (state) {
-      case 'idle': {
-        leading = dot('ok')
-        title.textContent = t('overview.idleTitle')
-        meta.textContent = lastSyncText(status.lastSyncAt)
-        actions.append(
-          button('primary', {
-            icon: 'refresh-cw',
-            label: t('action.syncNow'),
-            onClick: () => void host.syncAll(),
-          }),
-        )
-        break
-      }
-      case 'syncing': {
-        leading = h('span', { cls: ['bz-sync-dot', 'bz-sync-dot-active'] })
-        title.textContent = t('overview.syncingTitle')
-        const activePeer = status.peers.find((peer) => peer.syncing)
-        meta.textContent = activePeer ? activePeer.peer.name : t('state.syncing')
-        actions.append(
-          inkButton({
-            icon: 'pause',
-            label: t('action.pause'),
-            onClick: () => extras.pause?.(),
-          }),
-        )
-        const progress = extras.progress?.() ?? null
-        if (progress && progress.total > 0) {
-          const pct = Math.min(100, Math.round((progress.done / progress.total) * 100))
-          const bar = h('div', {
-            cls: 'bz-sync-overview-progress',
-            attr: { style: `--bzs-sync-progress:${pct}%` },
-            children: [h('i')],
-          })
-          const sub = h('div', {
-            cls: 'bz-sync-row-meta bz-sync-overview-progress-sub',
-            text: t('island.syncingSub', { done: progress.done, total: progress.total }),
-          })
-          children.push(bar, sub)
-        }
-        break
-      }
-      case 'paused': {
-        leading = dot('warn')
-        title.textContent = t('overview.pausedTitle')
-        meta.textContent = lastSyncText(status.lastSyncAt)
-        actions.append(
-          button('primary', {
-            label: t('action.syncNow'),
-            onClick: () => {
-              if (extras.resume) extras.resume()
-              else void host.syncAll()
-            },
-          }),
-        )
-        break
-      }
-      case 'offline': {
-        leading = iconEl('cloud-off', 'bz-sync-status-icon')
-        title.textContent = t('overview.offlineTitle')
-        meta.textContent = lastSyncText(status.lastSyncAt)
-        break
-      }
-      case 'conflict': {
-        leading = dot('warn')
-        title.textContent = t('overview.conflictTitle', { n: conflicts.length })
-        actions.append(
-          inkButton({
-            label: t('action.open'),
-            onClick: () => host.openConflicts(),
-          }),
-        )
-        break
-      }
-    }
-
-    return h('div', {
-      cls: ['bz-sync-card', 'bz-sync-status-card', state === 'conflict' ? 'bz-sync-status-card-warn' : false],
-      children: [leading, main, actions, ...children],
-    })
-  }
-
-  function renderConflictCard(conflicts: ConflictRecord[]): HTMLElement {
-    const rows = conflicts.slice(0, CONFLICT_PREVIEW_LIMIT).map((conflict) =>
-      row({
-        title: conflict.label || conflict.path,
-        meta: conflictMeta(conflict),
-        actions: [
-          button('plain', {
-            label: t('action.resolve'),
-            onClick: () => host.openResolver(conflict),
-          }),
+    const heroNodes: Array<HTMLElement | null> = [
+      h('div', {
+        cls: 'bz-sync-vhero-top',
+        children: [
+          h('span', { cls: `bz-sync-vdot bz-sync-vdot-${kind === 'syncing' ? 'accent' : kind === 'offline' ? 'muted' : kind === 'paused' ? 'warn' : 'ok'}` }),
+          h('div', { cls: 'bz-sync-vhero-title', text: titleText }),
+          ...(prog ? [h('span', { cls: 'bz-sync-vhero-side', text: `${pct}%` })] : []),
         ],
       }),
-    )
-    return card({ children: [stack(rows)] })
-  }
+      kind === 'syncing' ? h('div', { cls: 'bz-sync-vprogress-track', children: [h('div', { cls: `bz-sync-vprogress ${progressWidthClass(pct)}` })] }) : null,
+        h('div', { cls: 'bz-sync-vhero-sub', text: subText }),
+        h('div', {
+          cls: 'bz-sync-vhero-actions',
+          children: [
+            vBtn(t('action.syncNow'), {
+              kind: 'pri',
+              icon: 'refresh-cw',
+              grow: true,
+              onClick: () => {
+                syncingLocal = true
+                render()
+                void Promise.resolve(host.syncAll())
+                  .catch(() => undefined)
+                  .finally(() => {
+                    syncingLocal = false
+                    if (alive) render()
+                  })
+              },
+            }),
+            kind === 'paused'
+              ? vBtn(t('ui2.resumeSync'), {
+                  kind: 'ghost',
+                  icon: 'play',
+                  onClick: () => {
+                    host.resume?.()
+                    render()
+                  },
+                })
+              : vBtn(t('ui2.pauseSync'), {
+                  kind: 'ghost',
+                  icon: 'pause',
+                  onClick: () => {
+                    host.pause?.()
+                    render()
+                  },
+                }),
+          ],
+        }),
+    ].filter((el): el is NonNullable<typeof el> => el !== null)
+    const hero = h('div', { cls: 'bz-sync-vhero', children: heroNodes })
 
-  function conflictMeta(conflict: ConflictRecord): string {
-    const reason = t(CONFLICT_REASON_KEY[conflict.reason])
-    const from = t('conflicts.from', { name: conflict.peerName })
-    return `${reason} · ${from} · ${formatRelative(conflict.createdAt, t)}`
-  }
+    const stats = h('div', {
+      cls: 'bz-sync-vstats4',
+      children: [
+        { value: String(onlineDevices), label: t('ui2.statOnline') },
+        { value: String(conflicts), label: t('ui2.statConflicts') },
+        { value: String((s.storages?.length ?? 0) + (hub?.configured ? 1 : 0)), label: t('ui2.statRemotes') },
+        { value: usage.count.toLocaleString(), label: t('ui2.statVersions') },
+      ].map((it) =>
+        h('div', {
+          cls: 'bz-sync-vstat',
+          children: [h('div', { cls: 'bz-sync-vstat-num', text: it.value }), h('div', { cls: 'bz-sync-vstat-label', text: it.label })],
+        }),
+      ),
+    })
 
-  function renderRecentRow(entry: LedgerEntry): HTMLElement {
-    const label = t(LEDGER_ACTION_KEY[entry.action] ?? 'log.action.error')
-    const parts = [formatDateTime(entry.at)]
-    if (entry.peerName) parts.push(entry.peerName)
-    if (entry.bytes && entry.bytes > 0) parts.push(formatBytes(entry.bytes))
-    return row({ title: label, meta: parts.join(' · ') })
-  }
-
-  async function loadRecent(): Promise<void> {
-    if (disposed || !recentStack) return
-    recentStack.replaceChildren(skeletonLines(4))
-    try {
-      const entries = await host.engine.ledgerTail(RECENT_LIMIT)
-      if (disposed) return
-      if (!recentStack) return
-      if (entries.length === 0) {
-        recentStack.replaceChildren(empty({ icon: 'scroll-text', title: t('ledger.empty') }))
-        return
-      }
-      recentStack.replaceChildren(...entries.map(renderRecentRow))
-    } catch {
-      if (disposed) return
-      recentStack?.replaceChildren(
-        errorBox({
-          message: t('overview.loadError'),
-          retryLabel: t('action.retry'),
-          onRetry: () => void loadRecent(),
+    const remoteRows: HTMLElement[] = []
+    const storages = s.storages ?? []
+    for (const st of storages) {
+      const stStatus = eng.storages?.find((x) => x.storage.id === st.id)
+      remoteRows.push(
+        vListRow({
+          icon: st.kind === 's3' ? 'hard-drive' : 'cloud',
+          title: st.name || st.endpoint,
+          meta: `${st.kind === 's3' ? 'S3' : 'WebDAV'} · ${st.endpoint}`,
+          badge: stStatus?.lastError ? t('devices.offline') : t('ui2.healthy'),
+          tone: stStatus?.lastError ? 'warn' : 'ok',
+          onClick: () => openStorage(st.id),
         }),
       )
     }
-  }
+    if (hub?.configured || hub?.hubUrl) {
+      remoteRows.push(
+        vListRow({
+          icon: 'server',
+          title: hub.hubUrl || t('gsum.hubTitle'),
+          meta: hub.lastSyncAt ? t('ui2.lastSeenAt', { time: formatDateTime(hub.lastSyncAt) }) : t('ui2.hubRelaySub'),
+          badge: hub.lastError ? t('devices.offline') : t('ui2.online'),
+          tone: hub.lastError ? 'warn' : 'accent',
+          onClick: () => host.openHubModal?.(),
+        }),
+      )
+    }
+    if (!remoteRows.length) {
+      remoteRows.push(
+        h('div', {
+          cls: 'bz-sync-vempty-click',
+          events: { click: () => openStorage() },
+          children: [vEmptyCompact('cloud', t('ui2.noRemotes'), t('ui2.noRemotesSub'))],
+        }),
+      )
+    }
+    const footBtns: HTMLButtonElement[] = [
+      vBtn(t('gsum.addStorage'), { kind: 'plain', sm: true, icon: 'plus', onClick: () => openStorage() }),
+    ]
+    if (storages[0]) {
+      const firstId = storages[0].id
+      footBtns.push(
+        vBtn(t('gsum.spacePair'), {
+          kind: 'plain',
+          sm: true,
+          icon: 'key-round',
+          onClick: () => new StorageSpaceModal(host, firstId, () => render()).open(),
+        }),
+      )
+    }
+    remoteRows.push(h('div', { cls: 'bz-sync-vcard-footbtns', children: footBtns }))
 
-  function lastSyncText(ts: number | undefined): string {
-    if (!ts) return t('state.never')
-    return t('state.lastSync', { t: formatDateTime(ts) })
+    const peerRows: HTMLElement[] = peers.length
+      ? peers.slice(0, 3).map((p) => {
+          const online = isPeerOnline(p)
+          return vListRow({
+            icon: p.platform === 'mobile' ? 'smartphone' : 'monitor',
+            iconMuted: !online,
+            title: p.name,
+            meta: `${p.address} · ${p.lastSuccessAt ? formatRelative(p.lastSuccessAt, t) : t('ui2.neverSync')}`,
+            badge: online ? t('ui2.online') : t('devices.offline'),
+            tone: online ? 'ok' : 'base',
+            onClick: () => ctx.go('devices'),
+          })
+        })
+      : [vEmptyCompact('smartphone', t('ui2.noDevices'), t('ui2.noDevicesSub'))]
+
+    const recentRows: HTMLElement[] = !ledgerLoaded
+      ? [vEmptyCompact('clock', t('ui2.recentActivity'), t('ui2.loadingSub'))]
+      : entries.length
+        ? entries.map((entry) => {
+            const lk = LEDGER_LABEL[entry.action]
+            const baseLabel = lk ? t(lk) : entry.action
+            const title = entry.peerName ? `${baseLabel} · ${entry.peerName}` : baseLabel
+            const metaParts = [formatDateTime(entry.at)]
+            if (entry.bytes) metaParts.push(formatBytes(entry.bytes))
+            if (entry.path) metaParts.push(entry.path)
+            return vListRow({
+              icon: entry.action === 'error' ? 'alert-triangle' : entry.action === 'conflict' ? 'git-merge' : 'file-text',
+              iconTone: entry.action === 'error' ? 'warn' : 'accent',
+              title,
+              meta: metaParts.join(' · '),
+              chev: false,
+            })
+          })
+        : [vEmptyCompact('clock', t('ui2.emptyLedgerTitle'), t('ui2.emptyLedgerSub'))]
+
+    const nodes: HTMLElement[] = []
+    const update = host.updateState?.()
+    if (update?.hasUpdate) {
+      nodes.push(
+        vBanner({
+          tone: 'ok',
+          icon: 'download',
+          title: t('ui2.updateHintReady', { ver: update.latest || '' }),
+          sub: t('ui2.newVersionMeta', { ver: update.latest || '' }),
+          right: vBtnRow([
+            vBtn(t('ui2.detailsBtn'), { kind: 'plain', sm: true, onClick: () => openChangelogModal(ctx) }),
+            vBtn(t('update.goDownload'), { kind: 'pri', sm: true, onClick: () => host.openLink(RELEASE_URL) }),
+          ]),
+        }),
+      )
+    }
+    nodes.push(
+      hero,
+      stats,
+      vCard(t('gsum.storageTitle'), remoteRows, vBtn(t('ui2.manage'), { kind: 'plain', sm: true, onClick: () => (ctx.openSettingsGroup ? ctx.openSettingsGroup('storageGrp') : ctx.go('settings')) })),
+      vCard(t('ui2.pairedDevices', { n: peers.length }), peerRows, vBtn(t('ui2.all'), { kind: 'plain', sm: true, onClick: () => ctx.go('devices') })),
+      vCard(t('ui2.recentActivity'), recentRows, vBtn(t('ui2.all'), { kind: 'plain', sm: true, onClick: () => (ctx.goRecords ? ctx.goRecords('ledger') : ctx.go('ledger')) })),
+      vNote(t('ui2.localOnlyNote')),
+    )
+
+    root.replaceChildren(h('div', { cls: 'bz-sync-vpage bz-sync-v2', children: nodes }))
   }
 
   render()
+  loadLedger()
 
   return {
     destroy(): void {
-      disposed = true
-      recentStack = null
-      root.replaceChildren()
+      alive = false
     },
-    refresh(): void {
-      render()
-    },
+    refresh: render,
   }
 }

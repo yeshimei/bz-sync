@@ -65,7 +65,7 @@ export interface SyncApi {
   pause(): Promise<ApiResult<null>>
   resume(): Promise<ApiResult<null>>
 
-  openCenter(): Promise<ApiResult<null>>
+  openCenter(page?: string): Promise<ApiResult<null>>
   openSettings(): Promise<ApiResult<null>>
   openConflicts(): Promise<ApiResult<null>>
   openVersions(path?: string): Promise<ApiResult<null>>
@@ -164,9 +164,9 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
         return null
       }),
 
-    openCenter: (): Promise<ApiResult<null>> =>
+    openCenter: (page?: string): Promise<ApiResult<null>> =>
       wrap(async () => {
-        await host.openCenter()
+        await host.openCenter(page)
         return null
       }),
 
@@ -276,6 +276,9 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
           break
         case 'openVersions':
           args = Array.isArray(p.args) ? p.args : [p.path]
+          break
+        case 'openCenter':
+          args = Array.isArray(p.args) ? p.args : typeof p.page === 'string' ? [p.page] : []
           break
         case 'openLink':
           args = Array.isArray(p.args) ? p.args : [p.kind]
