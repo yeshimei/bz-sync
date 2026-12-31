@@ -578,6 +578,8 @@ export const en: Record<string, string> = {
   "ui2.uiLangAuto": "Follow Obsidian",
   "ui2.notifyConflictTitle": "Notify on conflicts",
   "ui2.notifyConflictSub": "Send a desktop notification when conflicts appear",
+  "ui2.announcementRow": "Announcement",
+  "ui2.announcementSub": "Release and event notices",
   "ui2.updateBannerRow": "Update reminder",
   "ui2.updateBannerHas": "Update banner currently shown",
   "ui2.updateBannerNone": "Hidden unless a newer release exists",

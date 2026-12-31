@@ -579,6 +579,8 @@ export const zh: Record<string, string> = {
   "ui2.uiLangAuto": "跟随 Obsidian",
   "ui2.notifyConflictTitle": "冲突时系统通知",
   "ui2.notifyConflictSub": "产生待处理冲突时发送桌面通知",
+  "ui2.announcementRow": "插件公告",
+  "ui2.announcementSub": "版本发布与活动通知",
   "ui2.updateBannerRow": "更新提醒条",
   "ui2.updateBannerHas": "当前有新版本提示可见",
   "ui2.updateBannerNone": "仅在有新版本时显示，平时隐藏",

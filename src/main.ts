@@ -74,6 +74,7 @@ import { BzSyncShellView, VIEW_TYPE as SHELL_VIEW_TYPE } from './ui/shell-view'
 import { ConflictResolveModal } from './ui/modals/conflict-resolve'
 import { PatronsModal } from './ui/modals/patrons'
 import { openChangelogModal } from './ui/modals/changelog'
+import { openAnnouncementModal } from './ui/modals/announcement'
 import type { SyncHost } from './ui/host'
 import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
 import { StorageSpaceModal } from './ui/modals/storage'
@@ -1151,6 +1152,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.registerCommand('pause', this.paused ? '恢复同步' : '暂停同步', () => this.setPaused(!this.paused))
     this.registerCommand('backup-now', '立即备份', () => void this.backupNow())
     this.registerCommand('check-license', '核对授权', () => void this.checkLicenseNow())
+  }
+
+  openAnnouncement(): void {
+    openAnnouncementModal(this.makeCtx())
   }
 
   openP2P(): void {
@@ -2587,6 +2592,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   // ───────────────────────────── 界面入口 ─────────────────────────────
 
   openCenter(page?: string): void {
+    if (page === 'announcement') {
+      this.openAnnouncement()
+      return
+    }
     void this.revealShell(page)
   }
 

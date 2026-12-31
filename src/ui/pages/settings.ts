@@ -29,6 +29,7 @@ import { HubModal } from '../modals/hub'
 import { SupportModal } from '../modals/support'
 import { PatronsModal } from '../modals/patrons'
 import { openChangelogModal } from '../modals/changelog'
+import { openAnnouncementModal } from '../modals/announcement'
 import { openUnlockModal } from '../modals/unlock'
 import { openBackupModal } from '../modals/backup'
 
@@ -590,6 +591,11 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           title: t('ui2.updateBannerRow'),
           meta: host.updateState?.()?.hasUpdate ? t('ui2.updateBannerHas') : t('ui2.updateBannerNone'),
           control: vBtn(t('ui2.openBtn'), { kind: 'plain', sm: true, onClick: () => openChangelogModal(ctx) }),
+        }),
+        vSetRow({
+          title: t('ui2.announcementRow'),
+          meta: t('ui2.announcementSub'),
+          control: vBtn(t('ui2.openBtn'), { kind: 'plain', sm: true, onClick: () => { openAnnouncementModal(ctx) } }),
         }),
       ]),
     )

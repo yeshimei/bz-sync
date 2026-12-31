@@ -4,6 +4,7 @@ import { zh } from '../src/i18n/zh'
 import type { TFn } from '../src/i18n'
 import type { EntitlementSnapshot } from '../src/license/entitlement'
 import type { SyncHost } from '../src/ui/host'
+import type { Announcement } from '../src/data/changelog'
 import type { PageCtx } from '../src/ui/contract'
 import { defaultSettings } from '../src/core/settings'
 import type { Settings, StorageConfig } from '../src/core/types'
@@ -179,6 +180,27 @@ describe('mountSettingsPage live settings and fold groups', () => {
     await Promise.resolve()
     expect(testSpy).toHaveBeenCalledWith('st2')
 
+    handle.destroy()
+  })
+  it('uiGrp exposes a live announcement entry that opens the announcement modal when an announcement exists', () => {
+    const ann: Announcement = {
+      id: 'ann-test-1', from: null, until: null, plugins: [], tiers: [], langs: [],
+      title: { zh: '测试公告', en: 'Test notice' }, summary: null,
+      blocks: [{ type: 'text', text: { zh: '正文', en: 'Body' } }], severity: 'info', dismissible: true, once: false, priority: 1,
+    }
+    const host = makeFakeHost({ announcement: () => ann })
+    const opened: unknown[] = []
+    const baseCtx = ctxFor(host)
+    const ctx = { ...baseCtx, openModal: (m: unknown) => opened.push(m) } as unknown as PageCtx
+    const root = document.createElement('div')
+    const handle = mountSettingsPage(ctx, root, { openGroup: 'uiGrp' })
+    const head = root.querySelector('[data-group-head="uiGrp"]') as HTMLElement | null
+    if (head && !root.querySelector('[data-group="uiGrp"]')?.classList.contains('is-open')) head.click()
+    const rows = Array.from(root.querySelectorAll('[data-group="uiGrp"] .bz-sync-vsetrow'))
+    const target = rows.find((r) => r.textContent?.includes(String(zh['ui2.announcementRow']))) as HTMLElement | undefined
+    expect(target).toBeTruthy()
+    ;(target?.querySelector('button') as HTMLButtonElement).click()
+    expect(opened.length).toBe(1)
     handle.destroy()
   })
 })
