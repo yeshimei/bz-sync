@@ -239,6 +239,38 @@ describe('QrScanModal', () => {
     expect(stopTrack).toHaveBeenCalled()
   })
 
+  it('falls back to in-page image decoding when BarcodeDetector is unavailable', async () => {
+    vi.useFakeTimers()
+    const link = makeValidLink()
+    const stopTrack = vi.fn()
+    const stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream
+    const getUserMedia = vi.fn(async () => stream)
+    const decodeImageData = vi.fn(() => link)
+    const pairFromLink = vi.fn(async () => ({ ok: true }))
+    const onPaired = vi.fn()
+    const host = makeHost({ pairFromLink })
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 }),
+    } as unknown as CanvasRenderingContext2D)
+    const m = new QrScanModal(host, { onPaired, getUserMedia, barcodeDetector: null, decodeImageData })
+    const { el } = mountBzs(m)
+    const video = el.querySelector('video')!
+    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
+    Object.defineProperty(video, 'videoWidth', { value: 640, configurable: true })
+    Object.defineProperty(video, 'videoHeight', { value: 480, configurable: true })
+    await vi.advanceTimersByTimeAsync(10)
+    await vi.advanceTimersByTimeAsync(500)
+    vi.useRealTimers()
+    await flush(10)
+
+    expect(decodeImageData).toHaveBeenCalled()
+    expect(pairFromLink).toHaveBeenCalledWith(link)
+    expect(onPaired).toHaveBeenCalledTimes(1)
+    expect(stopTrack).toHaveBeenCalled()
+    ctxSpy.mockRestore()
+  })
+
   it('shows permission denied hint when getUserMedia rejects', async () => {
     const getUserMedia = vi.fn(async () => {
       throw new Error('PermissionDeniedError')
@@ -346,6 +378,31 @@ describe('AddDeviceModal mobile code tab & bare IP probing', () => {
       openSpy.mockRestore()
       close()
     }
+  })
+
+  it('mobile nearby empty state shows LAN troubleshooting hint', async () => {
+    const host = makeHost({ server: null })
+    const ctx = { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
+    const m = new AddDeviceModal(ctx, { initialTab: 'nearby' })
+    const { el, close } = mountBzs(m)
+    await flush()
+    expect(el.textContent).toContain(uiT('addDevice.nearbyHint' as never))
+    close()
+  })
+
+  it('mobile code tab shows local-network hint after a connection error', async () => {
+    const host = makeHost({ server: null })
+    const ctx = { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
+    const m = new AddDeviceModal(ctx, { initialTab: 'code' })
+    const { el, close } = mountBzs(m)
+    await flush()
+    const inner = m as unknown as { address: string; pairCode: string; connectByAddress(): Promise<void> }
+    inner.address = '192.168.1.45:8747'
+    inner.pairCode = ''
+    await inner.connectByAddress()
+    await flush()
+    expect(el.textContent).toContain(uiT('lanPair.localNetworkHint' as never))
+    close()
   })
 
   it('accepts bare IP without port by probing preferred/default ports and pairing over WS/HTTP fallback', async () => {

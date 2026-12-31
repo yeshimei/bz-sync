@@ -1,9 +1,12 @@
+// @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  COMMON_LAN_PREFIXES,
   candidateDiscoveryPorts,
   extractPrivateIpv4FromCandidates,
   httpDiscoveryHosts,
+  lanProbeOctets,
   probeLanHello,
   scanHttpDiscovery,
 } from '../src/platform/http-discovery'
@@ -40,19 +43,46 @@ describe('mobile HTTP LAN discovery pure helpers', () => {
     expect(extractPrivateIpv4FromCandidates(lines)).toEqual(['192.168.1.87', '10.0.0.12', '172.16.5.20'])
   })
 
-  it('builds /24 host candidates across .1-.254 (self filtered by deviceId, not IP) with priority hosts first; falls back when empty', () => {
+  it('builds /24 host candidates across .1-.254 for hint prefixes first, then common router/hotspot prefixes; priority hosts first', () => {
     const hosts = httpDiscoveryHosts(['192.168.1.87', '192.168.1.87', 'not-ip', '127.0.0.1'], ['192.168.1.45'])
-    expect(hosts).toHaveLength(254)
+    const ownPrefix = hosts.filter((h) => h.startsWith('192.168.1.'))
+    expect(ownPrefix).toHaveLength(254)
     expect(hosts[0]).toBe('192.168.1.45')
     expect(hosts[1]).toBe('192.168.1.1')
     expect(hosts).toContain('192.168.1.87')
-    expect(hosts).not.toContain('192.168.1.255')
-    expect(hosts).not.toContain('192.168.1.0')
+    expect(ownPrefix).not.toContain('192.168.1.255')
+    expect(ownPrefix).not.toContain('192.168.1.0')
 
     const fallback = httpDiscoveryHosts([])
-    expect(fallback.length).toBeGreaterThanOrEqual(254 * 3)
+    expect(fallback.length).toBeGreaterThanOrEqual(254 * COMMON_LAN_PREFIXES.length)
     expect(fallback).toContain('192.168.1.45')
     expect(fallback).toContain('192.168.31.10')
+    // 常见热点与家用网段也在候选里（对应社区插件的常用网段表）
+    expect(fallback).toContain('192.168.43.1')
+    expect(fallback).toContain('192.168.137.1')
+    expect(fallback).toContain('172.20.10.1')
+    expect(fallback).toContain('10.0.0.1')
+
+    // 上次连过的地址即使不在常见网段里，也排在最前并把它所在网段提前
+    const cached = httpDiscoveryHosts([], ['192.168.77.8'])
+    expect(cached[0]).toBe('192.168.77.8')
+    expect(cached.indexOf('192.168.77.1')).toBeLessThan(cached.indexOf('192.168.1.1'))
+  })
+
+  it('probes likely DHCP octets first (1, 2-45, 100-145) and covers every host octet exactly once', () => {
+    const quick = lanProbeOctets(true)
+    const rest = lanProbeOctets(false)
+    expect(quick[0]).toBe(1)
+    expect(quick).toContain(2)
+    expect(quick).toContain(45)
+    expect(quick).toContain(100)
+    expect(quick).toContain(145)
+    expect(quick).not.toContain(46)
+    const all = [...quick, ...rest]
+    expect(all).toHaveLength(254)
+    expect(new Set(all).size).toBe(254)
+    expect(Math.min(...all)).toBe(1)
+    expect(Math.max(...all)).toBe(254)
   })
 
   it('discovers a peer running on the same IP but different port as local address (self filtered only by deviceId)', async () => {
@@ -103,7 +133,8 @@ describe('mobile HTTP LAN discovery pure helpers', () => {
       platform: 'desktop',
       lastSeenAt: 1_700_000_000_000,
     })
-    expect(seenUrls.every((url) => url.startsWith('http://192.168.1.'))).toBe(true)
+    const probedHosts = seenUrls.map((url) => (/^http:\/\/[^/]+\/api$/.test(url) ? new URL(url).hostname : ''))
+    expect(probedHosts.every((h) => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h))).toBe(true)
   })
 
   it('scanHttpDiscovery honours extraLocalIps when WebRTC returns no IPv4 (mDNS-hidden fallback)', async () => {
@@ -161,5 +192,100 @@ describe('mobile HTTP LAN discovery pure helpers', () => {
     expect(onFound).toHaveBeenCalledTimes(1)
     expect(onFound.mock.calls[0]?.[0]).toMatchObject({ deviceId: 'pc-found', address: '192.168.1.2:8747' })
     expect(found).toHaveLength(1)
+  })
+
+  it('probes the cached priority host first before sweeping subnets', async () => {
+    const seen: string[] = []
+    const controller = new AbortController()
+    const http: HttpFn = async (req) => {
+      seen.push(req.url)
+      if (req.url === 'http://192.168.43.22:8747/api') return helloReply('pc-hotspot', '手机热点电脑')
+      return Promise.reject(new Error('ECONNREFUSED'))
+    }
+    const found = await scanHttpDiscovery({
+      http,
+      selfDeviceId: 'self-phone',
+      preferredPort: 8747,
+      priorityHosts: ['192.168.43.22'],
+      localIps: async () => [],
+      concurrency: 1,
+      signal: controller.signal,
+      onFound: () => controller.abort(),
+    })
+    expect(seen[0]).toBe('http://192.168.43.22:8747/api')
+    expect(found[0]).toMatchObject({ deviceId: 'pc-hotspot', address: '192.168.43.22:8747' })
+  })
+
+  it('uses the browser fetch channel first when provided (no requestUrl needed)', async () => {
+    const controller = new AbortController()
+    const http = vi.fn(async () => {
+      throw new Error('requestUrl should not be used when fetch works')
+    })
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url === 'http://192.168.1.2:8747/api') {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({ ok: true, protocol: 1, deviceId: 'pc-fetch', deviceName: '书房电脑', platform: 'desktop' }),
+        }
+      }
+      throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    })
+    const found = await scanHttpDiscovery({
+      http: http as unknown as HttpFn,
+      fetchImpl,
+      selfDeviceId: 'self-phone',
+      preferredPort: 8747,
+      localIps: async () => ['192.168.1.87'],
+      concurrency: 1,
+      signal: controller.signal,
+      onFound: () => controller.abort(),
+    })
+    expect(found[0]).toMatchObject({ deviceId: 'pc-fetch', address: '192.168.1.2:8747' })
+    expect(fetchImpl).toHaveBeenCalled()
+    expect(http).not.toHaveBeenCalled()
+  })
+
+  it('falls back to requestUrl after the fetch channel is blocked (CORS / mixed content)', async () => {
+    const controller = new AbortController()
+    const fetchImpl = vi.fn(async () => {
+      throw new TypeError('Failed to fetch')
+    })
+    const http: HttpFn = async (req) => {
+      if (req.url === 'http://192.168.1.2:8747/api') return helloReply('pc-native', '书房电脑')
+      throw new Error('ECONNREFUSED')
+    }
+    const found = await scanHttpDiscovery({
+      http,
+      fetchImpl,
+      selfDeviceId: 'self-phone',
+      preferredPort: 8747,
+      localIps: async () => ['192.168.1.87'],
+      concurrency: 1,
+      signal: controller.signal,
+      onFound: () => controller.abort(),
+    })
+    expect(fetchImpl).toHaveBeenCalled()
+    expect(found[0]).toMatchObject({ deviceId: 'pc-native', address: '192.168.1.2:8747' })
+  })
+
+  it('does not hit requestUrl for hosts where fetch simply timed out (AbortError)', async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    })
+    const http = vi.fn(async () => helloReply('should-not-appear', 'x'))
+    const found = await scanHttpDiscovery({
+      http: http as unknown as HttpFn,
+      fetchImpl,
+      selfDeviceId: 'self-phone',
+      preferredPort: 8747,
+      extraLocalIps: ['192.168.5.9'],
+      localIps: async () => [],
+      concurrency: 8,
+      budgetMs: 200,
+    })
+    expect(fetchImpl).toHaveBeenCalled()
+    expect(http).not.toHaveBeenCalled()
+    expect(found).toHaveLength(0)
   })
 })

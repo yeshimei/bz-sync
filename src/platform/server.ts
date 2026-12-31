@@ -101,6 +101,11 @@ function send(res: HttpResponseLike, status: number, text: string): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    // 手机端 WebView 里的 fetch 需要 CORS 才能读响应（局域网探测 hello 的快速通道）；
+    // 鉴权请求头不在 allow-headers 里，浏览器跨源带不上鉴权头，拿不到任何同步数据。
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
   })
   res.end(text)
 }
@@ -134,6 +139,16 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   const server = httpModule.createServer((req: HttpRequestLike, res: HttpResponseLike) => {
     void (async () => {
       try {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
+            'Access-Control-Max-Age': '600',
+          })
+          res.end()
+          return
+        }
         if (req.method !== 'POST') {
           send(res, 405, JSON.stringify({ ok: false, error: 'method-not-allowed' }))
           return

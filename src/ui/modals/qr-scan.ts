@@ -2,9 +2,13 @@
  * bz sync · 应用内扫码配对弹窗
  *
  * 手机系统相机对 obsidian:// 自定义协议兼容性差（扫了不跳转），
- * 因此在应用内直接用 getUserMedia + BarcodeDetector 读取电脑屏幕二维码，
+ * 因此在应用内直接 getUserMedia 读取电脑屏幕二维码。
+ * 优先用浏览器原生 BarcodeDetector；Android WebView / iOS WKWebView 没有它时，
+ * 退回纯 JS 解码（jsQR）逐帧识别视频画面（社区插件 html5-qrcode / zxing 同思路），
  * 解码后走 host.pairFromLink 完成配对；相机不可用 / 权限被拒时给出粘贴链接兜底。
  * ============================================================ */
+import jsQR from 'jsqr'
+
 import type { SyncHost } from '../host'
 import { BzsModal, button, field, h } from '../kit'
 
@@ -24,6 +28,13 @@ export interface QrScanModalOptions {
   /** 测试/特殊环境注入；不传则运行时读 navigator.mediaDevices.getUserMedia */
   getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | null
   barcodeDetector?: BarcodeDetectorCtor | null
+  /** 测试/特殊环境注入：没有 BarcodeDetector 时的页面内解码器（默认走 jsQR） */
+  decodeImageData?: (data: ImageData) => string | null | undefined
+}
+
+function defaultDecodeImageData(data: ImageData): string | null {
+  const found = jsQR(data.data, data.width, data.height, { inversionAttempts: 'attemptBoth' })
+  return found?.data ?? null
 }
 
 export class QrScanModal extends BzsModal {
@@ -33,6 +44,8 @@ export class QrScanModal extends BzsModal {
   private videoEl: HTMLVideoElement | null = null
   private stream: MediaStream | null = null
   private detector: BarcodeDetectorLike | null = null
+  private decoder: ((data: ImageData) => string | null) | null = null
+  private canvas: HTMLCanvasElement | null = null
   private scanTimer: number | null = null
   private scanning = false
   private submitting = false
@@ -116,16 +129,17 @@ export class QrScanModal extends BzsModal {
 
   private async startCamera(): Promise<void> {
     const { getUserMedia, detectorCtor } = this.resolveCameraApi()
-    if (!getUserMedia || !detectorCtor) {
+    if (!getUserMedia) {
       this.setStatus(this.host.t('pair.qrCameraUnsupported'))
       return
     }
-    let detector: BarcodeDetectorLike
-    try {
-      detector = new detectorCtor({ formats: ['qr_code'] })
-    } catch {
-      this.setStatus(this.host.t('pair.qrCameraUnsupported'))
-      return
+    let detector: BarcodeDetectorLike | null = null
+    if (detectorCtor) {
+      try {
+        detector = new detectorCtor({ formats: ['qr_code'] })
+      } catch {
+        detector = null
+      }
     }
     try {
       const stream = await getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })
@@ -135,6 +149,9 @@ export class QrScanModal extends BzsModal {
       }
       this.stream = stream
       this.detector = detector
+      // 原生识别不可用（Android WebView / iOS WKWebView 常态）或识别时报错时，用页面内 jsQR 解码
+      const decoder = this.opts.decodeImageData ?? defaultDecodeImageData
+      this.decoder = (data) => decoder(data) ?? null
       if (this.videoEl) {
         this.videoEl.srcObject = stream
         try {
@@ -152,13 +169,47 @@ export class QrScanModal extends BzsModal {
     }
   }
 
+  private decodeVideoFrame(): string | null {
+    const video = this.videoEl
+    if (!video || !this.decoder) return null
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    if (!vw || !vh) return null
+    const scale = Math.min(1, 720 / Math.max(vw, vh))
+    const width = Math.max(1, Math.round(vw * scale))
+    const height = Math.max(1, Math.round(vh * scale))
+    if (!this.canvas) this.canvas = createEl('canvas')
+    this.canvas.width = width
+    this.canvas.height = height
+    try {
+      const ctx = this.canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) return null
+      ctx.drawImage(video, 0, 0, width, height)
+      const imageData = ctx.getImageData(0, 0, width, height)
+      return this.decoder(imageData) ?? null
+    } catch {
+      return null
+    }
+  }
+
   private async scanTick(): Promise<void> {
-    if (this.closed || this.scanning || this.submitting || !this.detector || !this.videoEl) return
+    if (this.closed || this.scanning || this.submitting || (!this.detector && !this.decoder) || !this.videoEl) return
     if (this.videoEl.readyState < 2) return
     this.scanning = true
     try {
-      const codes = await this.detector.detect(this.videoEl)
-      const raw = codes?.[0]?.rawValue?.trim()
+      let raw: string | undefined
+      if (this.detector) {
+        try {
+          const codes = await this.detector.detect(this.videoEl)
+          raw = codes?.[0]?.rawValue?.trim()
+        } catch {
+          // 浏览器给了构造器但底层识别不可用：降级到页面内解码
+          this.detector = null
+          raw = this.decodeVideoFrame()?.trim()
+        }
+      } else {
+        raw = this.decodeVideoFrame()?.trim()
+      }
       if (raw && !this.closed && !this.submitting) {
         await this.submitLink(raw)
       }
@@ -218,6 +269,8 @@ export class QrScanModal extends BzsModal {
     }
     if (this.videoEl) this.videoEl.srcObject = null
     this.detector = null
+    this.decoder = null
+    this.canvas = null
     super.onClose()
   }
 }

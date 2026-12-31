@@ -187,6 +187,9 @@ export class LanPairModal extends Modal {
       }
     } else if (this.error) {
       el.createDiv({ text: this.error, cls: 'bz-sync-error' })
+      if (this.host.isMobile) {
+        el.createDiv({ text: t('lanPair.localNetworkHint'), cls: 'bz-sync-muted bz-sync-note' })
+      }
     } else {
       el.createDiv({
         text: this.status === 'allowed'

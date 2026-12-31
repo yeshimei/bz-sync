@@ -160,6 +160,9 @@ export class AddDeviceModal extends BzsModal {
           text: this.status.text,
         }),
       )
+      if (this.status.kind === 'error' && this.ctx.host.isMobile) {
+        this.bodyEl.append(h('div', { cls: 'bz-sync-row-meta bz-sync-note-line', text: t('lanPair.localNetworkHint') }))
+      }
     }
 
     this.renderFooter()
@@ -237,6 +240,7 @@ export class AddDeviceModal extends BzsModal {
           ],
         }),
       )
+      this.bodyEl.append(h('div', { cls: 'bz-sync-row-meta bz-sync-note-line', text: t('addDevice.nearbyHint') }))
       return
     }
 

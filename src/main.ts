@@ -61,7 +61,7 @@ import { p2pPairPassword, p2pPairRoomId, p2pPassword, p2pRoomId } from './platfo
 import { createP2pInboundHandler, shouldInitiateForPeer } from './platform/p2p-adapter'
 import { buildPairingLink, checkPairing, normalizePayload, parsePairingLink, type PairingPayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
-import { scanHttpDiscovery } from './platform/http-discovery'
+import { scanHttpDiscovery, type FetchLike } from './platform/http-discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
 import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
@@ -2495,8 +2495,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     }
     const delivered = new Set<string>()
     const priorityHosts = this.settings.peers.map((p) => hostOfAddress(p.address)).filter(Boolean)
+    const fetchImpl =
+      typeof window !== 'undefined' && typeof window.fetch === 'function'
+        ? (window.fetch.bind(window) as unknown as FetchLike)
+        : undefined
     const peers = await scanHttpDiscovery({
       http: (req) => this.httpPost(req),
+      fetchImpl,
       selfDeviceId: this.state.deviceId,
       preferredPort: this.settings.port || DEFAULT_PORT,
       extraLocalIps,

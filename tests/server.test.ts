@@ -166,4 +166,55 @@ describe('sync server + client', () => {
       server.close()
     }
   })
+
+  it('answers CORS preflight and lets the Obsidian page fetch hello for fast LAN discovery', async () => {
+    const server = await startSyncServer(
+      {
+        http,
+        deviceId: 'server-cors',
+        deviceName: () => 'server',
+        platform: 'desktop',
+        encryption: false,
+        getManifest: () => manifestOf({}),
+        readFile: async () => new Uint8Array(),
+        writeFile: async () => {},
+        deleteFile: async () => {},
+        getData: async () => ({}),
+        putData: async () => {},
+        commit: async () => {},
+        getPairCode: () => ({ code: '123456', expiresAt: Date.now() + 60_000 }),
+        pair: async () => ({ token: 'x'.repeat(64), peerId: 'p' }),
+        findPeerByKey: () => null,
+      },
+      0,
+    )
+    try {
+      const base = `http://127.0.0.1:${server.port}/api`
+      const pre = await fetch(base, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'capacitor://localhost',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'content-type',
+        },
+      })
+      expect(pre.status).toBe(204)
+      expect(pre.headers.get('access-control-allow-origin')).toBe('*')
+      expect(pre.headers.get('access-control-allow-methods')).toContain('POST')
+      expect(pre.headers.get('access-control-allow-headers')?.toLowerCase()).toContain('content-type')
+
+      const res = await fetch(base, {
+        method: 'POST',
+        headers: { Origin: 'capacitor://localhost', 'Content-Type': 'text/plain; charset=utf-8' },
+        body: JSON.stringify({ op: 'hello', protocol: 1 }),
+      })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('access-control-allow-origin')).toBe('*')
+      const json = (await res.json()) as { ok?: boolean; deviceId?: string }
+      expect(json.ok).toBe(true)
+      expect(json.deviceId).toBe('server-cors')
+    } finally {
+      server.close()
+    }
+  })
 })
