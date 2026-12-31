@@ -11,14 +11,18 @@ import type { PageCtx, PageHandle } from '../contract'
 import {
   button,
   card,
+  cardHeader,
   ConfirmDangerModal,
   field,
   h,
+  row,
   settingRow,
   stack,
   switchControl,
 } from '../kit'
 import { openBackupModal } from '../modals/backup'
+import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
+import { storageEndpointLabel, storageErrorText } from '../storage-ui'
 
 /** 开关提交：写字段 → 落盘 → 可选回调（重启服务等）。 */
 type SwitchCommit = (key: keyof Settings, after?: () => void) => (next: boolean) => void
@@ -256,6 +260,78 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
+
+    /* 直连存储（WebDAV / S3） */
+    const storageCard = card({
+      cls: 'bz-sync-storage-card',
+      children: [
+        cardHeader(t('storage.heading'), [
+          button('ink', {
+            label: t('storage.addWebdav'),
+            icon: 'plus',
+            onClick: () => new StorageEditModal(host, null, render).open(),
+          }),
+          button('plain', {
+            label: t('storage.addS3'),
+            onClick: () => new StorageEditModal(host, null, render, 's3').open(),
+          }),
+        ]),
+        stack([
+          h('div', { cls: 'bz-sync-row-meta', text: t('storage.desc') }),
+          ...((settings.storages ?? []).length === 0
+            ? [h('div', { cls: 'bz-sync-row-meta', text: t('storage.empty') })]
+            : (settings.storages ?? []).map((cfg) => {
+                const stItem = (host.engine.status().storages ?? []).find((item) => item.storage.id === cfg.id)
+                const metaParts = [
+                  storageEndpointLabel(cfg),
+                  cfg.spaceCode ? t('storage.space') : t('storage.err.space'),
+                  cfg.lastSyncAt ? t('storage.lastSuccess') : t('storage.neverSynced'),
+                  ...(stItem?.devices.length ? [t('storage.devices', { n: stItem.devices.length })] : []),
+                ]
+                if (cfg.lastError) metaParts.push(t('storage.lastError', { e: storageErrorText(t, cfg.lastError) }))
+                return row({
+                  title: cfg.name || cfg.endpoint,
+                  meta: metaParts.filter(Boolean).join(' · '),
+                  actions: [
+                    button('plain', {
+                      label: t('storage.test'),
+                      onClick: () => void host.testStorage?.(cfg.id).then((r) => {
+                        if (r && !r.ok) host.notify(t('storage.testFailed', { e: storageErrorText(t, r.code) }), 6000)
+                        render()
+                      }),
+                    }),
+                    button('plain', {
+                      label: t('storage.sync'),
+                      onClick: () => void host.syncStorage?.(cfg.id).then(() => render()),
+                    }),
+                    button('ink', {
+                      label: t('storage.space'),
+                      onClick: () => new StorageSpaceModal(host, cfg.id, render).open(),
+                    }),
+                    button('plain', {
+                      label: t('storage.edit'),
+                      onClick: () => new StorageEditModal(host, cfg, render).open(),
+                    }),
+                    button('danger', {
+                      label: t('storage.remove'),
+                      onClick: () => {
+                        new ConfirmDangerModal(ctx.app, {
+                          heading: t('confirm.dangerTitle'),
+                          description: cfg.name || cfg.endpoint,
+                          confirmLabel: t('storage.remove'),
+                          cancelLabel: t('action.cancel'),
+                          onConfirm: () => void host.removeStorage?.(cfg.id).then(() => render()),
+                        }).open()
+                      },
+                    }),
+                  ],
+                })
+              })),
+          h('div', { cls: 'bz-sync-row-meta', text: t('storage.localOnlyHint') }),
+        ]),
+      ],
+    })
+
     /* 数据与备份 */
     const rootPath = host.getDataRoot()
     const dataCard = card({
@@ -384,7 +460,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
-    root.append(localCard, scopeCard, networkCard, dataCard, retentionCard, advancedCard, maintCard)
+    root.append(localCard, scopeCard, networkCard, storageCard, dataCard, retentionCard, advancedCard, maintCard)
   }
 
   render()

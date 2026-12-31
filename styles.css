@@ -792,6 +792,11 @@
 
 .bz-sync-settings-page .bz-sync-set-row .bz-sync-field {
   max-width: 200px;
+
+.bz-sync-modal .modal-content {
+  padding-top: 4px;
+  overflow-y: auto;
+
 }
 
 .bz-sync-settings-page .bz-sync-set-row .bz-sync-row-main {
@@ -1789,7 +1794,70 @@
   margin-top: 18px;
 }
 
-/* legacy：.bz-sync-conflict-summary .bz-sync-section-title */
+.bz-sync-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ── 同步中心 ─────────────────────────────────────────── */
+
+.bz-sync-device-card {
+  margin-top: 12px;
+  background: linear-gradient(135deg, var(--background-secondary), var(--background-primary-alt));
+}
+
+.bz-sync-device-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.bz-sync-device-name {
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+.bz-sync-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bz-sync-peer-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bz-sync-peer-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.bz-sync-peer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.bz-sync-conflict-summary {
+  margin-top: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+
 .bz-sync-conflict-summary .bz-sync-section-title {
   margin-bottom: 2px;
 }
@@ -1819,7 +1887,325 @@
   font-size: 1.15em;
 }
 
-/* legacy：.bz-sync-collection-row .bz-sync-mono */
+/* 直连存储空间码（71 字符）：在弹层内完整换行，不裁切/不横向滚动；不影响 6 位配对码 */
+.bz-sync-space-code-row {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 6px 0;
+}
+
+.bz-sync-space-code {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-monospace);
+  font-size: 1em;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.35;
+  color: var(--interactive-accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+}
+
+/* 直连存储·空间弹层：纵向卡片（不复用横向的 .bz-sync-peer-setting，避免加入预览态被挤成多列） */
+.bz-sync-space-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin: 8px 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.bz-sync-space-card .setting-item {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bz-sync-space-card .setting-item-info {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.bz-sync-space-card .setting-item-control {
+  flex: 1 1 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.bz-sync-space-card .setting-item-control .bz-sync-space-join-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.bz-sync-pair-server {
+  margin-bottom: 14px;
+}
+
+.bz-sync-status {
+  margin-top: 12px;
+  min-height: 1.4em;
+}
+
+/* ── 冲突 ─────────────────────────────────────────────── */
+
+.bz-sync-conflict-card .bz-sync-conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.bz-sync-conflict-name {
+  font-weight: 600;
+}
+
+.bz-sync-conflict-card .bz-sync-actions {
+  margin-top: 10px;
+}
+
+.bz-sync-version-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 16px 0;
+}
+
+.bz-sync-version-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bz-sync-version-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.bz-sync-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.bz-sync-block {
+  padding: 10px 12px;
+}
+
+.bz-sync-block-title {
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+  color: var(--text-warning);
+  margin-bottom: 6px;
+}
+
+.bz-sync-choice {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-m);
+  cursor: pointer;
+}
+
+.bz-sync-choice:hover {
+  background: var(--background-modifier-hover);
+}
+
+.bz-sync-choice input {
+  margin-top: 5px;
+}
+
+.bz-sync-choice-label {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.bz-sync-pre {
+  font-family: var(--font-monospace);
+  font-size: 0.82em;
+  line-height: 1.5;
+  background: var(--background-primary);
+  border-radius: var(--radius-s);
+  padding: 8px 10px;
+  margin: 0;
+  overflow: auto;
+  max-height: 260px;
+  white-space: pre;
+}
+
+.bz-sync-pre-inline {
+  max-height: 180px;
+}
+
+.bz-sync-pre-empty {
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+.bz-sync-pre-preview {
+  margin-top: 8px;
+  max-height: 320px;
+}
+
+.bz-sync-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.bz-sync-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.bz-sync-field-card {
+  padding: 10px 12px;
+}
+
+.bz-sync-field-name {
+  font-family: var(--font-monospace);
+  font-size: 0.86em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.bz-sync-field-value {
+  font-family: var(--font-monospace);
+  font-size: 0.82em;
+  word-break: break-all;
+  background: var(--background-primary);
+  border-radius: var(--radius-s);
+  padding: 2px 6px;
+}
+
+.bz-sync-confirm .modal-content {
+  padding-bottom: 8px;
+}
+
+/* ── 台账 ─────────────────────────────────────────────── */
+
+.bz-sync-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  max-height: 60vh;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.bz-sync-log-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+}
+
+.bz-sync-log-main {
+  min-width: 0;
+}
+
+.bz-sync-log-title {
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.bz-sync-log-path,
+.bz-sync-log-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bz-sync-log-time {
+  flex: 0 0 auto;
+  font-size: 0.78em;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 设置页 ───────────────────────────────────────────── */
+
+.bz-sync-settings .bz-sync-server-card {
+  margin: 8px 0 18px;
+}
+
+.bz-sync-addresses {
+  margin: 6px 0;
+}
+
+.bz-sync-all-addresses {
+  margin: 6px 0;
+  font-size: var(--font-ui-smaller);
+}
+
+.bz-sync-all-addresses summary {
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.bz-sync-address-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0;
+  word-break: break-all;
+}
+
+.bz-sync-peer-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
+}
+
+.bz-sync-about {
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  margin-top: 28px;
+}
+
+.bz-sync-collections {
+  margin: 8px 0 18px;
+}
+
+.bz-sync-collection-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  font-size: var(--font-ui-smaller);
+}
+
+
 .bz-sync-collection-row .bz-sync-mono {
   text-align: right;
   color: var(--text-faint);
@@ -1830,7 +2216,35 @@
   font-size: 1.7em;
 }
 
-/* legacy：.is-mobile .bz-sync-collection-row .bz-sync-mono */
+.is-mobile .bz-sync-peer-row,
+.is-mobile .bz-sync-peer-setting {
+  align-items: flex-start;
+  flex-direction: column;
+}
+
+.is-mobile .bz-sync-peer-actions {
+  justify-content: flex-start;
+}
+
+.is-mobile .bz-sync-modal .bz-sync-footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--background-primary);
+  padding: 8px 0;
+  margin-bottom: -4px;
+}
+
+.is-mobile .bz-sync-log-list {
+  max-height: 52vh;
+}
+
+.is-mobile .bz-sync-collection-row {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 2px;
+}
+
+
 .is-mobile .bz-sync-collection-row .bz-sync-mono {
   text-align: left;
 }
@@ -1880,4 +2294,190 @@
 
 .bz-sync-hidden {
   display: none;
+}
+
+/* ── 待确认删除批次 ─────────────────────────────────── */
+.bz-sync-delete-card {
+  margin-top: 18px;
+  border-left: 3px solid var(--text-warning);
+}
+
+.bz-sync-delete-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.bz-sync-delete-list {
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 12px 0;
+  padding: 0 4px 0 0;
+}
+
+.bz-sync-delete-path {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+/* ── 发现一键配对确认码 ─────────────────────────────── */
+.bz-sync-pair-code {
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  text-align: center;
+}
+
+.bz-sync-pair-code-value {
+  margin-top: 4px;
+  font-family: var(--font-monospace);
+  font-size: 2em;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+}
+
+/* ── 恢复中心 / 版本预览 ─────────────────────────────── */
+.bz-sync-version-group {
+  margin-bottom: 10px;
+}
+
+.bz-sync-version-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.bz-sync-version-group-device {
+  font-weight: 600;
+}
+
+.bz-sync-version-group-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.bz-sync-version-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bz-sync-version-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bz-sync-version-main {
+  min-width: 0;
+}
+
+.bz-sync-version-path {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bz-sync-version-meta {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bz-sync-version-preview {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.bz-sync-version-preview.is-hidden {
+  display: none;
+}
+
+.bz-sync-version-preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--font-monospace);
+  font-size: 0.85em;
+}
+
+.bz-sync-version-preview-hint {
+  margin-top: 4px;
+  font-size: 0.85em;
+}
+
+.bz-sync-version-report {
+  margin-bottom: 10px;
+}
+
+.bz-sync-version-report-summary {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+/* 直连存储（WebDAV / S3）设置卡与 BzsModal 弹窗：.bz-sync-* 作用域 */
+.bz-sync-storage-form {
+  gap: 10px;
+}
+
+.bz-sync-storage-kind-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bz-sync-storage-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bz-sync-storage-secret-row .bz-sync-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bz-sync-storage-ok {
+  color: var(--interactive-accent);
+  font-size: var(--font-ui-smaller);
+}
+
+.bz-sync-storage-code {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  word-break: break-all;
+  white-space: normal;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.bz-sync-storage-qr {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0;
+}
+
+.bz-sync-storage-preview {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.bz-sync-storage-device-line {
+  font-size: var(--font-ui-smaller);
+  padding: 4px 0;
+}
+
+.bz-sync-storage-card .bz-sync-btn {
+  flex: 0 0 auto;
 }

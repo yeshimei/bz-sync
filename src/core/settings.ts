@@ -1,7 +1,9 @@
 /** 设置默认值与归一：坏值不炸插件，全部落回安全默认。 */
 import { randomHex } from './crypto'
 import { normalizeAddress, normalizeErrorCode } from './diagnosis'
-import type { PeerConfig, Platform, Settings } from './types'
+import { parseSpaceCode } from '../platform/storage-crypto'
+import type { PeerConfig, Platform, Settings, StorageConfig } from './types'
+
 
 export const DEFAULT_PORT = 8747
 
@@ -33,6 +35,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     dataRoot: '',
     p2pAutoReconnect: true,
     p2pRelayUrls: [],
+    storages: [],
+
   }
 }
 
@@ -82,6 +86,7 @@ function normalizeRetentionDays(raw: unknown, fallback: number): number {
   return fallback
 }
 
+
 function normalizePeer(raw: unknown): PeerConfig | null {
   if (!raw || typeof raw !== 'object') return null
   const peer = raw as Partial<PeerConfig>
@@ -111,6 +116,7 @@ function normalizePeer(raw: unknown): PeerConfig | null {
   }
   const lastDiscoveredAddress =
     !isP2p && typeof peer.lastDiscoveredAddress === 'string'
+
       ? normalizeAddress(peer.lastDiscoveredAddress) || undefined
       : undefined
   return {
@@ -137,7 +143,215 @@ function normalizePeer(raw: unknown): PeerConfig | null {
   }
 }
 
-export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Settings {
+const STORAGE_LIMITS = {
+  name: 128,
+  endpoint: 2048,
+  prefix: 256,
+  username: 256,
+  password: 1024,
+  bucket: 256,
+  region: 64,
+  key: 512,
+  secret: 1024,
+  token: 2048,
+  spaceCode: 256,
+  error: 64,
+} as const
+const STORAGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const STORAGE_ERROR_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+/** 不能用作 storage id 的保留键（否则 `file.remotes[id] = …` / 对象键会撞原型 setter 或内建方法） */
+const RESERVED_STORAGE_IDS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+  'toString',
+  'toLocaleString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
+])
+
+/** storage 配置 id 是否合法（安全字符集 + 非保留键）；手写/导入的保留键会被归一重新生成 */
+export function isValidStorageConfigId(id: unknown): id is string {
+  return typeof id === 'string' && STORAGE_ID_RE.test(id) && !RESERVED_STORAGE_IDS.has(id)
+}
+
+function normalizeStorageEndpoint(raw: unknown, allowInsecureHttp: boolean): string | null {
+  if (typeof raw !== 'string') return null
+  const text = raw.trim()
+  if (!text || text.length > STORAGE_LIMITS.endpoint) return null
+  let url: URL
+  try {
+    url = new URL(text)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  if (url.username || url.password) return null
+  if (url.search || url.hash) return null
+  if (url.protocol === 'http:') {
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    const local = host === 'localhost' || host === '127.0.0.1' || host === '::1'
+    if (!local && !allowInsecureHttp) return null
+  }
+  return text
+}
+
+/** 前缀：去首尾 `/`；拒绝 `..`/空段/反斜杠/控制字符/超长 → null；空或缺省 → undefined */
+function normalizeStoragePrefix(raw: unknown): string | undefined | null {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') return null
+  const text = raw.trim().replace(/^\/+|\/+$/g, '')
+  if (text === '') return undefined
+  if (text.length > STORAGE_LIMITS.prefix || text.includes('\\')) return null
+  for (const segment of text.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return null
+    for (let i = 0; i < segment.length; i += 1) {
+      const code = segment.charCodeAt(i)
+      if (code < 0x20 || code === 0x7f) return null
+    }
+  }
+  return text
+}
+
+function optionalText(raw: unknown, max: number, trim = true): string | undefined | null {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') return null
+  const text = trim ? raw.trim() : raw
+  if (text.length > max) return null
+  return text
+}
+
+/** 凭据：缺省/空串 → 沿用旧值（编辑时留空=不改）；超长/非字符串 → null（丢弃该条） */
+function inheritCredential(raw: unknown, previous: string | undefined, max: number): string | undefined | null {
+  if (raw === undefined || raw === null) return previous
+  if (typeof raw !== 'string') return null
+  if (raw === '') return previous
+  if (raw.length > max) return null
+  return raw
+}
+
+function normalizeStorage(raw: unknown, previous: StorageConfig | undefined, usedIds: Set<string>): StorageConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const item = raw as Partial<StorageConfig> & Record<string, unknown>
+  if (item.kind !== 'webdav' && item.kind !== 's3') return null
+  const allowInsecureHttp = item.allowInsecureHttp === true
+  const endpoint = normalizeStorageEndpoint(item.endpoint, allowInsecureHttp)
+  if (!endpoint) return null
+  const prefix = normalizeStoragePrefix(item.prefix)
+  if (prefix === null) return null
+  let id = isValidStorageConfigId(item.id) ? item.id : ''
+  if (!id || usedIds.has(id)) {
+    do {
+      id = randomHex(8)
+    } while (usedIds.has(id))
+  }
+  usedIds.add(id)
+  const prev = previous && previous.id === id ? previous : undefined
+  const nameRaw = optionalText(item.name, STORAGE_LIMITS.name)
+  if (nameRaw === null) return null
+  let host = ''
+  try {
+    host = new URL(endpoint).hostname
+  } catch {
+    host = ''
+  }
+  const name = (nameRaw ?? '').trim() || host || (item.kind === 's3' ? 'S3' : 'WebDAV')
+  const usernameRaw = optionalText(item.username, STORAGE_LIMITS.username)
+  if (usernameRaw === null) return null
+  const password = inheritCredential(item.password, prev?.password, STORAGE_LIMITS.password)
+  if (password === null) return null
+  const bucketRaw = optionalText(item.bucket, STORAGE_LIMITS.bucket)
+  const regionRaw = optionalText(item.region, STORAGE_LIMITS.region)
+  const accessKeyId = inheritCredential(item.accessKeyId, prev?.accessKeyId, STORAGE_LIMITS.key)
+  const secretAccessKey = inheritCredential(item.secretAccessKey, prev?.secretAccessKey, STORAGE_LIMITS.secret)
+  const sessionToken = inheritCredential(item.sessionToken, prev?.sessionToken, STORAGE_LIMITS.token)
+  if (bucketRaw === null || regionRaw === null || accessKeyId === null || secretAccessKey === null || sessionToken === null) {
+    return null
+  }
+  // S3：bucket 非法 → 省略字段（引擎报 s3-bucket-missing；UI 保存前会拦）；region 非法/缺省 → 默认 us-east-1；
+  // urlStyle 缺省 path。WebDAV 条目的这些字段原样保留（兼容旧数据）。
+  let bucket = bucketRaw
+  let region = regionRaw
+  let urlStyle: StorageConfig['urlStyle']
+  if (item.urlStyle === 'path' || item.urlStyle === 'virtual') urlStyle = item.urlStyle
+  if (item.kind === 's3') {
+    if (bucket !== undefined && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) bucket = undefined
+    if (region === undefined || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(region)) region = 'us-east-1'
+    urlStyle = item.urlStyle === 'virtual' ? 'virtual' : 'path'
+  }
+  let spaceCode: string | undefined
+  if (typeof item.spaceCode === 'string') {
+    const trimmed = item.spaceCode.trim()
+    if (trimmed.length > 0 && trimmed.length <= STORAGE_LIMITS.spaceCode) {
+      try {
+        parseSpaceCode(trimmed)
+        spaceCode = trimmed
+      } catch {
+        // 非法空间码按安全策略清空（保留存储配置，让用户重新加入空间）
+        spaceCode = undefined
+      }
+    }
+  }
+  const lastSyncAt =
+    typeof item.lastSyncAt === 'number' && Number.isFinite(item.lastSyncAt) && item.lastSyncAt >= 0
+      ? Math.floor(item.lastSyncAt)
+      : undefined
+  const lastError =
+    typeof item.lastError === 'string' && STORAGE_ERROR_RE.test(item.lastError) && item.lastError.length <= STORAGE_LIMITS.error
+      ? item.lastError
+      : undefined
+  const result: StorageConfig = {
+    id,
+    name,
+    kind: item.kind,
+    autoSync: item.autoSync !== false,
+    endpoint,
+  }
+  if (prefix !== undefined) result.prefix = prefix
+  if (usernameRaw !== undefined && usernameRaw !== '') result.username = usernameRaw
+  if (password !== undefined) result.password = password
+  if (bucket !== undefined && bucket !== '') result.bucket = bucket
+  if (region !== undefined && region !== '') result.region = region
+  if (urlStyle !== undefined) result.urlStyle = urlStyle
+  if (accessKeyId !== undefined && accessKeyId !== '') result.accessKeyId = accessKeyId
+  if (secretAccessKey !== undefined && secretAccessKey !== '') result.secretAccessKey = secretAccessKey
+  if (sessionToken !== undefined && sessionToken !== '') result.sessionToken = sessionToken
+  if (spaceCode !== undefined) result.spaceCode = spaceCode
+  if (allowInsecureHttp) result.allowInsecureHttp = true
+  if (lastSyncAt !== undefined) result.lastSyncAt = lastSyncAt
+  if (lastError !== undefined) result.lastError = lastError
+  return result
+}
+
+/**
+ * 直连存储设置归一：非数组 → []；坏条目安全丢弃；`password/accessKeyId/secretAccessKey/sessionToken`
+ * 留空或缺失时沿用 previous 同 id 的值；非法 spaceCode 清空（保留条目）；id 重复时重新生成。
+ */
+export function normalizeStorages(raw: unknown, previous: StorageConfig[] = []): StorageConfig[] {
+  if (!Array.isArray(raw)) return []
+  const prevById = new Map(previous.map((item) => [item.id, item] as const))
+  const usedIds = new Set<string>()
+  const out: StorageConfig[] = []
+  for (const entry of raw) {
+    const id = entry && typeof entry === 'object' && typeof (entry as { id?: unknown }).id === 'string' ? String((entry as { id?: unknown }).id) : ''
+    const normalized = normalizeStorage(entry, prevById.get(id), usedIds)
+    if (normalized) out.push(normalized)
+
+  }
+  return out
+}
+
+export function normalizeSettings(
+  raw: unknown,
+  platformName = 'bz sync',
+  previous?: { storages?: StorageConfig[] },
+): Settings {
   const base = defaultSettings(platformName)
   if (!raw || typeof raw !== 'object') return base
   const value = raw as Partial<Settings>
@@ -205,5 +419,7 @@ export function normalizeSettings(raw: unknown, platformName = 'bz sync'): Setti
           .map((item) => String(item || '').trim())
           .filter((item) => /^wss?:\/\/\S+$/.test(item))
       : [],
+    storages: normalizeStorages(value.storages, previous?.storages ?? []),
+
   }
 }

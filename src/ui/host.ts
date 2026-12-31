@@ -6,9 +6,10 @@ import type { BackupFile } from '../platform/backup-archive'
 import type { Patron } from '../data/patrons'
 import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
-import type { ConflictRecord, PeerConfig, Settings, VersionEntry } from '../core/types'
+import type { ConflictRecord, PeerConfig, Settings, StorageConfig, VersionEntry } from '../core/types'
 import type { VersionPreview } from '../core/version-preview'
 import type { ActivateResult, EntitlementSnapshot } from '../license/entitlement'
+
 import type { DiscoveredPeer } from '../platform/discovery'
 import type { LanPairHooks } from '../platform/lan-pair-client'
 import type { LanPairPendingView } from '../platform/lan-pairing'
@@ -26,6 +27,28 @@ export interface UpdateState {
   notified: string
   /** 是否有可更新版本 */
   hasUpdate: boolean
+}
+
+export interface StorageTestResult {
+  ok: boolean
+  /** 失败分类码（安全短码；不展示原始 message） */
+  code?: string
+}
+
+export interface StorageSpaceInfo {
+  spaceCode: string
+  fingerprint: string
+}
+
+export interface StorageJoinPreview {
+  ok: boolean
+  spaceCode?: string
+  /** 远端已有设备数（含本机存储身份之外的） */
+  devices?: number
+  /** 远端所有设备的存活文件路径并集数 */
+  files?: number
+  /** 失败时的安全短码 */
+  code?: string
 }
 
 export interface SyncHost {
@@ -81,6 +104,7 @@ export interface SyncHost {
   startP2PHost(): Promise<void>
   joinP2P(code: string): Promise<void>
   stopP2P(): void
+
   notify(message: string, timeout?: number): void
   openSettings(): void
   /** 可选：让 Obsidian 在插件卸载时自动清理 UI 定时器（设置页附近设备刷新） */
@@ -145,4 +169,16 @@ export interface SyncHost {
   resetSettings?(): Promise<void>
   /** 可选：在文件管理器里定位数据根 */
   openDataRootFolder?(): void
+
+
+  // ── 直连存储（WebDAV / S3）──
+  saveStorage?(input: Partial<StorageConfig>): Promise<StorageConfig | null>
+  removeStorage?(id: string): Promise<void>
+  testStorage?(id: string): Promise<StorageTestResult>
+  testStorageConfig?(config: StorageConfig): Promise<StorageTestResult>
+  syncStorage?(id: string): Promise<void>
+  createStorageSpace?(id: string): Promise<StorageSpaceInfo | null>
+  previewStorageJoin?(id: string, rawCode: string): Promise<StorageJoinPreview>
+  joinStorageSpace?(id: string, rawCode: string): Promise<boolean>
+  acceptStorageRollback?(storageId: string, deviceId: string): Promise<boolean>
 }

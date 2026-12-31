@@ -72,6 +72,7 @@ describe('peer address memory', () => {
     expect(peerAddressCandidates(makePeer({ transport: 'p2p', address: `p2p:${'a'.repeat(65)}` }))).toEqual([])
   })
 
+
   it('发现到已配对设备只写合法候补地址，绝不改当前 address 或上次可用地址', () => {
     const peer = makePeer()
     expect(recordPeerDiscovery(peer, 'http://192.168.1.9:8747/')).toBe(true)

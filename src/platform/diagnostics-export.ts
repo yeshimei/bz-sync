@@ -2,6 +2,7 @@
 import { utf8Encode } from '../core/bytes'
 import { diagnosticsBaseName, type DiagnosticsOutput } from '../core/diagnostics'
 import { diagnosticsDirOf } from './data-root'
+
 import type { FilePort } from './file-port'
 
 export interface WrittenDiagnostics {
@@ -22,6 +23,7 @@ const REDACTION_NOTE = [
  * 旧口径：写到指定插件目录的 diagnostics/ 下。保留原签名与返回结构，
  * 既有调用方与测试不动。
  */
+
 export async function writeDiagnosticsFiles(
   port: FilePort,
   pluginDir: string,
@@ -74,3 +76,4 @@ export async function writeDiagnosticsToDataRoot(
     bytes: markdownBytes + jsonBytes,
   }
 }
+

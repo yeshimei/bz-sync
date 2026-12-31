@@ -74,6 +74,78 @@ export interface DeletionBatch {
   percent: number
 }
 
+/**
+ * 直连 WebDAV / S3 存储（不经过 bz-sync 服务端）。T2 只启用 webdav；s3 字段为 T3 预留。
+ * 凭据只在本机 settings（data.json）；不进日志/诊断/台账。
+ */
+export interface StorageConfig {
+  id: string
+  name: string
+  kind: 'webdav' | 's3'
+  autoSync: boolean
+  /** WebDAV 根 URL，或 S3 endpoint；不含内嵌凭据/query/hash */
+  endpoint: string
+  /** 用户前缀（去首尾斜杠，可空）；store key = `<prefix>/bz-sync/v1/<spaceId>/...` */
+  prefix?: string
+  /** WebDAV Basic 认证（应用密码） */
+  username?: string
+  password?: string
+  /** S3（T3 用；T2 设置页不提供） */
+  bucket?: string
+  region?: string
+  urlStyle?: 'path' | 'virtual'
+  accessKeyId?: string
+  secretAccessKey?: string
+  sessionToken?: string
+  /** 同步空间码 BZS1.<spaceId>.<spaceKey>；未加入空间时缺省。仅本机保存，绝不上传/记日志 */
+  spaceCode?: string
+  /** 显式允许非 localhost 的 http:// 端点（凭据会明文传输；仅可信局域网） */
+  allowInsecureHttp?: boolean
+  lastSyncAt?: number
+  /** 最近一次同步失败分类码（安全摘要，不含凭据/内容） */
+  lastError?: string
+}
+
+/** 直连存储的某台设备摘要（来自远端 manifest 头；供同步中心显示）。 */
+export interface StorageDeviceStatus {
+  deviceId: string
+  deviceName: string
+  platform: Platform
+  rev: number
+  /** 是否本机在这个空间里的存储身份 */
+  isSelf: boolean
+}
+
+export interface StorageStatus {
+  storage: StorageConfig
+  syncing: boolean
+  lastSyncAt?: number
+  lastError?: string
+  devices: StorageDeviceStatus[]
+  /** 被回滚检测拒收的设备（remote-rollback）：需用户确认后接受回退 */
+  blocked: Array<{ deviceId: string; deviceName: string; rev: number; observedRev: number }>
+}
+
+
+export interface DeletionBatchEntry {
+  path: string
+  /** 审批时本地文件 hash（用于确认删除时核对是否已改；本地批次为删除前基线 hash） */
+  hash: string
+}
+
+/** 待确认删除批次：持久化在插件 .store，不进笔记库/不同步，直到用户处理或对端已不再要求删除。 */
+export interface DeletionBatch {
+  id: string
+  direction: DeletionBatchDirection
+  peerId: string
+  peerName: string
+  createdAt: number
+  files: DeletionBatchEntry[]
+  count: number
+  total: number
+  percent: number
+}
+
 /** 文件历史版本：内容在 blobs 里按 hash 存，索引只记元信息。 */
 export interface VersionEntry {
   path: string
@@ -152,6 +224,9 @@ export interface Settings {
   p2pAutoReconnect: boolean
   /** P2P 信令 MQTT 地址；空数组用内置默认公共 broker，可填自建 wss 地址 */
   p2pRelayUrls: string[]
+  /** 直连存储（WebDAV/S3）；可选以兼容旧 data.json 与旧测试手写字面量，normalize 后总是数组 */
+  storages?: StorageConfig[]
+
 }
 
 export const MAX_MERGE_BYTES = 2 * 1024 * 1024

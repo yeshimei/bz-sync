@@ -29,6 +29,8 @@ import type { SyncHost } from '../host'
 import { peerConnectionState } from '../../core/diagnosis'
 import type { ConflictRecord, LedgerEntry } from '../../core/types'
 import { formatBytes, formatDateTime, formatRelative } from '../common'
+import { StorageSpaceModal } from '../modals/storage'
+import { storageEndpointLabel, storageErrorText } from '../storage-ui'
 
 type OverviewState = 'idle' | 'syncing' | 'paused' | 'offline' | 'conflict'
 
@@ -138,9 +140,49 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ]),
     )
 
+    const storages = status.storages ?? []
+    if (storages.length > 0) root.append(renderStoragesCard(storages))
+
     recentStack = h('div', { cls: 'bz-sync-stack' })
     root.append(card({ children: [cardHeader(t('overview.lastRecord')), recentStack] }))
     void loadRecent()
+  }
+
+
+  function renderStoragesCard(storages: NonNullable<ReturnType<SyncHost['engine']['status']>['storages']>): HTMLElement {
+    return card({
+      children: [
+        cardHeader(t('storage.heading'), [
+          inkButton({
+            label: t('storage.space'),
+            onClick: () => {
+              const first = storages[0]?.storage.id
+              if (!first) return
+              new StorageSpaceModal(host, first, () => render()).open()
+            },
+          }),
+        ]),
+        stack(
+          storages.map((item) =>
+            row({
+              title: item.storage.name || item.storage.endpoint,
+              meta: [
+                storageEndpointLabel(item.storage),
+                item.syncing ? t('storage.syncing') : lastSyncText(item.lastSyncAt),
+                item.devices.length > 0 ? t('storage.devices', { n: item.devices.length }) : '',
+                item.lastError ? storageErrorText(t, item.lastError) : '',
+              ].filter(Boolean).join(' · '),
+              actions: [
+                button('plain', {
+                  label: t('storage.sync'),
+                  onClick: () => void host.syncStorage?.(item.storage.id).then(() => render()),
+                }),
+              ],
+            }),
+          ),
+        ),
+      ],
+    })
   }
 
   function renderStatusCard(

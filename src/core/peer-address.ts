@@ -6,6 +6,7 @@ export type PeerAddressSource = 'current' | 'last-good' | 'discovered'
 
 export interface PeerAddressCandidate {
   /** 归一后的 host:port；p2p 设备为 `p2p:<deviceId>` */
+
   address: string
   source: PeerAddressSource
 }
@@ -22,6 +23,7 @@ function normalizeCandidateAddress(raw: string | undefined): string {
   return normalizeP2pAddress(raw) || normalizeAddress(String(raw ?? ''))
 }
 
+
 /** 候选顺序：当前 address → 上次可用 lastGoodAddress → 最近发现且 deviceId 匹配的 lastDiscoveredAddress。
  *  非法值丢弃；归一后相同只留第一次出现的那项。 */
 export function peerAddressCandidates(
@@ -32,6 +34,7 @@ export function peerAddressCandidates(
   const add = (raw: string | undefined, source: PeerAddressSource): void => {
     if (!raw) return
     const address = normalizeCandidateAddress(raw)
+
     if (!address || seen.has(address)) return
     seen.add(address)
     out.push({ address, source })

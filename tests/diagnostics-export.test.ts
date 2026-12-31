@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { writeDiagnosticsFiles, writeDiagnosticsToDataRoot } from '../src/platform/diagnostics-export'
+
 import { MemoryPort } from './helpers/memory-port'
 
 describe('writeDiagnosticsFiles', () => {
@@ -51,3 +52,4 @@ describe('writeDiagnosticsToDataRoot', () => {
     expect(port.text(written.jsonPath)).toBe('{"ok":true}\n')
   })
 })
+
