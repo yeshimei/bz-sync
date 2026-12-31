@@ -1097,6 +1097,69 @@ export class SyncEngine {
     return report
   }
 
+  /**
+   * H3 接缝：用调用方提供的 PeerTransport（如设备端 hub transport）跑一轮与 LAN peer 完全相同的
+   * runPeerSync（规划/合并/冲突/删除保护/基线更新语义都不变）。
+   * - hub peer 不写入 settings.peers；基线仍存 state.peers[peer.id]（与 LAN 相同，靠 setPeerBase）。
+   * - 成功才由 runPeerSync 更新基线；stale/401/网络错误在 commit/同步抛错时本轮不更新基线。
+   * - peer 配置由 H6 调用方构造（id 必须等于 transport.state() 的 deviceId；建议 hubPeerId(vaultId)）。
+   * - 不接入 syncAll/自动重试队列（H6 再驱）；LAN 的 syncPeer/attemptPeerSync/runPeerSync 未改动。
+   */
+  async syncHubPeer(
+    peer: PeerConfig,
+    transport: PeerTransport,
+    manual = false,
+  ): Promise<SyncReport> {
+    const settings = this.deps.settings()
+    const at = Date.now()
+    const report: SyncReport = {
+      peerId: peer.id,
+      ok: false,
+      pulled: 0,
+      pushed: 0,
+      deletedLocal: 0,
+      deletedRemote: 0,
+      merged: 0,
+      conflicts: 0,
+      at,
+    }
+    if (this.syncingPeers.has(peer.id)) {
+      report.error = 'busy'
+      return report
+    }
+    if (manual) this.beginManualSync(peer.id)
+    this.syncingPeers.add(peer.id)
+    this.deps.onStatus()
+    let holdingLocalWrite = false
+    try {
+      const acquired = await this.localWrite.enterOutbound()
+      if (!acquired || this.disposed) {
+        report.error = 'disposed'
+        return report
+      }
+      holdingLocalWrite = true
+      await this.scanAll({ recover: true })
+      await this.runPeerSync(peer, transport, report, settings, at, manual)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      report.error = message
+      this.lastError = message
+      await this.ledger.append({
+        at,
+        peerId: peer.id,
+        peerName: peer.name,
+        action: 'error',
+        result: 'fail',
+        detail: message,
+      })
+    } finally {
+      if (holdingLocalWrite) this.localWrite.leave('outbound')
+      this.syncingPeers.delete(peer.id)
+      this.deps.onStatus()
+    }
+    return report
+  }
+
   /** 在一个地址上完成一轮同步：WS 优先，传输失败只对当轮回退 HTTP（不写回 transport）。 */
   private async attemptPeerSync(
     peer: PeerConfig,
@@ -1491,12 +1554,21 @@ export class SyncEngine {
       const initialRemote = await client.state()
       verifyRemote(initialRemote)
       let remote = initialRemote
+      const pendingBefore = this.deps.state.pendingPush.filter((entry) => entry.peerId === peer.id)
+      const hadPending = pendingBefore.length > 0
+      // 仅当该 peer 的 pending 全部来自显式冲突解决（resolved 标记）时，才让 Hub commitPending 先提交；
+      // 未标记/旧/混合/未解决的 pending 仍走原 payload 权威规划，绝不被 flushPending 的 staged 强推覆盖远端。
+      const pendingAllResolved = hadPending && pendingBefore.every((entry) => entry.resolved === true)
       const isStoragePeer = expectedRemoteDeviceId !== peer.id
-      const hadPending = this.deps.state.pendingPush.some((entry) => entry.peerId === peer.id)
+
       if (hadPending) {
-        const pendingBefore = this.deps.state.pendingPush.filter((entry) => entry.peerId === peer.id)
 
         await this.flushPending(client, peer)
+        // H3 复核修复：Hub 的 putFile/deleteFile/putData 只 stage，不立即写远端；冲突解决写回的 pendingPush
+        // 若只等普通 commit（payload 仅 agreed）会在重新规划时再次被判冲突，pending 永远不提交。
+        // 可选接缝：只有实现 commitPending 的 transport（Hub）才在 flushPending 后先提交这些 pending 变更；
+        // LAN/Ws 不实现 → 完全零行为变化。失败时抛错，本轮不更新基线，下一轮重新 state/规划（本地内容保留）。
+        if (pendingAllResolved && client.commitPending) await client.commitPending()
         // pending 推送可能改变对端清单：写入后重新取 state 并再次核对身份
         remote = await client.state()
         verifyRemote(remote)
@@ -1647,10 +1719,15 @@ export class SyncEngine {
         }
       }
 
-      // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判
+      // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判。
+      // H3 复核修复：conflict（含 delete-modify）的本地 tombstone 不能记为 agreed[path]=''，否则 commit payload
+      // 会带上删除并覆盖远端修改（LAN/hub 共用）。这里只影响 agreed/基线汇总，不改 plans/applyFilePlan/合并。
+      const conflictPaths = new Set(
+        plans.filter((item) => item.action === 'conflict').map((item) => item.path),
+      )
       for (const [path, meta] of Object.entries(this.deps.state.files)) {
         if (meta.deleted) {
-          if (base[path]) agreed[path] = ''
+          if (base[path] && !conflictPaths.has(path)) agreed[path] = ''
           continue
         }
         const remoteMeta = remote.files[path]
@@ -1741,6 +1818,16 @@ export class SyncEngine {
       })
       if (report.conflicts > 0 && settings.notifyOnConflict) {
         this.deps.notifyConflicts?.(report.conflicts)
+      }
+      // H4：只读成功（0-op commit）后显式确认设备游标；有 ops 的 commit 已由 server 设 cursor。
+      // 只在本轮 report.ok/无新冲突/基线+state 已保存后调用；best-effort：失败只记日志，不 fail 本轮、
+      // 不回滚基线，也不自动循环重试（下一轮成功会再确认）。LAN/Ws 未实现该可选方法 → 零行为变化。
+      if (report.conflicts === 0 && client.confirmCursor) {
+        try {
+          await client.confirmCursor(remote.rev)
+        } catch (error) {
+          this.deps.log(`cursor confirm failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
     } finally {
       await client.unlock()
@@ -2087,6 +2174,23 @@ export class SyncEngine {
     return set
   }
 
+  /** 空设备收到远端 data collections 时，让 adapter 按已知 key 规则建立空集合（仍需 adapter 写回本地文件）。 */
+  private async discoverDataSet(collection: string): Promise<DataRecordSet | undefined> {
+    for (const adapter of this.adapters) {
+      if (!adapter.discover) continue
+      try {
+        const set = await adapter.discover(collection, this.deps.port, this.deps.configDir)
+        if (!set || set.key !== collection) continue
+        this.dataSets.set(collection, set)
+        this.dataPaths.add(set.path)
+        return set
+      } catch (error) {
+        this.deps.log(`data discover failed (${adapter.id}): ${String(error)}`)
+      }
+    }
+    return undefined
+  }
+
   private entry(
     peer: PeerConfig,
     action: LedgerEntry['action'],
@@ -2199,7 +2303,7 @@ export class SyncEngine {
       const existing = this.dataSets.get(key)
       if (existing && !existing.valid) continue
       // 本地整份删掉、对面还有记录时，也要为这个集合建一个空壳来接/做冲突
-      const set = existing ?? this.ensureDataSet(key)
+      const set = existing ?? this.ensureDataSet(key) ?? (await this.discoverDataSet(key))
       if (!set) continue
       const remoteBucket = remote.data[key] ?? {}
       const remoteDeleted = remote.dataDeleted[key] ?? {}
@@ -2433,6 +2537,11 @@ export class SyncEngine {
         setLocalRecord(this.deps.state, key, id, hash)
         await this.blobs.putText(hash, canonical(record))
       }
+      // 远端删除已在 set.records 里被移除的记录：本地 state.data 也要跟着清掉并记入 dataDeleted，
+      // 否则重写文件后 state.data 仍留着已不存在的记录哈希（下一轮扫描因 fileHash/mtime 未变不会纠正）。
+      for (const id of Object.keys(this.deps.state.data[key] ?? {})) {
+        if (!set.records.has(id)) setLocalRecord(this.deps.state, key, id, null)
+      }
     } catch {
       /* 文件被删 */
     }
@@ -2483,7 +2592,7 @@ export class SyncEngine {
       )
       setLocalFile(this.deps.state, item.path, null)
     }
-    this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path })
+    this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path, resolved: true })
     await this.conflicts.markResolved(id, choice)
     await this.deps.saveState()
     await this.ledger.append({
@@ -2547,6 +2656,7 @@ export class SyncEngine {
         path: item.path,
         collection: item.path,
         id: item.recordId,
+        resolved: true,
       })
       await this.conflicts.markResolved(id, keep)
       await this.deps.saveState()
@@ -2576,6 +2686,7 @@ export class SyncEngine {
       path: item.path,
       collection: item.path,
       id: item.recordId,
+      resolved: true,
     })
     await this.conflicts.markResolved(id, 'custom')
     await this.deps.saveState()
@@ -2606,7 +2717,7 @@ export class SyncEngine {
    * - 远端批次：取消删除；对这些路径重置对端基线并排入重新推送，让对端恢复文件；批次关闭不再弹。
    * - 本机批次：不传播删除；把缺失路径从本地清单/各 peer 基线移除并安排从对端拉回（若对端有）；批次关闭。
    */
-  async keepDeletionBatch(id: string): Promise<boolean> {
+  async keepDeletionBatch(id: string, hubTransport?: PeerTransport): Promise<boolean> {
     return this.runLocalWrite(async () => {
     await this.deletionBatches.load()
     const batch = this.deletionBatches.find(id)
@@ -2615,20 +2726,56 @@ export class SyncEngine {
     const batchPaths = new Set(batch.files.map((entry) => entry.path))
     if (batch.direction === 'remote') {
       const storagePeer = this.parseStoragePeerId(batch.peerId)
-      const peerExists =
+      const peerKnown =
         this.deps.settings().peers.some((peer) => peer.id === batch.peerId) ||
         (storagePeer !== null && (this.deps.settings().storages ?? []).some((item) => item.id === storagePeer.storageId))
+      const isHubPeer = batch.peerId.startsWith('hub:')
+      let hubRemote: Manifest | undefined
+      if (hubTransport) {
+        // H4：hub peer 的 keep 必须用 hub transport 重读当前清单并核对身份；失败/身份不符 fail-safe 保留批次。
+        try {
+          hubRemote = await hubTransport.state()
+        } catch {
+          this.deps.log(`keep deletion batch ${id}: hub state unavailable`)
+          return false
+        }
+        if (hubRemote.protocol !== 1 || hubRemote.deviceId !== batch.peerId) {
+          this.deps.log(`keep deletion batch ${id}: hub identity mismatch`)
+          return false
+        }
+      } else if (isHubPeer) {
+        this.deps.log(`keep deletion batch ${id}: hub transport required`)
+        return false
+      }
+      const peerExists = peerKnown || hubRemote !== undefined
 
       const peerBase = state.peers[batch.peerId]
       for (const entry of batch.files) {
         const exists = await this.deps.port.exists(entry.path)
         if (!exists) continue
+        const localMeta = state.files[entry.path]
+        const localHash = localMeta && !localMeta.deleted ? localMeta.hash : ''
+        if (hubRemote) {
+          // 远端已不再删除（可能被别的新一代恢复/改过）：不强制 push 本地旧版本，不动基线，交给下一轮
+          // 正常 plan 做 merge/冲突；若内容已相同则无需 pending。避免 keep 覆盖他人新内容。
+          const remoteFile = hubRemote.files[entry.path]
+          if (remoteFile && !remoteFile.deleted && remoteFile.hash !== localHash) continue
+        }
         if (peerBase?.files) delete peerBase.files[entry.path]
         if (peerExists && state.files[entry.path] && !state.files[entry.path]!.deleted) {
+          const remoteFile = hubRemote?.files[entry.path]
+          if (remoteFile && !remoteFile.deleted && remoteFile.hash === localHash) continue
           const already = state.pendingPush.some(
             (pending) => pending.peerId === batch.peerId && pending.kind === 'file' && pending.path === entry.path,
           )
-          if (!already) state.pendingPush.push({ peerId: batch.peerId, kind: 'file', path: entry.path })
+          if (!already) {
+            state.pendingPush.push({
+              peerId: batch.peerId,
+              kind: 'file',
+              path: entry.path,
+              ...(hubRemote ? { resolved: true } : {}),
+            })
+          }
         }
       }
     } else {
@@ -2662,7 +2809,7 @@ export class SyncEngine {
    * - 远端批次：仅删除清单内且当前本地 hash 仍等于审批 hash 的文件（回收站+版本快照）；已变更者转冲突不删。
    * - 本机批次：对仍缺的路径建立墓碑（删除并同步），已恢复的跳过。
    */
-  async confirmDeletionBatch(id: string): Promise<boolean> {
+  async confirmDeletionBatch(id: string, hubTransport?: PeerTransport): Promise<boolean> {
     return this.runLocalWrite(async () => {
       await this.deletionBatches.load()
       const batch = this.deletionBatches.find(id)
@@ -2678,29 +2825,39 @@ export class SyncEngine {
         const peer = settings.peers.find((item) => item.id === batch.peerId)
         const storagePeer = this.parseStoragePeerId(batch.peerId)
         const storageCfg = storagePeer ? (settings.storages ?? []).find((item) => item.id === storagePeer.storageId) : undefined
-        if (!peer && !(storagePeer && storageCfg)) {
-
+        if (!peer && !(storagePeer && storageCfg) && !(hubTransport && batch.peerId.startsWith('hub:'))) {
           await this.deletionBatches.remove(id)
           this.deps.onStatus()
           return false
         }
-        // R2（S6 review）：确认前向该 peer 取当前清单重算删除计划；对端已不再要求这一批 → 自动关闭不执行；
-        // 不可达/身份不符/部分失效 → fail-closed：不删、保留（或裁剪）批次，由用户刷新后重试。
         let remote: Manifest
-        try {
-          remote = peer
-            ? await this.fetchRemoteStateForConfirm(peer)
-            : await this.fetchStorageRemoteState(storagePeer!.deviceId, storageCfg!)
-
-        } catch {
-          this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+        if (hubTransport && batch.peerId.startsWith('hub:')) {
+          try {
+            remote = await hubTransport.state()
+          } catch {
+            this.deps.log(`confirm deletion batch ${id}: hub state unavailable`)
+            return false
+          }
+        } else if (batch.peerId.startsWith('hub:')) {
+          this.deps.log(`confirm deletion batch ${id}: hub transport required`)
           return false
+        } else {
+          try {
+            remote = peer
+              ? await this.fetchRemoteStateForConfirm(peer)
+              : await this.fetchStorageRemoteState(storagePeer!.deviceId, storageCfg!)
+          } catch {
+            this.deps.log(`confirm deletion batch ${id}: remote state unavailable`)
+            return false
+          }
         }
         if (remote.protocol !== 1) {
           this.deps.log(`confirm deletion batch ${id}: remote protocol mismatch`)
           return false
         }
-        if (remote.deviceId !== (peer ? peer.id : storagePeer!.deviceId)) {
+        const expectedDeviceId = batch.peerId.startsWith('hub:') ? batch.peerId : (peer ? peer.id : storagePeer!.deviceId)
+        if (remote.deviceId !== expectedDeviceId) {
+
           this.deps.log(`confirm deletion batch ${id}: remote identity mismatch`)
           return false
         }

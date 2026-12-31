@@ -179,6 +179,27 @@ export class ReaderAdapter implements DataAdapter {
   id = 'bz-reader'
   label = 'bz reader 书架'
 
+  async discover(key: string, port: FilePort, configDir: string): Promise<DataRecordSet | undefined> {
+    if (key !== 'bz-reader:books') return
+    const dir = await readDataDir(port, configDir)
+    return {
+      key: 'bz-reader:books',
+      label: 'bz reader · 书架',
+      path: `${dir}/bz-reader.json`,
+      format: 'json',
+      idField: 'id',
+      timestampField: 'updatedAt',
+      reloadPlugin: 'bz-reader',
+      records: new Map(),
+      order: [],
+      valid: true,
+      fileHash: '',
+      mtime: 0,
+      mergeRecord: (base, local, remote) => ({ record: mergeReaderBook(base, local, remote), conflicts: [] }),
+      labelOf: bookLabel,
+    }
+  }
+
   async detect(port: FilePort, configDir: string): Promise<DataRecordSet[]> {
     const dir = await readDataDir(port, configDir)
     const path = `${dir}/bz-reader.json`

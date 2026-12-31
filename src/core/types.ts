@@ -47,7 +47,15 @@ export interface SyncState {
   /** 数据集合文件的整体哈希缓存：文件没变就不重新解析 */
   dataFiles: Record<string, { hash: string; mtime: number; path?: string }>
   /** 冲突解决后要强制推给对面的条目（离线也能先记下） */
-  pendingPush: Array<{ peerId: string; kind: 'file' | 'record'; path: string; collection?: string; id?: string }>
+  pendingPush: Array<{
+    peerId: string
+    kind: 'file' | 'record'
+    path: string
+    collection?: string
+    id?: string
+    /** H3：仅冲突解决（resolveFileConflict/resolveRecordConflict）产生的 pending 标记；Hub 的 commitPending 只提交这些。 */
+    resolved?: boolean
+  }>
   peers: Record<string, PeerBase>
 }
 
@@ -187,6 +195,32 @@ export interface PeerConfig {
   lastDiscoveredAddress?: string
 }
 
+/**
+ * Hub 中继配置（仅存插件目录 data.json，不参与库内文件同步）。
+ * token / vk 为敏感凭据，绝不写入库内数据根或同步集合。
+ */
+export interface HubSettings {
+  /** Hub 基址（https 或反代前缀；normalizeHubUrl 归一，无尾斜杠） */
+  hubUrl: string
+  /** 16B base64url vaultId */
+  vaultId: string
+  /** 本设备 deviceToken（Bearer） */
+  token: string
+  /** 32B base64url Vault Key（恢复码） */
+  vk: string
+  /** 本设备在 Hub 注册的 deviceId */
+  deviceId: string
+  /** 是否随自动同步周期同步 Hub */
+  autoSync: boolean
+  /** 上次成功同步时间 */
+  lastSyncAt?: number
+  /** 最近错误码（如 quota-exceeded / rate-limited / device-revoked） */
+  lastError?: string
+  /** 最近观察到的 Hub 配额/已用字节（若配置了管理员工具状态查询） */
+  bytes?: number
+  quota?: number
+}
+
 export interface Settings {
   deviceName: string
   serverEnabled: boolean
@@ -226,6 +260,10 @@ export interface Settings {
   p2pRelayUrls: string[]
   /** 直连存储（WebDAV/S3）；可选以兼容旧 data.json 与旧测试手写字面量，normalize 后总是数组 */
   storages?: StorageConfig[]
+  /** Hub 中继同步配置（仅存插件 data.json） */
+  hub?: HubSettings
+  /** Hub 服务器地址草稿（未入空间前保存的非敏感地址） */
+  hubServerUrl?: string
 
 }
 

@@ -2,7 +2,8 @@
 import { randomHex } from './crypto'
 import { normalizeAddress, normalizeErrorCode } from './diagnosis'
 import { parseSpaceCode } from '../platform/storage-crypto'
-import type { PeerConfig, Platform, Settings, StorageConfig } from './types'
+import { fromBase64Url, isHubVaultId, normalizeHubUrl } from './hub-protocol'
+import type { HubSettings, PeerConfig, Platform, Settings, StorageConfig } from './types'
 
 
 export const DEFAULT_PORT = 8747
@@ -333,6 +334,31 @@ function normalizeStorage(raw: unknown, previous: StorageConfig | undefined, use
  * 直连存储设置归一：非数组 → []；坏条目安全丢弃；`password/accessKeyId/secretAccessKey/sessionToken`
  * 留空或缺失时沿用 previous 同 id 的值；非法 spaceCode 清空（保留条目）；id 重复时重新生成。
  */
+
+export function normalizeHubSettings(value: unknown): HubSettings | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const raw = value as Record<string, unknown>
+  const hubUrl = normalizeHubUrl(typeof raw.hubUrl === 'string' ? raw.hubUrl : '')
+  const vaultId = typeof raw.vaultId === 'string' && isHubVaultId(raw.vaultId) ? raw.vaultId : null
+  const token = typeof raw.token === 'string' ? raw.token.trim() : ''
+  const vkBytes = typeof raw.vk === 'string' ? fromBase64Url(raw.vk) : null
+  const deviceId = typeof raw.deviceId === 'string' ? raw.deviceId : ''
+  if (!hubUrl || !vaultId || !token || !vkBytes || vkBytes.length !== 32) return undefined
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(deviceId) || deviceId === '__proto__') return undefined
+  return {
+    hubUrl,
+    vaultId,
+    token,
+    vk: raw.vk as string,
+    deviceId,
+    autoSync: raw.autoSync !== false,
+    ...(typeof raw.lastSyncAt === 'number' ? { lastSyncAt: raw.lastSyncAt } : {}),
+    ...(typeof raw.lastError === 'string' && raw.lastError ? { lastError: raw.lastError } : {}),
+    ...(typeof raw.bytes === 'number' ? { bytes: raw.bytes } : {}),
+    ...(typeof raw.quota === 'number' ? { quota: raw.quota } : {}),
+  }
+}
+
 export function normalizeStorages(raw: unknown, previous: StorageConfig[] = []): StorageConfig[] {
   if (!Array.isArray(raw)) return []
   const prevById = new Map(previous.map((item) => [item.id, item] as const))
@@ -359,6 +385,8 @@ export function normalizeSettings(
     ? value.peers.map(normalizePeer).filter((peer): peer is PeerConfig => Boolean(peer))
     : []
   const port = Number(value.port)
+  const normalizedHubSetting = normalizeHubSettings(value.hub)
+  const normalizedHubUrl = normalizeHubUrl(typeof value.hubServerUrl === 'string' ? value.hubServerUrl : '')
   return {
     deviceName: typeof value.deviceName === 'string' && value.deviceName.trim() ? value.deviceName.trim() : base.deviceName,
     serverEnabled: value.serverEnabled !== false,
@@ -420,6 +448,9 @@ export function normalizeSettings(
           .filter((item) => /^wss?:\/\/\S+$/.test(item))
       : [],
     storages: normalizeStorages(value.storages, previous?.storages ?? []),
+    ...(normalizedHubSetting ? { hub: normalizedHubSetting } : {}),
+    ...(normalizedHubUrl ? { hubServerUrl: normalizedHubUrl } : {}),
+
 
   }
 }

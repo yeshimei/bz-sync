@@ -122,3 +122,19 @@ export function createP2pInboundHandler(
     return { status: 200, text: sealed }
   }
 }
+
+/**
+ * P2P 发起连接判定（移植并固化 feat/webrtc d0a9cea 的「角色过期主动发起」语义到现有 P2P 栈）：
+ * - P2P peer 是本机 p2pRole 为 'client' 时主动发起，不依赖远端过期的 hasServer 标志；
+ *   远端角色翻转（旧 peer 记录 hasServer=true/false 过期）不会卡住或误发 client 连接。
+ * - 非 P2P peer 保持原有 hasServer 判定。
+ */
+export function shouldInitiateForPeer(
+  peer: { transport?: string; address: string; hasServer: boolean },
+  p2pRole: 'host' | 'client' | null,
+): boolean {
+  if (peer.transport === 'p2p' || peer.address.startsWith('p2p:')) {
+    return p2pRole === 'client'
+  }
+  return peer.hasServer
+}

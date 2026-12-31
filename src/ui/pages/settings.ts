@@ -1,3 +1,5 @@
+import { formatDateTime } from '../common'
+import { hubErrorI18nKey } from '../../platform/hub-client'
 /* ============================================================
  * bz sync · 设置页
  *
@@ -22,6 +24,7 @@ import {
 } from '../kit'
 import { openBackupModal } from '../modals/backup'
 import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
+import { HubModal } from '../modals/hub'
 import { storageEndpointLabel, storageErrorText } from '../storage-ui'
 
 /** 开关提交：写字段 → 落盘 → 可选回调（重启服务等）。 */
@@ -332,6 +335,71 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
+
+    /* Hub 中继与网络 */
+    const hubStatus = host.hubStatus?.()
+    let hubUrlDraft = hubStatus?.hubUrl || settings.hub?.hubUrl || settings.hubServerUrl || ''
+    const hubCard = card({
+      children: [
+        h('div', { cls: 'bz-sync-card-title', text: t('hub.heading') }),
+        stack([
+          h('div', { cls: 'bz-sync-row-meta', text: t('hub.desc') }),
+          field({
+            label: t('hub.field.hubUrl'),
+            value: hubUrlDraft,
+            placeholder: t('hub.field.hubUrlPlaceholder'),
+            mono: true,
+            onChange: (v) => (hubUrlDraft = v),
+          }).root,
+          h('div', { cls: 'bz-sync-settings-actions' }, [
+            button('plain', {
+              label: t('hub.action.test'),
+              onClick: () => void host.testHub?.(hubUrlDraft).then((r) => {
+                if (r?.ok) host.notify(t('hub.test.ok', { version: r.version || '1' }))
+                else host.notify(t(hubErrorI18nKey(r?.code ?? 'network')), 6000)
+              }),
+            }),
+            button('ink', {
+              label: t('hub.action.open'),
+              onClick: () => new HubModal(host, render).open(),
+            }),
+          ]),
+          hubStatus && hubStatus.configured
+            ? row({
+                title: t('hub.status.connected'),
+                meta: [
+                  hubStatus.vaultId,
+                  hubStatus.lastSyncAt ? formatDateTime(hubStatus.lastSyncAt) : t('storage.neverSynced'),
+                  hubStatus.lastError ? t(hubErrorI18nKey(hubStatus.lastError), { code: hubStatus.lastError }) : '',
+                ].filter(Boolean).join(' · '),
+                actions: [
+                  button('plain', {
+                    label: hubStatus.syncing ? t('hub.action.syncing') : t('hub.action.sync'),
+                    onClick: () => void host.syncHubNow?.().then(() => render()),
+                  }),
+                ],
+              })
+            : h('div', { cls: 'bz-sync-row-meta', text: t('hub.status.notConfigured') }),
+          ...(settings.hub
+            ? [
+                settingRow({
+                  title: t('hub.autoSync'),
+                  desc: t('hub.autoSyncDesc'),
+                  control: switchControl({
+                    checked: settings.hub.autoSync,
+                    onChange: (next) => {
+                      if (settings.hub) settings.hub.autoSync = next
+                      void host.saveSettings().then(() => render())
+                    },
+                  }),
+                }),
+              ]
+            : []),
+          h('div', { cls: 'bz-sync-row-meta', text: t('hub.localOnly') }),
+        ]),
+      ],
+    })
+
     /* 数据与备份 */
     const rootPath = host.getDataRoot()
     const dataCard = card({
@@ -460,7 +528,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
-    root.append(localCard, scopeCard, networkCard, storageCard, dataCard, retentionCard, advancedCard, maintCard)
+    root.append(localCard, scopeCard, networkCard, storageCard, hubCard, dataCard, retentionCard, advancedCard, maintCard)
   }
 
   render()

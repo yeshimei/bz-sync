@@ -181,4 +181,34 @@ export interface SyncHost {
   previewStorageJoin?(id: string, rawCode: string): Promise<StorageJoinPreview>
   joinStorageSpace?(id: string, rawCode: string): Promise<boolean>
   acceptStorageRollback?(storageId: string, deviceId: string): Promise<boolean>
+
+  // ── Hub 中继（配置与凭据仅存 data.json）──
+  openHubModal?(prefillLink?: string): void
+  hubStatus?(): HubStatusView
+  testHub?(hubUrl?: string): Promise<{ ok: boolean; version?: string; code?: string }>
+  saveHubServerUrl?(hubUrl: string): Promise<{ ok: boolean; code?: string }>
+  joinHubInvite?(link: string): Promise<{ ok: boolean; code?: string }>
+  createHubVault?(opts: { hubUrl: string; adminToken: string }): Promise<{ ok: boolean; code?: string }>
+  connectHubWithToken?(opts: {
+    hubUrl: string
+    vaultId: string
+    token: string
+    vk: string
+    deviceId?: string
+  }): Promise<{ ok: boolean; code?: string }>
+  inviteToHub?(ttlSec?: number): Promise<{ ok: boolean; code?: string; link?: string; expiresAt?: number }>
+  syncHubNow?(): Promise<{ ok: boolean; code?: string }>
+  disconnectHub?(): Promise<void>
+
+}
+
+export interface HubStatusView {
+  configured: boolean
+  hubUrl: string
+  vaultId: string
+  deviceId: string
+  autoSync: boolean
+  syncing: boolean
+  lastSyncAt?: number
+  lastError?: string
 }

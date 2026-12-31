@@ -1,3 +1,17 @@
+
+import { requestUrl as obsRequestUrl } from 'obsidian'
+import { HubPeerTransport, hubPeerId } from './platform/hub-transport'
+import type { HubBlobHttpFn } from './platform/hub-blob-client'
+import { fromBase64Url, normalizeHubUrl, toBase64Url } from './core/hub-protocol'
+import {
+  HubApiError,
+  extractHubErrorCode,
+  hubAdminCreateVault,
+  hubEnrollFromLink,
+  hubErrorI18nKey,
+  hubHealth,
+  hubRequestInviteLink,
+} from './platform/hub-client'
 /**
  * bz sync 插件入口：把 Obsidian 的事件、设置、界面和同步引擎接起来。
  * 引擎与 UI 都不依赖 Obsidian 的具体实现，平台差异只在这一层和 platform/ 里。
@@ -44,7 +58,7 @@ import { LanPairingStore, type LanPairPendingView } from './platform/lan-pairing
 import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
 import { P2pLink, type JoinRoomFn } from './platform/p2p-link'
 import { p2pPairPassword, p2pPairRoomId, p2pPassword, p2pRoomId } from './platform/p2p-room'
-import { createP2pInboundHandler } from './platform/p2p-adapter'
+import { createP2pInboundHandler, shouldInitiateForPeer } from './platform/p2p-adapter'
 import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
@@ -63,6 +77,7 @@ import { openChangelogModal } from './ui/modals/changelog'
 import type { SyncHost } from './ui/host'
 import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
 import { StorageSpaceModal } from './ui/modals/storage'
+import { HubModal } from './ui/modals/hub'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
 import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
 import { createRemoteStore } from './platform/storage-store'
@@ -227,6 +242,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.registerObsidianProtocolHandler('bz-sync-space', (params) => {
       void this.handleSpaceParams(params)
     })
+    this.registerObsidianProtocolHandler('bz-sync-hub', (params) => {
+      void this.handleHubInviteParams(params)
+    })
 
     this.port = new VaultPort(this.app)
     // 数据根：归一指针、建固定子目录与 manifest；把旧插件目录下的 .store 整体迁到数据根
@@ -271,10 +289,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         if (!http) throw new Error('p2p-unavailable')
         return new PeerClient({ ...opts, http })
       },
-      shouldInitiate: (peer) => {
-        if (peer.transport === 'p2p') return this.p2pRole === 'client'
-        return peer.hasServer
-      },
+      shouldInitiate: (peer) => shouldInitiateForPeer(peer, this.p2pRole),
       notifyConflicts: (count) => {
         this.notify(this.t('toast.conflict', { n: count }), 6000)
         this.emitDomain()
@@ -301,6 +316,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.app.workspace.onLayoutReady(() => {
       void this.initEngine()
     })
+    this.registerInterval(window.setInterval(() => {
+      if (this.settings.autoSync && this.settings.hub?.token && this.settings.hub.autoSync) void this.runHubSync(false)
+    }, Math.max(15, this.settings.syncIntervalSec || 60) * 1000))
     if (!this.isMobile) {
       this.registerInterval(window.setInterval(() => this.watchPairRequests(), 1_000))
     }
@@ -1192,10 +1210,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   async syncAll(): Promise<void> {
     const reports = await this.engine.syncAll(true)
+    let hubResult: { ok: boolean; code?: string } | null = null
+    if (this.settings.hub?.token) hubResult = await this.runHubSync(true)
     const failed = reports.find((report) => report.error)
     if (failed?.error) {
       this.notify(this.syncErrorText(failed.error), 7000)
-    } else if (reports.length > 0) {
+    } else if (hubResult && !hubResult.ok) {
+      this.notify(uiT(hubErrorI18nKey(hubResult.code ?? 'network')), 7000)
+    } else if (reports.length > 0 || hubResult?.ok) {
       this.notify(this.t('toast.syncDone'))
     }
     this.updateStatus()
@@ -1543,6 +1565,279 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     })
     return { status: res.status, headers: res.headers, bytes: new Uint8Array(res.arrayBuffer) }
 
+  }
+
+
+  // ── Hub 中继（接入引擎 syncHubPeer 接缝；凭据只存插件 data.json）──
+  private hubSyncing = false
+
+  private hubHttp(): HubBlobHttpFn {
+    return async (req) => {
+      let body: ArrayBuffer | undefined
+      if (req.body) {
+        const buf = new ArrayBuffer(req.body.byteLength)
+        new Uint8Array(buf).set(req.body)
+        body = buf
+      }
+      const res = await obsRequestUrl({
+        url: req.url,
+        method: req.method,
+        headers: req.headers,
+        ...(body !== undefined ? { body } : {}),
+        throw: false,
+      })
+      const headers: Record<string, string | undefined> = {}
+      for (const [k, v] of Object.entries(res.headers ?? {})) headers[k.toLowerCase()] = v
+      return { status: res.status, headers, body: new Uint8Array(res.arrayBuffer) }
+    }
+  }
+
+  private buildHubTransport(): HubPeerTransport {
+    const cfg = this.settings.hub
+    if (!cfg) throw new Error('hub-not-configured')
+    const vk = fromBase64Url(cfg.vk)
+    if (!vk || vk.length !== 32) throw new Error('bad-vk')
+    return new HubPeerTransport({
+      hubUrl: cfg.hubUrl,
+      vaultId: cfg.vaultId,
+      token: cfg.token,
+      vk,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      http: this.hubHttp(),
+    })
+  }
+
+  async runHubSync(manual: boolean): Promise<{ ok: boolean; code?: string }> {
+    const cfg = this.settings.hub
+    if (!cfg?.token) return { ok: false, code: 'hub-not-configured' }
+    if (this.hubSyncing) return { ok: false, code: 'busy' }
+    this.hubSyncing = true
+    this.updateStatus()
+    try {
+      const transport = this.buildHubTransport()
+      try {
+        const peer: PeerConfig = {
+          id: hubPeerId(cfg.vaultId),
+          name: this.t('hub.device.name'),
+          address: cfg.hubUrl,
+          token: cfg.token,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          hasServer: false,
+          autoSync: cfg.autoSync,
+          transport: 'http' as const,
+        }
+        const report = await this.engine.syncHubPeer(peer, transport, manual)
+        const current = this.settings.hub
+        if (current && current.vaultId === cfg.vaultId && current.token === cfg.token) {
+          if (report.ok) {
+            current.lastSyncAt = Date.now()
+            delete current.lastError
+          } else {
+            current.lastError = report.error ?? 'network'
+          }
+          await this.saveSettings()
+        }
+        this.updateStatus()
+        this.emitDomain()
+        return report.ok ? { ok: true } : { ok: false, code: report.error ?? 'network' }
+      } finally {
+        transport.close()
+      }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      if (this.settings.hub) {
+        this.settings.hub.lastError = code
+        try {
+          await this.saveSettings()
+        } catch {
+          /* 忽略写盘失败 */
+        }
+      }
+      this.updateStatus()
+      return { ok: false, code }
+    } finally {
+      this.hubSyncing = false
+      this.updateStatus()
+    }
+  }
+
+  hubStatus() {
+    const cfg = this.settings.hub
+    const baseUrl = cfg?.hubUrl ?? this.settings.hubServerUrl ?? ''
+    return {
+      configured: Boolean(cfg?.token),
+      hubUrl: baseUrl,
+      vaultId: cfg?.vaultId ?? '',
+      deviceId: cfg?.deviceId ?? '',
+      autoSync: cfg?.autoSync ?? true,
+      syncing: this.hubSyncing,
+      ...(cfg?.lastSyncAt !== undefined ? { lastSyncAt: cfg.lastSyncAt } : {}),
+      ...(cfg?.lastError ? { lastError: cfg.lastError } : {}),
+    }
+  }
+
+  async testHub(hubUrl?: string): Promise<{ ok: boolean; version?: string; code?: string }> {
+    const target = normalizeHubUrl(hubUrl ?? this.settings.hub?.hubUrl ?? this.settings.hubServerUrl ?? '')
+    if (!target) return { ok: false, code: 'hub-url' }
+    try {
+      const health = await hubHealth(this.hubHttp(), target)
+      return { ok: true, version: health.version }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async saveHubServerUrl(hubUrl: string): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(hubUrl)
+    if (!target) return { ok: false, code: 'hub-url' }
+    this.settings.hubServerUrl = target
+    await this.saveSettings()
+    return { ok: true }
+  }
+
+  async joinHubInvite(link: string): Promise<{ ok: boolean; code?: string }> {
+    const deviceId = this.engine.deps.state.deviceId
+    const res = await hubEnrollFromLink(this.hubHttp(), {
+      link,
+      deviceId,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      now: Date.now(),
+    })
+    if (!res.ok) return { ok: false, code: res.code }
+    this.settings.hub = {
+      ...res.config,
+      autoSync: true,
+    }
+    this.settings.hubServerUrl = res.config.hubUrl
+    await this.saveSettings()
+    const first = await this.runHubSync(true)
+    this.notify(this.t('hub.join.success'))
+    return first.ok ? { ok: true } : { ok: true, code: first.code }
+  }
+
+  async createHubVault(opts: { hubUrl: string; adminToken: string }): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(opts.hubUrl)
+    if (!target) return { ok: false, code: 'hub-url' }
+    const vaultId = toBase64Url(randomBytes(16))
+    const vk = toBase64Url(randomBytes(32))
+    const deviceId = this.engine.deps.state.deviceId
+    try {
+      const created = await hubAdminCreateVault(this.hubHttp(), {
+        hubUrl: target,
+        adminToken: opts.adminToken.trim(),
+        vaultId,
+        deviceId,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+      })
+      this.settings.hub = {
+        hubUrl: target,
+        vaultId,
+        token: created.deviceToken,
+        vk,
+        deviceId,
+        autoSync: true,
+      }
+      this.settings.hubServerUrl = target
+      await this.saveSettings()
+      await this.runHubSync(true)
+      this.notify(this.t('hub.vault.created'))
+      return { ok: true }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async connectHubWithToken(opts: {
+    hubUrl: string
+    vaultId: string
+    token: string
+    vk: string
+    deviceId?: string
+  }): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(opts.hubUrl)
+    const vk = fromBase64Url(opts.vk.trim())
+    if (!target) return { ok: false, code: 'hub-url' }
+    if (!vk || vk.length !== 32 || !opts.token.trim()) return { ok: false, code: 'invite-invalid' }
+    const deviceId = opts.deviceId?.trim() || this.engine.deps.state.deviceId
+    const transport = new HubPeerTransport({
+      hubUrl: target,
+      vaultId: opts.vaultId.trim(),
+      token: opts.token.trim(),
+      vk,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      http: this.hubHttp(),
+    })
+    try {
+      await transport.state()
+      this.settings.hub = {
+        hubUrl: target,
+        vaultId: opts.vaultId.trim(),
+        token: opts.token.trim(),
+        vk: opts.vk.trim(),
+        deviceId,
+        autoSync: true,
+      }
+      this.settings.hubServerUrl = target
+      await this.saveSettings()
+      this.notify(this.t('hub.status.connected'))
+      return { ok: true }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    } finally {
+      transport.close()
+    }
+  }
+
+  async inviteToHub(ttlSec = 600): Promise<{ ok: boolean; code?: string; link?: string; expiresAt?: number }> {
+    const cfg = this.settings.hub
+    if (!cfg?.token) return { ok: false, code: 'hub-not-configured' }
+    try {
+      const res = await hubRequestInviteLink(this.hubHttp(), {
+        hubUrl: cfg.hubUrl,
+        deviceToken: cfg.token,
+        vaultId: cfg.vaultId,
+        vk: cfg.vk,
+        ttlSec,
+      })
+      return { ok: true, link: res.link, expiresAt: res.expiresAt }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async syncHubNow(): Promise<{ ok: boolean; code?: string }> {
+    return this.runHubSync(true)
+  }
+
+  async disconnectHub(): Promise<void> {
+    const cfg = this.settings.hub
+    if (cfg) await this.engine.forgetPeer(hubPeerId(cfg.vaultId))
+    this.settings.hub = undefined
+    await this.saveSettings()
+    this.updateStatus()
+    this.emitDomain()
+  }
+
+  openHubModal(prefillLink?: string): void {
+    new HubModal(this, () => {
+      this.updateStatus()
+      this.emitDomain()
+    }, prefillLink).open()
+  }
+
+  private async handleHubInviteParams(params: Record<string, string>): Promise<void> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (typeof value === 'string') query.append(key, value)
+    }
+    const link = `obsidian://bz-sync-hub?${query.toString()}`
+    this.openHubModal(link)
   }
 
   private cleanVaultPath(path: string): string {

@@ -31,6 +31,7 @@ import type { ConflictRecord, LedgerEntry } from '../../core/types'
 import { formatBytes, formatDateTime, formatRelative } from '../common'
 import { StorageSpaceModal } from '../modals/storage'
 import { storageEndpointLabel, storageErrorText } from '../storage-ui'
+import { hubErrorI18nKey } from '../../platform/hub-client'
 
 type OverviewState = 'idle' | 'syncing' | 'paused' | 'offline' | 'conflict'
 
@@ -142,12 +143,42 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
     const storages = status.storages ?? []
     if (storages.length > 0) root.append(renderStoragesCard(storages))
+    if (host.settings.hub?.token) root.append(renderHubCard())
 
     recentStack = h('div', { cls: 'bz-sync-stack' })
     root.append(card({ children: [cardHeader(t('overview.lastRecord')), recentStack] }))
     void loadRecent()
   }
 
+
+
+  function renderHubCard(): HTMLElement {
+    const hs = host.hubStatus?.()
+    return card({
+      children: [
+        cardHeader(t('hub.cardTitle'), [
+          inkButton({
+            label: t('hub.action.open'),
+            onClick: () => host.openHubModal?.(),
+          }),
+        ]),
+        row({
+          title: hs?.vaultId || t('hub.device.name'),
+          meta: [
+            hs?.hubUrl ?? '',
+            hs?.lastSyncAt ? lastSyncText(hs.lastSyncAt) : t('storage.neverSynced'),
+            hs?.lastError ? t(hubErrorI18nKey(hs.lastError), { code: hs.lastError }) : '',
+          ].filter(Boolean).join(' · '),
+          actions: [
+            button('plain', {
+              label: hs?.syncing ? t('hub.action.syncing') : t('hub.action.sync'),
+              onClick: () => void host.syncHubNow?.().then(() => render()),
+            }),
+          ],
+        }),
+      ],
+    })
+  }
 
   function renderStoragesCard(storages: NonNullable<ReturnType<SyncHost['engine']['status']>['storages']>): HTMLElement {
     return card({
