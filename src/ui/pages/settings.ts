@@ -1,3 +1,5 @@
+import { formatDateTime } from '../common'
+import { hubErrorI18nKey } from '../../platform/hub-client'
 /* ============================================================
  * bz sync · 设置页
  *
@@ -11,14 +13,19 @@ import type { PageCtx, PageHandle } from '../contract'
 import {
   button,
   card,
+  cardHeader,
   ConfirmDangerModal,
   field,
   h,
+  row,
   settingRow,
   stack,
   switchControl,
 } from '../kit'
 import { openBackupModal } from '../modals/backup'
+import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
+import { HubModal } from '../modals/hub'
+import { storageEndpointLabel, storageErrorText } from '../storage-ui'
 
 /** 开关提交：写字段 → 落盘 → 可选回调（重启服务等）。 */
 type SwitchCommit = (key: keyof Settings, after?: () => void) => (next: boolean) => void
@@ -256,6 +263,143 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
+
+    /* 直连存储（WebDAV / S3） */
+    const storageCard = card({
+      cls: 'bz-sync-storage-card',
+      children: [
+        cardHeader(t('storage.heading'), [
+          button('ink', {
+            label: t('storage.addWebdav'),
+            icon: 'plus',
+            onClick: () => new StorageEditModal(host, null, render).open(),
+          }),
+          button('plain', {
+            label: t('storage.addS3'),
+            onClick: () => new StorageEditModal(host, null, render, 's3').open(),
+          }),
+        ]),
+        stack([
+          h('div', { cls: 'bz-sync-row-meta', text: t('storage.desc') }),
+          ...((settings.storages ?? []).length === 0
+            ? [h('div', { cls: 'bz-sync-row-meta', text: t('storage.empty') })]
+            : (settings.storages ?? []).map((cfg) => {
+                const stItem = (host.engine.status().storages ?? []).find((item) => item.storage.id === cfg.id)
+                const metaParts = [
+                  storageEndpointLabel(cfg),
+                  cfg.spaceCode ? t('storage.space') : t('storage.err.space'),
+                  cfg.lastSyncAt ? t('storage.lastSuccess') : t('storage.neverSynced'),
+                  ...(stItem?.devices.length ? [t('storage.devices', { n: stItem.devices.length })] : []),
+                ]
+                if (cfg.lastError) metaParts.push(t('storage.lastError', { e: storageErrorText(t, cfg.lastError) }))
+                return row({
+                  title: cfg.name || cfg.endpoint,
+                  meta: metaParts.filter(Boolean).join(' · '),
+                  actions: [
+                    button('plain', {
+                      label: t('storage.test'),
+                      onClick: () => void host.testStorage?.(cfg.id).then((r) => {
+                        if (r && !r.ok) host.notify(t('storage.testFailed', { e: storageErrorText(t, r.code) }), 6000)
+                        render()
+                      }),
+                    }),
+                    button('plain', {
+                      label: t('storage.sync'),
+                      onClick: () => void host.syncStorage?.(cfg.id).then(() => render()),
+                    }),
+                    button('ink', {
+                      label: t('storage.space'),
+                      onClick: () => new StorageSpaceModal(host, cfg.id, render).open(),
+                    }),
+                    button('plain', {
+                      label: t('storage.edit'),
+                      onClick: () => new StorageEditModal(host, cfg, render).open(),
+                    }),
+                    button('danger', {
+                      label: t('storage.remove'),
+                      onClick: () => {
+                        new ConfirmDangerModal(ctx.app, {
+                          heading: t('confirm.dangerTitle'),
+                          description: cfg.name || cfg.endpoint,
+                          confirmLabel: t('storage.remove'),
+                          cancelLabel: t('action.cancel'),
+                          onConfirm: () => void host.removeStorage?.(cfg.id).then(() => render()),
+                        }).open()
+                      },
+                    }),
+                  ],
+                })
+              })),
+          h('div', { cls: 'bz-sync-row-meta', text: t('storage.localOnlyHint') }),
+        ]),
+      ],
+    })
+
+
+    /* Hub 中继与网络 */
+    const hubStatus = host.hubStatus?.()
+    let hubUrlDraft = hubStatus?.hubUrl || settings.hub?.hubUrl || settings.hubServerUrl || ''
+    const hubCard = card({
+      children: [
+        h('div', { cls: 'bz-sync-card-title', text: t('hub.heading') }),
+        stack([
+          h('div', { cls: 'bz-sync-row-meta', text: t('hub.desc') }),
+          field({
+            label: t('hub.field.hubUrl'),
+            value: hubUrlDraft,
+            placeholder: t('hub.field.hubUrlPlaceholder'),
+            mono: true,
+            onChange: (v) => (hubUrlDraft = v),
+          }).root,
+          h('div', { cls: 'bz-sync-settings-actions' }, [
+            button('plain', {
+              label: t('hub.action.test'),
+              onClick: () => void host.testHub?.(hubUrlDraft).then((r) => {
+                if (r?.ok) host.notify(t('hub.test.ok', { version: r.version || '1' }))
+                else host.notify(t(hubErrorI18nKey(r?.code ?? 'network')), 6000)
+              }),
+            }),
+            button('ink', {
+              label: t('hub.action.open'),
+              onClick: () => new HubModal(host, render).open(),
+            }),
+          ]),
+          hubStatus && hubStatus.configured
+            ? row({
+                title: t('hub.status.connected'),
+                meta: [
+                  hubStatus.vaultId,
+                  hubStatus.lastSyncAt ? formatDateTime(hubStatus.lastSyncAt) : t('storage.neverSynced'),
+                  hubStatus.lastError ? t(hubErrorI18nKey(hubStatus.lastError), { code: hubStatus.lastError }) : '',
+                ].filter(Boolean).join(' · '),
+                actions: [
+                  button('plain', {
+                    label: hubStatus.syncing ? t('hub.action.syncing') : t('hub.action.sync'),
+                    onClick: () => void host.syncHubNow?.().then(() => render()),
+                  }),
+                ],
+              })
+            : h('div', { cls: 'bz-sync-row-meta', text: t('hub.status.notConfigured') }),
+          ...(settings.hub
+            ? [
+                settingRow({
+                  title: t('hub.autoSync'),
+                  desc: t('hub.autoSyncDesc'),
+                  control: switchControl({
+                    checked: settings.hub.autoSync,
+                    onChange: (next) => {
+                      if (settings.hub) settings.hub.autoSync = next
+                      void host.saveSettings().then(() => render())
+                    },
+                  }),
+                }),
+              ]
+            : []),
+          h('div', { cls: 'bz-sync-row-meta', text: t('hub.localOnly') }),
+        ]),
+      ],
+    })
+
     /* 数据与备份 */
     const rootPath = host.getDataRoot()
     const dataCard = card({
@@ -384,7 +528,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       ],
     })
 
-    root.append(localCard, scopeCard, networkCard, dataCard, retentionCard, advancedCard, maintCard)
+    root.append(localCard, scopeCard, networkCard, storageCard, hubCard, dataCard, retentionCard, advancedCard, maintCard)
   }
 
   render()

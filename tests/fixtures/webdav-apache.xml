@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<multistatus xmlns="DAV:">
+  <response>
+    <href>/webdav/bz-sync/</href>
+    <propstat>
+      <prop><resourcetype><collection/></resourcetype></prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+  <response>
+    <href>/webdav/bz-sync/notes/</href>
+    <propstat>
+      <prop>
+        <resourcetype><collection/></resourcetype>
+        <getlastmodified>Thu, 18 Dec 2025 10:00:00 GMT</getlastmodified>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+  <response>
+    <href>/webdav/bz-sync/notes/plan.md</href>
+    <propstat>
+      <prop>
+        <resourcetype/>
+        <getcontentlength>128</getcontentlength>
+        <getetag>W/"apache-1"</getetag>
+        <getlastmodified>Thu, 18 Dec 2025 10:01:00 GMT</getlastmodified>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+    <propstat>
+      <prop><getcontentlength/></prop>
+      <status>HTTP/1.1 404 Not Found</status>
+    </propstat>
+  </response>
+  <response>
+    <href>/webdav/bz-sync/zero.md</href>
+    <propstat>
+      <prop>
+        <resourcetype/>
+        <getcontentlength>0</getcontentlength>
+        <getetag>"apache-2"</getetag>
+        <getlastmodified>Thu, 18 Dec 2025 10:02:00 GMT</getlastmodified>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+</multistatus>

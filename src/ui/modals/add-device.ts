@@ -9,6 +9,7 @@ import { helloPeer, pairWithPeer, SyncHttpError } from '../../platform/client'
 import { pairWithPeerWs } from '../../platform/ws-client'
 import { classifyFailure, normalizeAddress } from '../../core/diagnosis'
 import { isPrivateLanIPv4, hostOfAddress } from '../../platform/lan-address'
+import { hubErrorI18nKey } from '../../platform/hub-client'
 import type { PeerConfig } from '../../core/types'
 import type { DiscoveredPeer } from '../../platform/discovery'
 import type { PageCtx } from '../contract'
@@ -27,7 +28,7 @@ import {
   stack,
 } from '../kit'
 
-type TabId = 'nearby' | 'code' | 'p2p'
+type TabId = 'nearby' | 'code' | 'p2p' | 'hub'
 
 export interface AddDeviceOptions {
   /** 配对成功后回调（来源页据此刷新设备列表）。 */
@@ -86,6 +87,7 @@ export class AddDeviceModal extends BzsModal {
           { id: 'nearby', label: t('addDevice.nearby') },
           { id: 'code', label: t('addDevice.code') },
           { id: 'p2p', label: t('addDevice.p2p') },
+          { id: 'hub', label: t('hub.addDeviceTab') },
         ],
         onChange: (id) => {
           this.tab = id as TabId
@@ -96,6 +98,7 @@ export class AddDeviceModal extends BzsModal {
 
     if (this.tab === 'nearby') this.renderNearby()
     else if (this.tab === 'code') this.renderCode()
+    else if (this.tab === 'hub') this.renderHub()
     else this.renderP2P()
 
     if (this.status) {
@@ -113,6 +116,53 @@ export class AddDeviceModal extends BzsModal {
     }
 
     this.renderFooter()
+  }
+
+
+  private hubInviteText = ''
+
+  private renderHub(): void {
+    const { t } = this.ctx
+    this.bodyEl.append(
+      h('div', { cls: 'bz-sync-row-meta', text: t('hub.addDevice.desc') }),
+      field({
+        label: t('hub.invite.linkLabel'),
+        value: this.hubInviteText,
+        placeholder: t('hub.join.placeholder'),
+        mono: true,
+        onChange: (v) => (this.hubInviteText = v),
+      }).root,
+      button('primary', {
+        label: this.busy ? t('hub.action.joining') : t('hub.action.join'),
+        disabled: this.busy,
+        onClick: () => void this.joinHub(),
+      }),
+    )
+  }
+
+  private async joinHub(): Promise<void> {
+    const { host, t } = this.ctx
+    if (!host.joinHubInvite) return
+    this.busy = true
+    this.status = { kind: 'muted', text: t('hub.action.joining') }
+    this.render()
+    try {
+      const res = await host.joinHubInvite(this.hubInviteText)
+      if (res.ok) {
+        host.notify(t('hub.join.success'))
+        this.close()
+        try {
+          this.opts.onPaired?.()
+        } catch {
+          /* ignore refresh errors */
+        }
+      } else {
+        this.status = { kind: 'error', text: t(hubErrorI18nKey(res.code ?? 'invite-invalid')) }
+      }
+    } finally {
+      this.busy = false
+      this.render()
+    }
   }
 
   private renderNearby(): void {

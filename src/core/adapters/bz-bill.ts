@@ -40,6 +40,8 @@ export interface DataAdapter {
   label: string
   detect(port: FilePort, configDir: string): Promise<DataRecordSet[]>
   write(port: FilePort, set: DataRecordSet, records: Map<string, JsonRecord>, order: string[]): Promise<void>
+  /** 远端出现、本地还没有这份数据文件时，按已知 key/path 规则建一个空集合用于接记录。 */
+  discover?(key: string, port: FilePort, configDir: string): Promise<DataRecordSet | undefined>
 }
 
 const DEFAULT_DATA_ROOT = 'bz-bill'
@@ -79,6 +81,31 @@ const FIXED: Array<{ file: string; label: string; timestampField?: string }> = [
 export class BillAdapter implements DataAdapter {
   id = 'bz-bill'
   label = 'bz bill 账本'
+
+  async discover(key: string, port: FilePort, configDir: string): Promise<DataRecordSet | undefined> {
+    if (!key.startsWith('bz-bill:')) return
+    const relative = key.slice('bz-bill:'.length)
+    if (!relative || relative.split('/').some((part) => part === '' || part === '.' || part === '..')) return
+    const fixed = FIXED.find((item) => item.file === relative)
+    const isMonthly = /^txns\/\d{4}-\d{2}\.jsonl$/.test(relative)
+    const isDropped = /^dropped\/[^/]+\.jsonl$/.test(relative)
+    if (!fixed && !isMonthly && !isDropped) return
+    const root = await readBillDataRoot(port, configDir)
+    return {
+      key,
+      label: fixed ? `bz bill · ${fixed.label}` : relative.startsWith('txns/') ? `bz bill · 账单 ${relative.slice(5, 12)}` : `bz bill · ${relative}`,
+      path: `${root}/${relative}`,
+      format: 'jsonl',
+      idField: 'id',
+      timestampField: 'updatedAt',
+      reloadPlugin: 'bz-bill',
+      records: new Map(),
+      order: [],
+      valid: true,
+      fileHash: '',
+      mtime: 0,
+    }
+  }
 
   async detect(port: FilePort, configDir: string): Promise<DataRecordSet[]> {
     const root = await readBillDataRoot(port, configDir)

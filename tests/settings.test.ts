@@ -79,6 +79,7 @@ describe('settings peer diagnostics', () => {
     expect(peerAddressCandidates(again.peers[0]!)).toEqual([{ address: 'p2p:1122334455667788', source: 'current' }])
   })
 
+
   it('重载后 encryption-failed 分类不降级成 unknown，仍按加密失败提示', () => {
     const settings = normalizeSettings({
       peers: [

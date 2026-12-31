@@ -23,7 +23,7 @@ const IGNORE_PREFIXES = [
   '.bz-sync-trash/',
 ]
 
-const IGNORE_EXACT = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini', '.gitignore'])
+const IGNORE_EXACT = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini', '.gitignore', 'storages.json'])
 
 /** 规范化库内路径：正斜杠、去首尾斜杠、拒绝上跳 */
 export function normalizeVaultPath(raw: string): string {

@@ -1,0 +1,16 @@
+{
+  "name": "bz-sync-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "bz sync 自托管在线同步 Hub（零知识密文存储、bz-hub/1）",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/cli.mjs serve",
+    "typecheck": "node ../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "test": "node ../node_modules/vitest/vitest.mjs run --root .. tests/hub"
+  }
+}

@@ -266,6 +266,17 @@ export interface PeerTransport {
   getData(collection: string, ids: string[]): Promise<Record<string, unknown>>
   putData(collection: string, entries: Array<{ id: string; record: unknown }>): Promise<void>
   commit(payload: CommitPayload): Promise<void>
+  /**
+   * 可选（Hub）：flushPending 把本地 pendingPush（冲突解决/离线未推）做成 staged 上传后，由 transport
+   * 显式提交这些 pending 变更，再让引擎重新 state/规划。LAN/Ws 不实现（其 putFile 已直接写远端，零行为变化）。
+   * 只在 runPeerSync 的 hadPending 分支调用；普通 commit 仍只按 agreed payload 提交。
+   */
+  commitPending?(): Promise<void>
+  /**
+   * 可选（Hub）：只读成功（0-op commit）后显式确认设备游标（POST /cursor）。由 runPeerSync 在成功、
+   * 无新冲突、基线/state 保存后 best-effort 调用；失败不影响本轮成功。LAN/Ws 不实现。
+   */
+  confirmCursor?(seq: number): Promise<void>
   close?(): void
 }
 

@@ -1,3 +1,17 @@
+
+import { requestUrl as obsRequestUrl } from 'obsidian'
+import { HubPeerTransport, hubPeerId } from './platform/hub-transport'
+import type { HubBlobHttpFn } from './platform/hub-blob-client'
+import { fromBase64Url, normalizeHubUrl, toBase64Url } from './core/hub-protocol'
+import {
+  HubApiError,
+  extractHubErrorCode,
+  hubAdminCreateVault,
+  hubEnrollFromLink,
+  hubErrorI18nKey,
+  hubHealth,
+  hubRequestInviteLink,
+} from './platform/hub-client'
 /**
  * bz sync 插件入口：把 Obsidian 的事件、设置、界面和同步引擎接起来。
  * 引擎与 UI 都不依赖 Obsidian 的具体实现，平台差异只在这一层和 platform/ 里。
@@ -12,12 +26,14 @@ import {
 } from 'obsidian'
 
 import { emptyState } from './core/state'
-import { newDeviceId, normalizeSettings, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
+import { newDeviceId, normalizeSettings, normalizeStorages, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
+
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
 import { toBase64, utf8Encode, utf8Decode } from './core/bytes'
 import { normalizeVaultPath, shouldIgnore } from './core/path'
 import { sha256 } from './core/hash'
-import type { ConflictRecord, PeerConfig, Settings, SyncState, VersionEntry } from './core/types'
+import type { ConflictRecord, PeerConfig, Settings, StorageConfig, SyncState, VersionEntry } from './core/types'
+
 import type { VersionPreview } from './core/version-preview'
 import { SyncEngine } from './core/engine'
 import { classifyFailure, peerConnectionState, recordPeerDiagnosis, type Diagnosis } from './core/diagnosis'
@@ -26,6 +42,7 @@ import { buildDiagnostics, type DiagnosticsOutput } from './core/diagnostics'
 import { writeDiagnosticsToDataRoot } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import type { ApiDeps } from './platform/api'
+
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
 import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
 import { diagnosisText, syncErrorReason } from './ui/common'
@@ -35,17 +52,19 @@ import { PairRateLimiter } from './platform/pair-rate-limit'
 import { ReplayCache } from './platform/replay-cache'
 import { SyncLock } from './platform/sync-lock'
 import { helloPeer, pairWithPeer, PeerClient, SyncHttpError } from './platform/client'
+
 import { pairWithPeerLan, type LanPairHooks } from './platform/lan-pair-client'
 import { LanPairingStore, type LanPairPendingView } from './platform/lan-pairing'
 import { WsPeerClient, pairWithPeerWs } from './platform/ws-client'
 import { P2pLink, type JoinRoomFn } from './platform/p2p-link'
 import { p2pPairPassword, p2pPairRoomId, p2pPassword, p2pRoomId } from './platform/p2p-room'
-import { createP2pInboundHandler } from './platform/p2p-adapter'
+import { createP2pInboundHandler, shouldInitiateForPeer } from './platform/p2p-adapter'
 import { buildPairingLink, checkPairing, normalizePayload } from './core/pairing'
 import type { DiscoveredPeer } from './platform/discovery'
 import { DiscoveryRegistry } from './core/discovery-registry'
 import { LanPairConfirmModal } from './ui/lan-pair'
 import { PairQrModal } from './ui/pair-qr'
+
 import { PluginStore } from './platform/storage'
 import { VaultPort } from './platform/vault-port'
 import { createT, type I18nKey, type Lang } from './i18n/strings'
@@ -56,6 +75,14 @@ import { ConflictResolveModal } from './ui/modals/conflict-resolve'
 import { PatronsModal } from './ui/modals/patrons'
 import { openChangelogModal } from './ui/modals/changelog'
 import type { SyncHost } from './ui/host'
+import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
+import { StorageSpaceModal } from './ui/modals/storage'
+import { HubModal } from './ui/modals/hub'
+import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
+import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
+import { createRemoteStore } from './platform/storage-store'
+import { createSpace, parseSpaceCode } from './platform/storage-crypto'
+import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
 
 // ── 232 业务层接线：授权引擎 / 数据根 / 门面 / 上岛 ──
 import {
@@ -203,6 +230,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private licenseCheckTimer: number | null = null
   private retentionTimer: number | null = null
 
+
   override async onload(): Promise<void> {
     await this.loadSettings()
     this.version = this.manifest.version
@@ -211,6 +239,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.wireLicenseModules()
     this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
       void this.handlePairParams(params)
+    })
+    this.registerObsidianProtocolHandler('bz-sync-space', (params) => {
+      void this.handleSpaceParams(params)
+    })
+    this.registerObsidianProtocolHandler('bz-sync-hub', (params) => {
+      void this.handleHubInviteParams(params)
     })
 
     this.port = new VaultPort(this.app)
@@ -243,6 +277,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       // 引擎自己写的诊断时间戳/自愈地址按内部保存：不触发“设置变化解除停止”
       saveSettings: () => this.saveSettings({ internal: true }),
       http: (req) => this.httpPost(req),
+      rawHttp: (req) => this.rawHttp(req),
+
       isMobile: this.isMobile,
       platform: this.isMobile ? 'mobile' : 'desktop',
       deviceName: () => this.settings.deviceName,
@@ -254,10 +290,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         if (!http) throw new Error('p2p-unavailable')
         return new PeerClient({ ...opts, http })
       },
-      shouldInitiate: (peer) => {
-        if (peer.transport === 'p2p') return this.p2pRole === 'client'
-        return peer.hasServer
-      },
+      shouldInitiate: (peer) => shouldInitiateForPeer(peer, this.p2pRole),
       notifyConflicts: (count) => {
         this.notify(this.t('toast.conflict', { n: count }), 6000)
         this.emitDomain()
@@ -284,6 +317,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.app.workspace.onLayoutReady(() => {
       void this.initEngine()
     })
+    this.registerInterval(window.setInterval(() => {
+      if (this.settings.autoSync && this.settings.hub?.token && this.settings.hub.autoSync) void this.runHubSync(false)
+    }, Math.max(15, this.settings.syncIntervalSec || 60) * 1000))
     if (!this.isMobile) {
       this.registerInterval(window.setInterval(() => this.watchPairRequests(), 1_000))
     }
@@ -344,6 +380,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   async saveSettings(opts: { internal?: boolean } = {}): Promise<void> {
     await this.saveData({ version: 1, ...this.dataJson, settings: this.settings })
+
     const key = connectionSignature(this.settings)
     if (key !== this.lastConnectionKey) {
       this.lastConnectionKey = key
@@ -1001,6 +1038,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     void record
   }
 
+
   /** 每 2s 轻量比较网卡快照；地址变化后立即让失败设备重试（整体 ≤3s）。 */
   private watchNetworkChanges(): void {
     this.networkSignature = this.networkSignatureOf()
@@ -1041,7 +1079,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       return
     }
     // 状态栏只汇总：任一设备最新一次是失败就显示异常样式，不列设备细节
-    const failing = status.peers.some((item) => peerConnectionState(item.peer, item.syncing) === 'failed')
+    const failing =
+      status.peers.some((item) => peerConnectionState(item.peer, item.syncing) === 'failed') ||
+      (status.storages ?? []).some((item) => Boolean(item.storage.lastError))
+
     if (status.conflicts > 0) {
       this.statusBarEl.setText(t('app.status.conflicts', { n: status.conflicts }))
       this.statusBarEl.addClass('bz-sync-has-conflicts')
@@ -1049,7 +1090,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.statusBarEl.removeClass('bz-sync-has-conflicts')
       if (failing) {
         this.statusBarEl.setText(t('app.status.error'))
-      } else if (!this.settings.serverEnabled && this.settings.peers.length === 0) {
+      } else if (
+        !this.settings.serverEnabled &&
+        this.settings.peers.length === 0 &&
+        (this.settings.storages ?? []).length === 0
+      ) {
+
         this.statusBarEl.setText(t('app.status.off'))
       } else {
         this.statusBarEl.setText(t('app.status.ready'))
@@ -1117,6 +1163,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     })
     this.p2pModal = modal
     modal.open()
+
   }
 
   private setupVaultEvents(): void {
@@ -1181,10 +1228,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   async syncAll(): Promise<void> {
     const reports = await this.engine.syncAll(true)
+    let hubResult: { ok: boolean; code?: string } | null = null
+    if (this.settings.hub?.token) hubResult = await this.runHubSync(true)
     const failed = reports.find((report) => report.error)
     if (failed?.error) {
       this.notify(this.syncErrorText(failed.error), 7000)
-    } else if (reports.length > 0) {
+    } else if (hubResult && !hubResult.ok) {
+      this.notify(uiT(hubErrorI18nKey(hubResult.code ?? 'network')), 7000)
+    } else if (reports.length > 0 || hubResult?.ok) {
       this.notify(this.t('toast.syncDone'))
     }
     this.updateStatus()
@@ -1203,6 +1254,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
     const raw = code.trim()
     if (raw === 'busy' || raw === 'peer-busy') return this.t('center.busy')
+    const key = storageErrorKey(raw)
+    if (key) return this.t('toast.syncFailed', { e: this.t(key) })
+
     return this.t('toast.syncFailed', { e: syncErrorReason(this.t, raw) })
   }
 
@@ -1278,6 +1332,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.updateStatus()
     this.notifyPeersChanged()
     this.emitDomain()
+
     window.setTimeout(() => void this.engine.syncPeer(peer.id, true), 200)
   }
 
@@ -1290,7 +1345,146 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.notify(this.t('toast.removePeer'))
     this.updateStatus()
     this.notifyPeersChanged()
-    this.emitDomain()
+  }
+
+  // ───────────────────────────── 直连存储（WebDAV） ─────────────────────────────
+
+  private storageStore(cfg: StorageConfig): ReturnType<typeof createRemoteStore> {
+    return createRemoteStore(cfg, (req) => this.rawHttp(req))
+  }
+
+  /** 新增/更新直连存储：归一后保存（密码留空由 normalizeStorages 沿用旧值）；无效返回 null */
+  async saveStorage(input: Partial<StorageConfig>): Promise<StorageConfig | null> {
+    const previous = this.settings.storages ?? []
+    const existing = input.id ? previous.find((item) => item.id === input.id) : undefined
+    // 入参是完整归一后的配置（UI 用 normalizeStorages 生成）；整条替换，才能把 allowInsecureHttp / prefix 等清掉。
+    // 密码留空由 normalizeStorages 的 previous 继承处理；spaceCode 等未改字段由 UI 从旧配置带上。
+    const raw: Record<string, unknown> = { ...input, kind: input.kind === 's3' ? 's3' : 'webdav' }
+    if (existing) raw.id = existing.id
+    const normalized = normalizeStorages([raw], previous)[0]
+    if (!normalized) return null
+    this.settings.storages = previous.some((item) => item.id === normalized.id)
+      ? previous.map((item) => (item.id === normalized.id ? normalized : item))
+      : [...previous, normalized]
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    return normalized
+  }
+
+  /** 删除直连存储配置与本机同步状态（不动本地文件/远端对象） */
+  async removeStorage(id: string): Promise<void> {
+    this.settings.storages = (this.settings.storages ?? []).filter((item) => item.id !== id)
+    await this.engine.forgetStorage(id)
+    await this.saveSettings()
+    await this.saveState()
+    this.notify(this.t('storage.removed'))
+    this.updateStatus()
+    this.notifyPeersChanged()
+  }
+
+  async testStorage(id: string): Promise<StorageTestResult> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return { ok: false, code: 'storage-missing' }
+    return this.testStorageConfig(cfg)
+  }
+
+  /** 测试连接（草稿或已保存配置）：WebdavStore.testConnection 的 MKCOL→PUT→GET→DELETE 探针；只回安全短码 */
+  async testStorageConfig(config: StorageConfig): Promise<StorageTestResult> {
+    try {
+      const store = this.storageStore(config)
+      await store.testConnection?.(config.prefix ?? '')
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, code: storageErrorCode(error) }
+    }
+  }
+
+  async syncStorage(id: string): Promise<void> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) {
+      this.notify(this.t('storage.err.storageMissing'), 6000)
+      return
+    }
+    const report = await this.engine.syncStorage(cfg, true)
+    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
+    else this.notify(this.t('toast.syncDone'))
+    this.updateStatus()
+    this.notifyPeersChanged()
+  }
+
+  /** 创建新空间：生成新空间码并保存；若之前属于别的空间，先清掉旧空间的本机同步状态（不动文件） */
+  async createStorageSpace(id: string): Promise<StorageSpaceInfo | null> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return null
+    if (cfg.spaceCode) {
+      await this.engine.forgetStorage(id)
+    }
+    const space = createSpace()
+    cfg.spaceCode = space.spaceCode
+    delete cfg.lastError
+    cfg.lastSyncAt = undefined
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    return { spaceCode: space.spaceCode, fingerprint: spaceFingerprint(space.spaceCode) }
+  }
+
+  /** 只读预览：解析空间码，列远端设备并统计存活文件路径并集；不写本机状态、不保存空间码 */
+  async previewStorageJoin(id: string, rawCode: string): Promise<StorageJoinPreview> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return { ok: false, code: 'storage-missing' }
+    const code = parseSpaceCodeInput(rawCode)
+    if (!code) return { ok: false, code: 'space-code-invalid' }
+    try {
+      const parsed = parseSpaceCode(code)
+      const local = newStorageDeviceState(parsed.spaceId)
+      const space = new StorageSpace({
+        store: this.storageStore(cfg),
+        configId: cfg.id,
+        spaceCode: code,
+        prefix: cfg.prefix,
+        local,
+        saveLocal: async () => {},
+        now: () => Date.now(),
+      })
+      const listing = await space.listDeviceManifests()
+      const paths = new Set<string>()
+      for (const device of listing.devices) {
+        for (const [path, meta] of Object.entries(device.manifest.files)) {
+          if (!meta.deleted && meta.hash) paths.add(path)
+        }
+      }
+      return { ok: true, spaceCode: code, devices: listing.devices.length, files: paths.size }
+    } catch (error) {
+      return { ok: false, code: storageErrorCode(error) }
+    }
+  }
+
+  /** 保存空间码并开始同步；更换空间时清掉旧空间的本机同步状态（不清本库/不动远端） */
+  async joinStorageSpace(id: string, rawCode: string): Promise<boolean> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return false
+    const code = parseSpaceCodeInput(rawCode)
+    if (!code) return false
+    if (cfg.spaceCode !== code) {
+      await this.engine.forgetStorage(id)
+      const current = (this.settings.storages ?? []).find((item) => item.id === id)
+      if (!current) return false
+      current.spaceCode = code
+      delete current.lastError
+      current.lastSyncAt = undefined
+      await this.saveSettings()
+    }
+    this.notifyPeersChanged()
+    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    return true
+  }
+
+  async acceptStorageRollback(storageId: string, deviceId: string): Promise<boolean> {
+    const ok = await this.engine.acceptStorageRollback(storageId, deviceId)
+    if (ok) this.updateStatus()
+    return ok
+
   }
 
   /** 设备列表变化（配对添加/移除/深链配对/对端接受请求）时通知已打开的设置页刷新。 */
@@ -1359,6 +1553,311 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return { status: res.status, text: res.text }
   }
 
+  /**
+   * 直连 WebDAV 的原始 HTTP（任意 method、二进制 body）：用 Obsidian requestUrl 发，返回 status/headers/bytes。
+   * 不自动重试；重试/超时/错误分类由 WebdavStore + RemoteStore 负责。body 复制成独立 ArrayBuffer（不共享视图）。
+   */
+  private async rawHttp(req: RawHttpRequest): Promise<RawHttpResponse> {
+    const headers: Record<string, string> = { ...(req.headers ?? {}) }
+    if (req.contentType && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = req.contentType
+    }
+    let body: string | ArrayBuffer | undefined
+    if (typeof req.body === 'string') {
+      body = req.body
+    } else if (req.body instanceof ArrayBuffer) {
+      const buffer = new ArrayBuffer(req.body.byteLength)
+      new Uint8Array(buffer).set(new Uint8Array(req.body))
+      body = buffer
+    } else if (req.body) {
+      const buffer = new ArrayBuffer(req.body.length)
+      new Uint8Array(buffer).set(req.body)
+      body = buffer
+    }
+    const res = await requestUrl({
+      url: req.url,
+      method: req.method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      throw: false,
+    })
+    return { status: res.status, headers: res.headers, bytes: new Uint8Array(res.arrayBuffer) }
+
+  }
+
+
+  // ── Hub 中继（接入引擎 syncHubPeer 接缝；凭据只存插件 data.json）──
+  private hubSyncing = false
+
+  private hubHttp(): HubBlobHttpFn {
+    return async (req) => {
+      let body: ArrayBuffer | undefined
+      if (req.body) {
+        const buf = new ArrayBuffer(req.body.byteLength)
+        new Uint8Array(buf).set(req.body)
+        body = buf
+      }
+      const res = await obsRequestUrl({
+        url: req.url,
+        method: req.method,
+        headers: req.headers,
+        ...(body !== undefined ? { body } : {}),
+        throw: false,
+      })
+      const headers: Record<string, string | undefined> = {}
+      for (const [k, v] of Object.entries(res.headers ?? {})) headers[k.toLowerCase()] = v
+      return { status: res.status, headers, body: new Uint8Array(res.arrayBuffer) }
+    }
+  }
+
+  private buildHubTransport(): HubPeerTransport {
+    const cfg = this.settings.hub
+    if (!cfg) throw new Error('hub-not-configured')
+    const vk = fromBase64Url(cfg.vk)
+    if (!vk || vk.length !== 32) throw new Error('bad-vk')
+    return new HubPeerTransport({
+      hubUrl: cfg.hubUrl,
+      vaultId: cfg.vaultId,
+      token: cfg.token,
+      vk,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      http: this.hubHttp(),
+    })
+  }
+
+  async runHubSync(manual: boolean): Promise<{ ok: boolean; code?: string }> {
+    const cfg = this.settings.hub
+    if (!cfg?.token) return { ok: false, code: 'hub-not-configured' }
+    if (this.hubSyncing) return { ok: false, code: 'busy' }
+    this.hubSyncing = true
+    this.updateStatus()
+    try {
+      const transport = this.buildHubTransport()
+      try {
+        const peer: PeerConfig = {
+          id: hubPeerId(cfg.vaultId),
+          name: this.t('hub.device.name'),
+          address: cfg.hubUrl,
+          token: cfg.token,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          hasServer: false,
+          autoSync: cfg.autoSync,
+          transport: 'http' as const,
+        }
+        const report = await this.engine.syncHubPeer(peer, transport, manual)
+        const current = this.settings.hub
+        if (current && current.vaultId === cfg.vaultId && current.token === cfg.token) {
+          if (report.ok) {
+            current.lastSyncAt = Date.now()
+            delete current.lastError
+          } else {
+            current.lastError = report.error ?? 'network'
+          }
+          await this.saveSettings()
+        }
+        this.updateStatus()
+        this.emitDomain()
+        return report.ok ? { ok: true } : { ok: false, code: report.error ?? 'network' }
+      } finally {
+        transport.close()
+      }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      if (this.settings.hub) {
+        this.settings.hub.lastError = code
+        try {
+          await this.saveSettings()
+        } catch {
+          /* 忽略写盘失败 */
+        }
+      }
+      this.updateStatus()
+      return { ok: false, code }
+    } finally {
+      this.hubSyncing = false
+      this.updateStatus()
+    }
+  }
+
+  hubStatus() {
+    const cfg = this.settings.hub
+    const baseUrl = cfg?.hubUrl ?? this.settings.hubServerUrl ?? ''
+    return {
+      configured: Boolean(cfg?.token),
+      hubUrl: baseUrl,
+      vaultId: cfg?.vaultId ?? '',
+      deviceId: cfg?.deviceId ?? '',
+      autoSync: cfg?.autoSync ?? true,
+      syncing: this.hubSyncing,
+      ...(cfg?.lastSyncAt !== undefined ? { lastSyncAt: cfg.lastSyncAt } : {}),
+      ...(cfg?.lastError ? { lastError: cfg.lastError } : {}),
+    }
+  }
+
+  async testHub(hubUrl?: string): Promise<{ ok: boolean; version?: string; code?: string }> {
+    const target = normalizeHubUrl(hubUrl ?? this.settings.hub?.hubUrl ?? this.settings.hubServerUrl ?? '')
+    if (!target) return { ok: false, code: 'hub-url' }
+    try {
+      const health = await hubHealth(this.hubHttp(), target)
+      return { ok: true, version: health.version }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async saveHubServerUrl(hubUrl: string): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(hubUrl)
+    if (!target) return { ok: false, code: 'hub-url' }
+    this.settings.hubServerUrl = target
+    await this.saveSettings()
+    return { ok: true }
+  }
+
+  async joinHubInvite(link: string): Promise<{ ok: boolean; code?: string }> {
+    const deviceId = this.engine.deps.state.deviceId
+    const res = await hubEnrollFromLink(this.hubHttp(), {
+      link,
+      deviceId,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      now: Date.now(),
+    })
+    if (!res.ok) return { ok: false, code: res.code }
+    this.settings.hub = {
+      ...res.config,
+      autoSync: true,
+    }
+    this.settings.hubServerUrl = res.config.hubUrl
+    await this.saveSettings()
+    const first = await this.runHubSync(true)
+    this.notify(this.t('hub.join.success'))
+    return first.ok ? { ok: true } : { ok: true, code: first.code }
+  }
+
+  async createHubVault(opts: { hubUrl: string; adminToken: string }): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(opts.hubUrl)
+    if (!target) return { ok: false, code: 'hub-url' }
+    const vaultId = toBase64Url(randomBytes(16))
+    const vk = toBase64Url(randomBytes(32))
+    const deviceId = this.engine.deps.state.deviceId
+    try {
+      const created = await hubAdminCreateVault(this.hubHttp(), {
+        hubUrl: target,
+        adminToken: opts.adminToken.trim(),
+        vaultId,
+        deviceId,
+        platform: this.isMobile ? 'mobile' : 'desktop',
+      })
+      this.settings.hub = {
+        hubUrl: target,
+        vaultId,
+        token: created.deviceToken,
+        vk,
+        deviceId,
+        autoSync: true,
+      }
+      this.settings.hubServerUrl = target
+      await this.saveSettings()
+      await this.runHubSync(true)
+      this.notify(this.t('hub.vault.created'))
+      return { ok: true }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async connectHubWithToken(opts: {
+    hubUrl: string
+    vaultId: string
+    token: string
+    vk: string
+    deviceId?: string
+  }): Promise<{ ok: boolean; code?: string }> {
+    const target = normalizeHubUrl(opts.hubUrl)
+    const vk = fromBase64Url(opts.vk.trim())
+    if (!target) return { ok: false, code: 'hub-url' }
+    if (!vk || vk.length !== 32 || !opts.token.trim()) return { ok: false, code: 'invite-invalid' }
+    const deviceId = opts.deviceId?.trim() || this.engine.deps.state.deviceId
+    const transport = new HubPeerTransport({
+      hubUrl: target,
+      vaultId: opts.vaultId.trim(),
+      token: opts.token.trim(),
+      vk,
+      deviceName: this.settings.deviceName,
+      platform: this.isMobile ? 'mobile' : 'desktop',
+      http: this.hubHttp(),
+    })
+    try {
+      await transport.state()
+      this.settings.hub = {
+        hubUrl: target,
+        vaultId: opts.vaultId.trim(),
+        token: opts.token.trim(),
+        vk: opts.vk.trim(),
+        deviceId,
+        autoSync: true,
+      }
+      this.settings.hubServerUrl = target
+      await this.saveSettings()
+      this.notify(this.t('hub.status.connected'))
+      return { ok: true }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    } finally {
+      transport.close()
+    }
+  }
+
+  async inviteToHub(ttlSec = 600): Promise<{ ok: boolean; code?: string; link?: string; expiresAt?: number }> {
+    const cfg = this.settings.hub
+    if (!cfg?.token) return { ok: false, code: 'hub-not-configured' }
+    try {
+      const res = await hubRequestInviteLink(this.hubHttp(), {
+        hubUrl: cfg.hubUrl,
+        deviceToken: cfg.token,
+        vaultId: cfg.vaultId,
+        vk: cfg.vk,
+        ttlSec,
+      })
+      return { ok: true, link: res.link, expiresAt: res.expiresAt }
+    } catch (error) {
+      const code = error instanceof HubApiError ? error.code : extractHubErrorCode(error)
+      return { ok: false, code }
+    }
+  }
+
+  async syncHubNow(): Promise<{ ok: boolean; code?: string }> {
+    return this.runHubSync(true)
+  }
+
+  async disconnectHub(): Promise<void> {
+    const cfg = this.settings.hub
+    if (cfg) await this.engine.forgetPeer(hubPeerId(cfg.vaultId))
+    this.settings.hub = undefined
+    await this.saveSettings()
+    this.updateStatus()
+    this.emitDomain()
+  }
+
+  openHubModal(prefillLink?: string): void {
+    new HubModal(this, () => {
+      this.updateStatus()
+      this.emitDomain()
+    }, prefillLink).open()
+  }
+
+  private async handleHubInviteParams(params: Record<string, string>): Promise<void> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(params)) {
+      if (typeof value === 'string') query.append(key, value)
+    }
+    const link = `obsidian://bz-sync-hub?${query.toString()}`
+    this.openHubModal(link)
+  }
+
   private cleanVaultPath(path: string): string {
     const clean = normalizeVaultPath(path)
     if (!clean || shouldIgnore(clean, { excludeFolders: this.settings.excludeFolders, configDir: this.app.vault.configDir })) {
@@ -1421,6 +1920,26 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   showPairQr(): void {
     new PairQrModal(this).open()
+  }
+
+  /**
+   * 空间深链 `obsidian://bz-sync-space?c=…`：解析空间码后打开空间弹层（预填并预览）。
+   * 深链只携带空间码；WebDAV 地址/账号需本机已有配置——只有唯一一个存储时直接用它，否则引导去设置。
+   */
+  private async handleSpaceParams(params: Record<string, string>): Promise<void> {
+    const raw = params.c ?? params.code ?? ''
+    const code = parseSpaceCodeInput(raw)
+    if (!code) {
+      this.notify(this.t('storage.join.badLink'), 6000)
+      return
+    }
+    const storages = this.settings.storages ?? []
+    if (storages.length === 1) {
+      new StorageSpaceModal(this, storages[0]!.id, () => this.updateStatus(), code).open()
+      return
+    }
+    this.notify(this.t('storage.space.needStorage'), 8000)
+    this.openSettings()
   }
 
   /** 手机扫码跳回来时走这里：先校验，再按 WS → HTTP 的顺序配对。 */
@@ -1836,6 +2355,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         http,
         ...this.syncApiDeps(),
         lanPairing: this.lanPairing,
+
         pairSessions: this.pairSessions,
         pairRateLimit: this.pairRateLimit,
         replayCache: this.replayCache,
@@ -2052,6 +2572,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     try {
       const { markdownPath } = await this.exportDiagnosticsToRoot()
       this.notify(this.t('toast.diagnosticsExported', { path: `${markdownPath}/` }), 8000)
+
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.notify(this.t('toast.diagnosticsFailed', { e: message }), 7000)
@@ -2128,7 +2649,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   openRestoreCenter(): void {
     this.openCenter('versions')
+
   }
+
 
   openLogs(): void {
     this.openCenter('ledger')
