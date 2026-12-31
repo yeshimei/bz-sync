@@ -9,7 +9,8 @@ import { buildFoldGroup, countFoldRows } from '../src/ui/fold-group'
 import { buildAboutBar } from '../src/ui/about-bar'
 import { buildPlanCompareTable } from '../src/ui/unlock-table'
 import { planCompareModel } from '../src/ui/lic-model'
-import { progressWidthClass, isPeerOnline } from '../src/ui/pages/overview'
+import { progressWidthClass, isPeerOnline, hubHostLabel } from '../src/ui/pages/overview'
+import { ledgerBadge, formatClock } from '../src/ui/pages/records'
 import type { PeerConfig } from '../src/core/types'
 
 const t: TFn = (key, vars) => {
@@ -212,5 +213,91 @@ describe('overview pure helpers', () => {
     expect(isPeerOnline({ ...base, lastSuccessAt: now - 60_000 }, now)).toBe(true)
     expect(isPeerOnline({ ...base, lastSuccessAt: now - 20 * 60_000 }, now)).toBe(false)
     expect(isPeerOnline({ ...base, lastSuccessAt: now - 60_000, lastFailure: { code: 'timeout' as const, at: now - 30_000 } }, now)).toBe(false)
+  })
+})
+
+describe('lic keyboard and action callbacks', () => {
+  it('handles Enter/Space on fold heads and fires relicense, clear and buy callbacks', () => {
+    let toggled = 0
+    const proView = buildLicView(snap({ tier: 'pro', codePresent: true, masked: 'BZS2.••••4F9K', name: '包仔' }), { relicense: false }, t)
+    const grp = buildLicGroup({ view: proView, open: true, t, cb: { onToggle: () => toggled++, onActivate: () => {}, onRelicense: () => {}, onClear: () => {}, onRecheck: () => {}, onUnlock: () => {}, onBuy: () => {} } })
+    const head = grp.querySelector('.bz-sync-foldhead') as HTMLElement
+    head.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    head.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }))
+    expect(toggled).toBe(2)
+    const calls: string[] = []
+    const reView = buildLicView(snap({ tier: 'pro', codePresent: true, masked: 'BZS2.••••4F9K', name: '包仔' }), { relicense: true }, t)
+    const codeRow = buildLicCodeRow(reView, t, { onActivate: (c) => calls.push('act:' + c), onRelicense: () => calls.push('re'), onClear: () => calls.push('clear') })
+    for (const b of Array.from(codeRow.querySelectorAll('button'))) (b as HTMLButtonElement).click()
+    const freeView = buildLicView(snap(), { relicense: false }, t)
+    const freeRow = buildLicCodeRow(freeView, t, { onActivate: (c) => calls.push('f:' + c), onRelicense: () => {}, onClear: () => calls.push('fc') })
+    const inp = freeRow.querySelector('input') as HTMLInputElement
+    inp.value = 'MASKED-INPUT'
+    for (const b of Array.from(freeRow.querySelectorAll('button'))) (b as HTMLButtonElement).click()
+    expect(calls.length).toBeGreaterThan(0)
+  })
+})
+
+
+import { createUpdateBar } from '../src/ui/update-bar'
+import { afterHostSettingsClosed } from '../src/ui/host-settings'
+import { navKeyForRoute, recordsSubOrDefault } from '../src/ui/nav-model'
+
+describe('updateBar and settings doorplate helpers', () => {
+  it('renders, refreshes, dismisses and destroys update bar', () => {
+    const events: string[] = []
+    const host = {
+      updateState: () => ({ hasUpdate: true, latest: '0.2.0' }),
+      dismissUpdate: () => { events.push('dismiss') },
+      openLink: (url: string) => { events.push(url) },
+    } as unknown as Parameters<typeof createUpdateBar>[0]
+    const bar = createUpdateBar(host, t)
+    bar.refresh()
+    for (const b of Array.from(bar.el.querySelectorAll('button'))) (b as HTMLButtonElement).click()
+    bar.destroy()
+    expect(events).toContain('dismiss')
+    expect(events.length).toBeGreaterThanOrEqual(2)
+  })
+  it('closes host settings before opening shell and maps nav helpers', () => {
+    const calls: string[] = []
+    const host = {
+      app: { workspace: { getMostRecentLeaf: () => ({ view: { getViewType: () => 'setting' } }), onLayoutReady: (cb: () => void) => cb() }, setting: { close: () => calls.push('close') } },
+      openCenter: () => calls.push('center'),
+      openSettings: () => calls.push('settings'),
+    } as unknown as Parameters<typeof afterHostSettingsClosed>[0]
+    afterHostSettingsClosed(host)
+    const host2 = { ...host, app: { ...host.app, workspace: { getMostRecentLeaf: () => null } } } as unknown as Parameters<typeof afterHostSettingsClosed>[0]
+    afterHostSettingsClosed(host2)
+    expect(calls).toEqual(['center', 'close', 'settings'])
+    expect(navKeyForRoute({ page: 'records' })).toBe('records')
+    expect(navKeyForRoute({ page: 'settings' })).toBeNull()
+    expect(recordsSubOrDefault('trash')).toBe('trash')
+    expect(recordsSubOrDefault('nope')).toBe('versions')
+  })
+})
+
+describe('ledgerBadge helper matrix', () => {
+  it('maps ledger results to prototype badges and formats clock', () => {
+    const base = { at: new Date(2026, 11, 31, 12, 3, 5).getTime(), peerId: 'p1', peerName: 'Mac', result: 'ok' as const }
+    expect(ledgerBadge({ ...base, action: 'conflict', result: 'conflict' }, t).text).toBe('冲突')
+    expect(ledgerBadge({ ...base, action: 'error', result: 'fail' }, t).tone).toBe('danger')
+    expect(ledgerBadge({ ...base, action: 'auto-merge' }, t).text).toBe('合并')
+    expect(ledgerBadge({ ...base, action: 'resolve' }, t).text).toBe('合并')
+    expect(ledgerBadge({ ...base, action: 'push' }, t).text).toBe('上传')
+    expect(ledgerBadge({ ...base, action: 'pull' }, t).tone).toBe('ok')
+    expect(ledgerBadge({ ...base, action: 'sync-end' }, t).text).toBe('同步')
+    expect(ledgerBadge({ ...base, action: 'pair' }, t).tone).toBe('base')
+    expect(formatClock(base.at)).toBe('12:03:05')
+    expect(hubHostLabel('https://hub.bzs.example:8443/path')).toBe('hub.bzs.example:8443')
+    expect(hubHostLabel('not-a-url')).toBe('not-a-url')
+  })
+})
+
+describe('grace lic tier text', () => {
+  it('shows offline grace remaining days instead of expired date', () => {
+    const v = buildLicView(snap({ tier: 'grace', codePresent: true, masked: 'BZS2.••••4F9K', exp: Date.now() - 86400000, graceRemainingMs: 4 * 86400000 }), { relicense: false }, t)
+    expect(v.tierText).toContain('宽限')
+    expect(v.tierText).not.toContain('有效期到')
+    expect(v.paid).toBe(true)
   })
 })

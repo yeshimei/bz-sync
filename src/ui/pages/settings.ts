@@ -50,6 +50,11 @@ export interface SettingsViewOptions {
   onOpenGroupsChange?: (ids: string[]) => void
   openGroup?: string
   isMobile?: boolean
+  wide?: boolean
+  selectedGroup?: string
+  onSelectedGroupChange?: (id: string) => void
+  wideLicOpen?: boolean
+  onWideLicOpenChange?: (open: boolean) => void
 }
 
 /** 根据摘要模型覆盖真实授权档位摘要（licGrp 组头 foldsum 与行数一致）。 */
@@ -81,6 +86,10 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
   let openIds: string[] = options?.openGroups ? [...options.openGroups] : []
   if (options?.openGroup && !openIds.includes(options.openGroup)) openIds.push(options.openGroup)
   const isMobile = options?.isMobile ?? host.isMobile
+  const isWide = options?.wide === true
+  let wideSelected = options?.selectedGroup || options?.openGroup || 'licGrp'
+  let wideLicOpen = options?.wideLicOpen ?? true
+  const foldBodies = new Map<SettingsGroupId, HTMLElement[]>()
 
   let relicense = false
   let checking = false
@@ -109,15 +118,18 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     render()
   }
 
-  const licGroup = () => {
+  const licGroup = (openOverride?: boolean, onToggleOverride?: () => void) => {
     const snap = host.getLicenseState()
     const view = buildLicView(snap, { relicense, checking, checkFail }, t)
     return buildLicGroup({
       view,
-      open: openIds.includes('licGrp'),
+      open: openOverride ?? openIds.includes('licGrp'),
       t,
       cb: {
-        onToggle: () => toggleGroup('licGrp'),
+        onToggle: () => {
+          if (onToggleOverride) onToggleOverride()
+          else toggleGroup('licGrp')
+        },
         onActivate: (code) => {
           if (activating) return
           activating = true
@@ -141,7 +153,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         onRelicense: () => {
           relicense = true
           render()
-          const input = root.querySelector('input[data-role="license"]')
+          const input = Array.from(root.getElementsByTagName('input')).find((el) => el.getAttribute('data-role') === 'license')
           if (input instanceof HTMLInputElement) input.focus()
         },
         onClear: () => {
@@ -210,6 +222,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
   }
 
   const foldFor = (id: Exclude<SettingsGroupId, 'licGrp'>, body: HTMLElement[]): HTMLElement => {
+    foldBodies.set(id, body)
     const meta = summariesById().get(id)
     return buildFoldGroup({
       id,
@@ -230,8 +243,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const badge = aboutBarBadge(licView, t)
 
     const wrap = h('div', { cls: 'bz-sync-settings-wrap' })
-    wrap.append(
-      buildAboutBar({
+    const aboutNode = buildAboutBar({
         version: host.version || '0.0.0',
         badge,
         t,
@@ -253,8 +265,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         onChangelog: () => {
           openChangelogModal(ctx)
         },
-      }),
-    )
+      })
+    wrap.append(aboutNode)
 
     // 1. 授权 licGrp（reader 结构）
     wrap.append(licGroup())
@@ -337,7 +349,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       const right = h('div', { cls: 'bz-sync-vinline-btns' }, [
         vPill(stStatus?.lastError ? t('ui2.offlineShort') : t('ui2.connectedBadge'), stStatus?.lastError ? 'base' : 'ok'),
         vBtn(t('ui2.testConnection'), {
-          kind: 'ghost',
+          kind: 'default',
           sm: true,
           onClick: () => {
             if (!host.testStorage) return;
@@ -348,7 +360,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           },
         }),
         vBtn(t('ui2.editBtn'), {
-          kind: 'ghost',
+          kind: 'default',
           sm: true,
           onClick: () => new StorageEditModal(host, cfg, () => render()).open(),
         }),
@@ -371,8 +383,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const firstStorageId = storages[0]?.id ?? ''
     storageRows.push(
       vBtnRow([
-        vBtn(t('ui2.addWebdav'), { kind: 'pri', icon: 'plus', grow: true, onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
-        vBtn(t('ui2.addS3'), { kind: 'default', icon: 'hard-drive', grow: true, onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
+        vBtn(t('ui2.addWebdav'), { kind: 'pri', icon: 'plus', onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
+        vBtn(t('ui2.addS3'), { kind: 'default', icon: 'hard-drive', onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
       ]),
     )
     if (storagesTestMsg) {
@@ -410,10 +422,9 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       hubUrlDraft = hubUrlInput.value
     })
     const hubBody: HTMLElement[] = []
-    const hubBtns = h('div', { cls: 'bz-sync-vbtnrow bz-sync-vmargin-top8' }, [
+    const hubBtns = h('div', { cls: 'bz-sync-vbtnrow bz-sync-vmargin-top8 bz-sync-hub-btnrow' }, [
       vBtn(t('ui2.testConnection'), {
         kind: 'pri',
-        grow: true,
         disabled: hubTesting,
         onClick: () => {
           if (hubTesting || !host.testHub) return
@@ -437,7 +448,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         },
       }),
       vBtn(t('ui2.saveBtn'), {
-        kind: 'ghost',
+        kind: 'default',
         onClick: () => {
           if (host.saveHubServerUrl) {
             void host.saveHubServerUrl(hubUrlDraft.trim()).then((r) => {
@@ -647,8 +658,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         vSetRow({
           title: t('ui2.marketLicLabel'),
           control: h('div', { cls: 'bz-sync-vinline-btns' }, [
-            vBtn(t('ui2.patronsBtn'), { kind: 'ghost', sm: true, onClick: () => PatronsModal.open(app, host, t) }),
-            vBtn(t('ui2.licenseBtn'), { kind: 'ghost', sm: true, onClick: () => host.openLink(LICENSE_URL) }),
+            vBtn(t('ui2.patronsBtn'), { kind: 'default', sm: true, onClick: () => PatronsModal.open(app, host, t) }),
+            vBtn(t('ui2.licenseBtn'), { kind: 'default', sm: true, onClick: () => host.openLink(LICENSE_URL) }),
           ]),
         }),
       ]),
@@ -673,7 +684,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
             cls: 'bz-sync-vstack-plain',
             children: [
               vBtn(t('ui2.customizeHotkeys'), {
-                kind: 'ghost',
+                kind: 'default',
                 sm: true,
                 icon: 'keyboard',
                 onClick: () => {
@@ -718,8 +729,253 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       ]),
     )
 
+    if (isWide) {
+      renderWideSettings(wrap, aboutNode, foldBodies)
+    }
+
     root.replaceChildren(wrap)
     if (scroller instanceof HTMLElement) scroller.scrollTop = top
+  }
+
+
+  const panelCard = (title: string, rows: HTMLElement[], cls?: string, right?: HTMLElement): HTMLElement =>
+    h('section', {
+      cls: ['bz-sync-dcard', cls].filter(Boolean),
+      children: [
+        h('div', {
+          cls: 'bz-sync-dcard-h',
+          children: [
+            h('div', { cls: 'bz-sync-dcard-title', text: title }),
+            ...(right ? [right] : []),
+          ],
+        }),
+        h('div', { cls: 'bz-sync-dcard-b bz-sync-dcard-pad', children: rows }),
+      ],
+    })
+
+  const noteCard = (title: string, note: string, action?: HTMLElement): HTMLElement =>
+    panelCard(title, [
+      h('div', { cls: 'bz-sync-dnote-plain', text: note }),
+      ...(action ? [h('div', { cls: 'bz-sync-vmargin-top10', children: [action] })] : []),
+    ])
+
+  const renderWideSettings = (
+    wrap: HTMLElement,
+    aboutNode: HTMLElement,
+    bodies: Map<SettingsGroupId, HTMLElement[]>,
+  ): void => {
+    wrap.classList.remove('bz-sync-settings-wrap')
+    wrap.classList.add('bz-sync-dsetwrap')
+    aboutNode.classList.add('bz-sync-dabout')
+    wrap.replaceChildren(aboutNode)
+
+    const metaMap = summariesById()
+    const orderedIds: SettingsGroupId[] = (
+      ['licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'keyGrp', 'advGrp'] as SettingsGroupId[]
+    ).filter((id) => id !== 'keyGrp' || !isMobile)
+    const licView = buildLicView(host.getLicenseState(), { relicense, checking, checkFail }, t)
+    const validIds = new Set<string>(['overview', ...orderedIds])
+    if (!validIds.has(wideSelected)) wideSelected = 'licGrp'
+
+    const selectGroup = (id: string): void => {
+      wideSelected = id
+      options?.onSelectedGroupChange?.(id)
+      render()
+    }
+
+    const navItem = (id: string, icon: string, title: string, summary: string): HTMLButtonElement =>
+      h('button', {
+        cls: ['bz-sync-setnav-item', wideSelected === id ? 'bz-sync-dsel' : ''].filter(Boolean),
+        attr: { type: 'button', 'data-gid': id },
+        events: { click: () => selectGroup(id) },
+        children: [
+          h('span', { cls: 'bz-sync-setnav-ico', children: [iconEl(icon)] }),
+          h('span', {
+            cls: 'bz-sync-setnav-main',
+            children: [
+              h('span', { cls: 'bz-sync-setnav-title', text: title }),
+              h('span', { cls: 'bz-sync-setnav-sum', text: summary }),
+            ],
+          }),
+        ],
+      })
+
+    const navCard = h('section', {
+      cls: 'bz-sync-dcard bz-sync-setnav',
+      children: [
+        h('div', {
+          cls: 'bz-sync-dcard-h',
+          children: [
+            h('div', { cls: 'bz-sync-dcard-title', children: [iconEl('settings'), h('span', { text: t('ui2.dsettingsGroups') })] }),
+            vPill(String(orderedIds.length), 'base'),
+          ],
+        }),
+        navItem('overview', 'layers', t('ui2.dsettingsOverview'), t('ui2.dsettingsOverviewSum', { n: orderedIds.length })),
+        ...orderedIds.map((id) => {
+          const meta = metaMap.get(id)
+          const summary = id === 'licGrp' ? licView.tierText : (meta?.summary ?? '')
+          return navItem(id, meta?.icon ?? 'settings', meta?.title ?? id, summary)
+        }),
+      ],
+    })
+
+    let right: HTMLElement
+    if (wideSelected === 'overview') {
+      right = h('div', {
+        cls: 'bz-sync-dsetov-grid',
+        attr: { 'data-group-panel': 'overview' },
+        children: orderedIds.map((id) => {
+          const meta = metaMap.get(id)
+          const summary = id === 'licGrp' ? licView.tierText : (meta?.summary ?? '')
+          return h('button', {
+            cls: 'bz-sync-setov-card',
+            attr: { type: 'button', 'data-gid': id },
+            events: { click: () => selectGroup(id) },
+            children: [
+              h('div', {
+                cls: 'bz-sync-setov-top',
+                children: [
+                  h('span', { cls: 'bz-sync-setov-name', children: [iconEl(meta?.icon ?? 'settings'), h('span', { text: meta?.title ?? id })] }),
+                  h('span', { cls: 'bz-sync-setov-go', text: t('ui2.dopenGroup') }),
+                ],
+              }),
+              h('div', { cls: 'bz-sync-setov-sum', text: summary }),
+            ],
+          })
+        }),
+      })
+    } else if (wideSelected === 'licGrp') {
+      const paid = licView.paid
+      const licOpen = wideLicOpen
+      const licCard = licGroup(licOpen, () => {
+        wideLicOpen = !wideLicOpen
+        options?.onWideLicOpenChange?.(wideLicOpen)
+        render()
+      })
+      const devCount = (host.settings.peers?.length ?? 0) + 1
+      const freeLimit = 3
+      const slotsText = paid ? t('ui2.dunlimited') : `${Math.min(devCount, freeLimit)} / ${freeLimit}`
+      const slotsPct = paid ? 100 : Math.min(100, Math.round((devCount / freeLimit) * 100))
+      const days = host.settings.versionRetentionDays
+      const daysPct = Math.min(100, Math.round((days / 30) * 100))
+      const makeMeter = (pct: number, extraCls = ''): HTMLElement =>
+        h('div', {
+          cls: ['bz-sync-meter', extraCls].filter(Boolean),
+          attr: { 'data-pct': String(pct) },
+          children: [h('div', { cls: 'bz-sync-meter-fill', attr: { style: `width: ${pct}%` } })],
+        })
+      const quotaCard = h('section', {
+        cls: 'bz-sync-dcard bz-sync-dquota-card',
+        children: [
+          h('div', {
+            cls: 'bz-sync-dcard-h',
+            children: [
+              h('div', { cls: 'bz-sync-dcard-title', children: [iconEl('shield-check'), h('span', { text: t('ui2.dcurrentPlan') })] }),
+              vPill(licView.tierText, paid ? 'ok' : 'base'),
+            ],
+          }),
+          h('div', {
+            cls: 'bz-sync-dcard-b bz-sync-dcard-pad',
+            children: [
+              h('div', {
+                cls: 'bz-sync-quota-block',
+                children: [
+                  h('div', { cls: 'bz-sync-quota-lbl', children: [h('span', { text: t('ui2.dquotaSlots') }), h('span', { text: slotsText })] }),
+                  makeMeter(slotsPct),
+                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeSlotsDesc', { n: freeLimit }) }),
+                  h('div', { cls: 'bz-sync-quota-lbl bz-sync-vmargin-top12', children: [h('span', { text: t('ui2.dplanRetention') }), h('span', { text: `${days} d` })] }),
+                  makeMeter(daysPct, 'bz-sync-meter-days'),
+                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeRetentionDesc', { days }) }),
+                ],
+              }),
+              vSetRow({ title: t('ui2.dplanRemote'), meta: t('gsum.storageSummaryConfigured', { n: (host.settings.storages ?? []).length }), valueText: paid ? t('ui2.dallOpen') : t('ui2.dhubRowLabel') }),
+              h('div', { cls: 'bz-sync-dnote', text: t('ui2.dquotaNote') }),
+            ],
+          }),
+        ],
+      })
+      const secCard = h('section', {
+        cls: 'bz-sync-dcard bz-sync-dsecnote-card',
+        children: [
+          h('div', {
+            cls: 'bz-sync-dcard-b bz-sync-dsecnote',
+            children: [iconEl('shield-check'), h('div', { text: t('ui2.dlicSecNote') })],
+          }),
+        ],
+      })
+      right = h('div', {
+        cls: 'bz-sync-dsetpanel-grid bz-sync-dlic-grid',
+        attr: { 'data-group-panel': 'licGrp' },
+        children: [
+          licCard,
+          h('div', { cls: 'bz-sync-dcol-stack', children: [quotaCard, secCard] }),
+        ],
+      })
+    } else {
+      const gid = wideSelected as Exclude<SettingsGroupId, 'licGrp'>
+      const cleanRows = (bodies.get(gid) ?? []).filter((el) => !el.classList.contains('bz-sync-vsubhead'))
+      const openHotkeysBtn = vBtn(t('ui2.openHotkeySettings'), {
+        kind: 'default',
+        sm: true,
+        icon: 'keyboard',
+        onClick: () => {
+          const settingApi = (app as unknown as { setting?: { open(): void; openTabById?(id: string): void } }).setting
+          settingApi?.open()
+          settingApi?.openTabById?.('hotkeys')
+        },
+      })
+      const spec: { ratio: number; lTitle: string; rTitle: string; extra?: { title: string; note: string; btn?: HTMLElement } } =
+        gid === 'localGrp'
+          ? { ratio: 0.6, lTitle: t('ui2.dsetLocalA'), rTitle: t('ui2.dsetLocalB') }
+          : gid === 'scopeGrp'
+            ? { ratio: 0.4, lTitle: t('ui2.dsetScopeA'), rTitle: t('ui2.dsetScopeB') }
+            : gid === 'storageGrp'
+              ? { ratio: 0.5, lTitle: t('ui2.dsetStorageA'), rTitle: t('ui2.dsetStorageB') }
+              : gid === 'hubGrp'
+                ? { ratio: 0.5, lTitle: t('ui2.dsetHubA'), rTitle: t('ui2.dsetHubB'), extra: { title: t('ui2.dsetHubC'), note: t('ui2.dsetHubNote') } }
+                : gid === 'conflictGrp'
+                  ? { ratio: 0.5, lTitle: t('ui2.dsetConfA'), rTitle: t('ui2.dsetConfB') }
+                  : gid === 'uiGrp'
+                    ? { ratio: 0.5, lTitle: t('ui2.dsetUiA'), rTitle: t('ui2.dsetUiB') }
+                    : gid === 'dataGrp'
+                      ? { ratio: 0.4, lTitle: t('ui2.dsetDataA'), rTitle: t('ui2.dsetDataB') }
+                      : gid === 'keyGrp'
+                        ? { ratio: 1, lTitle: t('ui2.dsetKeyA'), rTitle: '', extra: { title: t('ui2.openHotkeySettings'), note: t('ui2.dsetKeyNote'), btn: openHotkeysBtn } }
+                        : { ratio: 1, lTitle: t('ui2.dsetAdvA'), rTitle: '' }
+
+      let splitAt = Math.ceil(cleanRows.length * spec.ratio)
+      if (gid === 'storageGrp') {
+        const btnRowIdx = cleanRows.findIndex((el) => el.classList.contains('bz-sync-vbtnrow'))
+        if (btnRowIdx >= 0) splitAt = btnRowIdx + 1
+      }
+      const leftRows = cleanRows.slice(0, splitAt)
+      const rightRows = cleanRows.slice(splitAt)
+      const rStackChildren: HTMLElement[] = []
+      if (rightRows.length > 0 || spec.rTitle) {
+        rStackChildren.push(panelCard(spec.rTitle || t('ui2.dsettingsGroups'), rightRows))
+      }
+      if (spec.extra) {
+        rStackChildren.push(noteCard(spec.extra.title, spec.extra.note, spec.extra.btn))
+      }
+      if (gid === 'advGrp') {
+        rStackChildren.push(noteCard(metaMap.get('advGrp')?.title ?? spec.lTitle, t('ui2.dsetAdvNote')))
+      }
+      right = h('div', {
+        cls: 'bz-sync-dsetpanel-grid',
+        attr: { 'data-group-panel': gid },
+        children: [
+          panelCard(spec.lTitle, leftRows),
+          h('div', { cls: 'bz-sync-dcol-stack', children: rStackChildren }),
+        ],
+      })
+    }
+
+    wrap.append(
+      h('div', {
+        cls: 'bz-sync-setlayout',
+        children: [navCard, h('div', { cls: 'bz-sync-dsetright', children: [right] })],
+      }),
+    )
   }
 
   const pickLang = async (lang: 'zh' | 'en'): Promise<void> => {

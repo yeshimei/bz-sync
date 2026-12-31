@@ -38,6 +38,12 @@ export interface PageCtx {
   goRecords?(sub: RecordsSub): void
   /** 打开设置视图并展开指定折叠组。 */
   openSettingsGroup?(groupId: string): void
+  /** 桌面宽壳（容器 >=760px 且非移动 chrome）；设置与四大页据此渲染主从/多栏布局。 */
+  wide?: boolean
+  /** 跳到设备页并选中指定设备（宽主从模式）。 */
+  openDevice?(peerId: string): void
+  /** SyncApi 传入的预选文件路径（冲突或记录主从页优先选中它）。 */
+  selectedPath?: string | null
 }
 
 /** 页面生命周期句柄；refresh 可选（宿主数据变化时主动刷新）。 */

@@ -14,9 +14,9 @@ import type { LedgerEntry, PeerConfig } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
 import { formatBytes, formatDateTime, formatRelative } from '../common'
 import { RELEASE_URL } from '../../data/links'
-import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
+import { vBanner, vBtn, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
 import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
-import { openChangelogModal } from '../modals/changelog'
+import { renderWideOverview } from './overview-wide'
 
 export type OverviewStateKind = 'syncing' | 'paused' | 'offline' | 'idle'
 
@@ -28,6 +28,36 @@ export function progressWidthClass(pct: number): string {
   if (n <= 65) return 'bz-sync-pw-62'
   if (n <= 85) return 'bz-sync-pw-75'
   return 'bz-sync-pw-100'
+}
+
+export function hubHostLabel(hubUrl: string): string {
+  try {
+    return new URL(hubUrl).host
+  } catch {
+    return hubUrl
+  }
+}
+
+export type SyncHealthKind = 'syncing' | 'paused' | 'offline' | 'channel-issue' | 'idle'
+
+export function deriveSyncHealth(input: {
+  syncing: boolean
+  paused: boolean
+  onlineNet: boolean
+  lastError?: string | null
+  storageErrors?: string[]
+}): SyncHealthKind {
+  if (input.syncing) return 'syncing'
+  if (input.paused) return 'paused'
+  if (!input.onlineNet || input.lastError === 'offline') return 'offline'
+  if ((input.storageErrors && input.storageErrors.length > 0) || Boolean(input.lastError)) return 'channel-issue'
+  return 'idle'
+}
+
+export function storageErrorShortKey(code: string): string {
+  return code === 'auth-failed' || code === 'auth' || code === 'unauthorized' || code === 'forbidden'
+    ? 'ui2.authFailedShort'
+    : 'ui2.connErrShort'
 }
 
 export function isPeerOnline(p: PeerConfig, now: number = Date.now()): boolean {
@@ -67,10 +97,10 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
   const loadLedger = (): void => {
     host.engine
-      .ledgerTail(5)
+      .ledgerTail(8)
       .then((list) => {
         if (!alive) return
-        entries = list.slice().reverse().slice(0, 4)
+        entries = list.slice().reverse().slice(0, 6)
         ledgerLoaded = true
         render()
       })
@@ -108,6 +138,31 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
             : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlineDevices })
 
     const pct = prog && prog.total > 0 ? Math.round((prog.done / Math.max(1, prog.total)) * 100) : kind === 'idle' ? 100 : 62
+
+    if (ctx.wide) {
+      root.replaceChildren(
+        renderWideOverview(ctx, {
+          syncingLocal,
+          entries,
+          ledgerLoaded,
+          doSync: () => {
+            syncingLocal = true
+            render()
+            void Promise.resolve(host.syncAll())
+              .catch(() => undefined)
+              .finally(() => {
+                syncingLocal = false
+                if (alive) render()
+              })
+          },
+          openStorage: (id) => openStorage(id),
+          openSpace: (id) => new StorageSpaceModal(host, id, () => render()).open(),
+          openHub: () => host.openHubModal?.(),
+          onStateToggled: () => render(),
+        }),
+      )
+      return
+    }
 
     const heroNodes: Array<HTMLElement | null> = [
       h('div', {
@@ -194,9 +249,9 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       remoteRows.push(
         vListRow({
           icon: 'server',
-          title: hub.hubUrl || t('gsum.hubTitle'),
-          meta: hub.lastSyncAt ? t('ui2.lastSeenAt', { time: formatDateTime(hub.lastSyncAt) }) : t('ui2.hubRelaySub'),
-          badge: hub.lastError ? t('devices.offline') : t('ui2.online'),
+          title: hub.hubUrl ? `${t('ui2.hubRelayLabel')} · ${hubHostLabel(hub.hubUrl)}` : t('ui2.hubRelayLabel'),
+          meta: hub.lastSyncAt ? t('ui2.lastSeenAt', { time: formatRelative(hub.lastSyncAt, t) }) : t('ui2.hubRelaySub'),
+          badge: hub.lastError ? t('devices.offline') : t('ui2.hubBadge'),
           tone: hub.lastError ? 'warn' : 'accent',
           onClick: () => host.openHubModal?.(),
         }),
@@ -267,14 +322,10 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
     if (update?.hasUpdate) {
       nodes.push(
         vBanner({
-          tone: 'ok',
           icon: 'download',
           title: t('ui2.updateHintReady', { ver: update.latest || '' }),
           sub: t('ui2.newVersionMeta', { ver: update.latest || '' }),
-          right: vBtnRow([
-            vBtn(t('ui2.detailsBtn'), { kind: 'plain', sm: true, onClick: () => openChangelogModal(ctx) }),
-            vBtn(t('update.goDownload'), { kind: 'pri', sm: true, onClick: () => host.openLink(RELEASE_URL) }),
-          ]),
+          right: vBtn(t('update.goDownload'), { kind: 'pri', sm: true, onClick: () => host.openLink(RELEASE_URL) }),
         }),
       )
     }

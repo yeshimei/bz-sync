@@ -13,13 +13,14 @@ import { BzsModal, ConfirmDangerModal, h } from '../kit'
 import type { PeerConfig, StorageDeviceStatus } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
 import { formatRelative } from '../common'
+import { formatPairLanCode } from '../../core/pair-crypto'
 import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
 import { AddDeviceModal } from '../modals/add-device'
 import { HubModal } from '../modals/hub'
 import { isPeerOnline } from './overview'
+import { mountWideDevicesPage } from './devices-wide'
 
-export class DeviceDetailModal extends BzsModal {
-  private readonly ctx: PageCtx
+export class DeviceDetailModal extends BzsModal {  private readonly ctx: PageCtx
   private readonly peer: PeerConfig
   private busyText = ''
   private resultText = ''
@@ -105,7 +106,26 @@ export class DeviceDetailModal extends BzsModal {
   }
 }
 
-export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
+function host0OpenHub(ctx: PageCtx): boolean {
+  if (!ctx.host.openHubModal) return false
+  ctx.host.openHubModal()
+  return true
+}
+
+export function mountDevicesPage(ctx: PageCtx, root: HTMLElement, options?: { selectedPeerId?: string | null; onSelectedPeerChange?: (id: string) => void }): PageHandle {
+  if (ctx.wide) {
+    let wideRef: PageHandle | undefined
+    const wideHandle = mountWideDevicesPage(ctx, root, options, {
+      openAdd: (tab) => ctx.openModal(new AddDeviceModal(ctx, { initialTab: tab, onPaired: () => wideRef?.refresh?.() })),
+      openHub: () => {
+        if (host0OpenHub(ctx)) return
+        new HubModal(ctx.host, () => wideRef?.refresh?.()).open()
+      },
+      openDetailModal: (p) => ctx.openModal(new DeviceDetailModal(ctx, p)),
+    })
+    wideRef = wideHandle
+    return wideHandle
+  }
   const { host, t } = ctx
   let alive = true
   let codeInfo = host.ensurePairCode()
@@ -115,15 +135,6 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
   }
 
   const unsub = host.subscribePeersChanged?.(() => refreshAll())
-
-  const copyPairCode = async (): Promise<void> => {
-    try {
-      await navigator.clipboard?.writeText(codeInfo.code)
-    } catch {
-      /* 剪贴板受限时仍显示提示 */
-    }
-    host.toast(t('ui2.copiedPairCode'))
-  }
 
   const openAdd = (initialTab: 'nearby' | 'code' | 'p2p' | 'hub' = 'nearby'): void => {
     ctx.openModal(new AddDeviceModal(ctx, { initialTab, onPaired: refreshAll }))
@@ -136,7 +147,7 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
     const memberMap = new Map<string, StorageDeviceStatus & { storageName: string }>()
     for (const st of eng.storages ?? []) {
-      for (const dev of st.devices) {
+      for (const dev of st.devices ?? []) {
         const key = dev.deviceId || dev.deviceName
         if (!memberMap.has(key)) memberMap.set(key, { ...dev, storageName: st.storage.name || st.storage.endpoint })
       }
@@ -145,29 +156,28 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
     const btnsTop = vBtnRow([
       vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', grow: true, onClick: () => openAdd('nearby') }),
-      vBtn(t('ui2.scanPair'), { kind: 'ghost', icon: 'qr-code', grow: true, onClick: () => openAdd('code') }),
+      vBtn(t('ui2.scanPair'), { kind: 'default', icon: 'qr-code', onClick: () => openAdd('code') }),
     ])
     const btnsBottom = vBtnRow([
-      vBtn(t('ui2.p2pRoomShort'), { kind: 'ghost', icon: 'globe', grow: true, onClick: () => openAdd('p2p') }),
       vBtn(t('ui2.qrCodeShort'), { kind: 'ghost', icon: 'qr-code', grow: true, onClick: () => host.showPairQr() }),
-      vBtn(t('ui2.connectHub'), { kind: 'ghost', icon: 'server', grow: true, onClick: () => { new HubModal(host, refreshAll).open() } }),
+      vBtn(t('ui2.connectHub'), { kind: 'ghost', icon: 'server', onClick: () => { new HubModal(host, refreshAll).open() } }),
     ])
 
+    const pairCodeText = formatPairLanCode(codeInfo.code)
+    const addrText = host.addresses().slice(0, 2).join(' / ')
     const bannerCard = vBanner({
-      icon: 'key-round',
-      title: t('ui2.pairCodeTitle', { code: codeInfo.code }),
-      sub: `${t('ui2.valid10m')} · ${host.addresses().slice(0, 2).join(' / ')}`,
-      right: vBtnRow([
-        vBtn(t('ui2.copyBtn'), { kind: 'plain', sm: true, onClick: () => { void copyPairCode() } }),
-        vBtn(t('ui2.refreshCode'), {
-          kind: 'plain',
-          sm: true,
-          onClick: () => {
-            codeInfo = host.refreshPairCode()
-            render()
-          },
-        }),
-      ]),
+      dot: 'ok',
+      title: t('ui2.pairCodeTitle', { code: pairCodeText }),
+      sub: addrText ? `${addrText} · ${t('ui2.valid10m')}` : t('ui2.valid10m'),
+      right: vBtn(t('ui2.refreshCode'), {
+        kind: 'ghost',
+        sm: true,
+        icon: 'refresh-cw',
+        onClick: () => {
+          codeInfo = host.refreshPairCode()
+          render()
+        },
+      }),
     })
 
     const peerRows: HTMLElement[] = peers.length
@@ -187,17 +197,18 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
       : [vEmptyCompact('laptop', t('ui2.noDevices'), t('ui2.noDevicesSub'))]
 
     const memberRows: HTMLElement[] = members.length
-      ? members.map((m) =>
-          vListRow({
-            icon: m.platform === 'mobile' ? 'smartphone' : 'monitor',
-            title: m.deviceName || m.deviceId.slice(0, 8),
+      ? members.map((m) => {
+          const name = m.deviceName || m.deviceId.slice(0, 8)
+          return vListRow({
+            icon: 'hard-drive',
+            title: m.isSelf ? `${name}（${t('settings.local')}）` : name,
             meta: `${m.storageName} · ${t('ui2.revLabel', { n: m.rev })}`,
-            badge: m.isSelf ? t('settings.local') : t('ui2.member'),
-            tone: m.isSelf ? 'accent' : 'base',
+            badge: t('ui2.revLabel', { n: m.rev }),
+            tone: 'base',
             chev: false,
-          }),
-        )
-      : [h('div', { cls: 'bz-sync-vcard-note-pad', text: t('ui2.storageMembersNote') })]
+          })
+        })
+      : [vEmptyCompact('hard-drive', t('ui2.storageMembers'), t('ui2.storageMembersNote'))]
 
     root.replaceChildren(
       h('div', {
@@ -208,7 +219,7 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement): PageHandle {
           bannerCard,
           vCard(t('ui2.pairedDevices', { n: peers.length }), peerRows),
           vCard(t('ui2.storageMembers'), memberRows),
-          vNote(t('ui2.storageMembersNote')),
+          vNote(t('ui2.networkScopeNote')),
         ],
       }),
     )

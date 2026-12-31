@@ -102,7 +102,7 @@ export class StorageEditModal extends BzsModal {
     initialKind?: 'webdav' | 's3',
   ) {
     super(host.app, {
-      heading: '',
+      heading: host.t(storageEditCopy(initialKind ?? (existing?.kind === 's3' ? 's3' : 'webdav'), existing !== null).title),
       size: 'md',
       fullMobile: true,
       className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-storage-modal',
@@ -130,14 +130,13 @@ export class StorageEditModal extends BzsModal {
   }
 
   private refreshHeading(): void {
-    const t = this.host.t
+    if (!this.headingEl) return
     const copy = storageEditCopy(this.draft.kind, this.existing !== null)
-    const header = this.cardEl.firstElementChild
-    const titleEl = header?.firstElementChild
-    if (titleEl instanceof HTMLElement) titleEl.textContent = t(copy.title)
+    this.headingEl.textContent = this.host.t(copy.title)
   }
 
   private rerender(): void {
+    if (!this.bodyEl || !this.footerEl) return
     this.bodyEl.replaceChildren()
     this.footerEl.replaceChildren()
     this.fillBody()
@@ -408,7 +407,7 @@ export class StorageSpaceModal extends BzsModal {
   private error = ''
 
   constructor(host: SyncHost, storageId: string, onDone: () => void, prefill = '') {
-    super(host.app, { heading: '', size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-space-modal' })
+    super(host.app, { heading: host.t('storage.space.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-space-modal' })
     this.host = host
     this.storageId = storageId
     this.onDone = onDone

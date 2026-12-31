@@ -72,6 +72,8 @@ export interface SyncApi {
   openLedger(): Promise<ApiResult<null>>
   openPatrons(): Promise<ApiResult<null>>
   openChangelog(): Promise<ApiResult<null>>
+  openSupport(): Promise<ApiResult<null>>
+  openSettingsGroup?(groupId: string): Promise<ApiResult<null>>
   openLink(kind: SyncLinkKind): Promise<ApiResult<null>>
   links(): Record<SyncLinkKind, string>
 
@@ -203,6 +205,21 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
     openChangelog: (): Promise<ApiResult<null>> =>
       wrap(async () => {
         await host.openChangelog()
+        return null
+      }),
+
+    openSupport: (): Promise<ApiResult<null>> =>
+      wrap(async () => {
+        if (host.openSupport) await host.openSupport()
+        else await host.openCenter('support')
+        return null
+      }),
+
+    openSettingsGroup: (groupId: string): Promise<ApiResult<null>> =>
+      wrap(async () => {
+        const g = text(groupId)
+        if (host.openSettingsGroup && g) await host.openSettingsGroup(g)
+        else await host.openCenter('settings')
         return null
       }),
 

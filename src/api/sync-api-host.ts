@@ -104,6 +104,10 @@ export interface SyncApiHost {
   openLedger(): void | Promise<void>
   openPatrons(): void | Promise<void>
   openChangelog(): void | Promise<void>
+  /** 打开支持作者弹窗；旧宿主缺省时 SyncApi 回落到 openCenter('support')。 */
+  openSupport?(): void | Promise<void>
+  /** 打开设置并定位到指定分组；旧宿主缺省时回落到 openCenter('settings')。 */
+  openSettingsGroup?(groupId: string): void | Promise<void>
   openLink(kind: SyncLinkKind): void | Promise<void>
   links(): Record<SyncLinkKind, string>
 

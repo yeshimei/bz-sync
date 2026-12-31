@@ -12,13 +12,17 @@ import { ConfirmDangerModal, h } from '../kit'
 import type { LedgerEntry, VersionEntry } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
 import { formatBytes, formatDateTime } from '../common'
+import type { TFn } from '../../i18n'
 import type { RecordsSub } from '../nav-model'
-import { vBtn, vCard, vEmptyCompact, vListRow, vNote, vSeg } from '../v2-widgets'
+import { vBtn, vCard, vEmptyCompact, vListRow, vNote, vSeg, type VBadgeTone } from '../v2-widgets'
 import { openVersionPreviewModal } from '../modals/version-preview'
+import { mountWideRecordsPage } from './records-wide'
 
 export interface RecordsMountOptions {
   sub: RecordsSub
   onSubChange?: (sub: RecordsSub) => void
+  wide?: boolean
+  initialPath?: string | null
 }
 
 const LEDGER_KEY: Record<LedgerEntry['action'], string> = {
@@ -36,7 +40,23 @@ const LEDGER_KEY: Record<LedgerEntry['action'], string> = {
   'server-start': 'log.action.server-start',
 }
 
+export function formatClock(ts: number): string {
+  const d = new Date(ts)
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+export function ledgerBadge(entry: LedgerEntry, t: TFn): { text: string; tone: VBadgeTone } {
+  if (entry.result === 'conflict' || entry.action === 'conflict') return { text: t('ui2.lbConflict'), tone: 'warn' }
+  if (entry.result === 'fail' || entry.action === 'error') return { text: t('ui2.lbFail'), tone: 'danger' }
+  if (entry.action === 'auto-merge' || entry.action === 'resolve') return { text: t('ui2.lbMerge'), tone: 'accent' }
+  if (entry.action === 'push') return { text: t('ui2.lbUpload'), tone: 'ok' }
+  if (entry.action === 'pull' || entry.action === 'sync-end') return { text: t('ui2.lbSync'), tone: 'ok' }
+  return { text: t('ui2.lbDone'), tone: 'base' }
+}
+
 export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: RecordsMountOptions): PageHandle {
+  if (options.wide) return mountWideRecordsPage(ctx, root, options)
   const { host, t } = ctx
   let sub: RecordsSub = options.sub
   let alive = true
@@ -74,37 +94,23 @@ export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: Recor
     void load()
   }
 
-  const trashActionButtons = (item: { name: string; path: string }): HTMLElement => {
-    const wrap = h('div', { cls: 'bz-sync-vinline-btns' })
-    wrap.append(
-      vBtn(t('action.restore'), {
-        kind: 'plain',
-        sm: true,
-        onClick: () => {
-          void host.engine.restoreTrash(item.name).then((p) => {
-            if (p) host.toast(`${t('action.restore')}: ${item.path}`)
-            return load()
-          })
-        },
-      }),
-      vBtn(t('action.remove'), {
-        kind: 'plain',
-        sm: true,
-        onClick: () => {
-          new ConfirmDangerModal(ctx.app, {
-            heading: item.path,
-            description: t('trash.clearConfirm'),
-            confirmLabel: t('action.remove'),
-            cancelLabel: t('action.cancel'),
-            onConfirm: () => {
-              const store = host.engine.deps.store
-              void store.remove(item.name).then(() => load())
-            },
-          }).open()
-        },
-      }),
-    )
-    return wrap
+  const restoreTrashItem = (item: { name: string; path: string }): void => {
+    void host.engine.restoreTrash(item.name).then((p) => {
+      if (p) host.toast(`${t('ui2.trashRestore')}: ${item.path}`)
+      return load()
+    })
+  }
+
+  const clearTrashConfirm = (): void => {
+    new ConfirmDangerModal(ctx.app, {
+      heading: t('ui2.emptyTrashBtn'),
+      description: t('trash.clearConfirm'),
+      confirmLabel: t('ui2.emptyTrashBtn'),
+      cancelLabel: t('action.cancel'),
+      onConfirm: () => {
+        void host.engine.clearTrash().then(() => load())
+      },
+    }).open()
   }
 
   const render = (): void => {
@@ -119,6 +125,7 @@ export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: Recor
     )
 
     const cards: HTMLElement[] = []
+    const below: HTMLElement[] = []
     if (sub === 'versions') {
       const rows: HTMLElement[] = loading
         ? [vEmptyCompact('clock', t('ui2.recordsVersions'), t('ui2.loadingSub'))]
@@ -138,6 +145,7 @@ export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: Recor
             )
           : [vEmptyCompact('history', t('ui2.emptyVerTitle'), t('ui2.emptyVerSub'))]
       cards.push(vCard(t('ui2.verToday', { n: versions.length }), rows))
+      below.push(vNote(t('ui2.freeVerNote')))
     } else if (sub === 'trash') {
       const rows: HTMLElement[] = loading
         ? [vEmptyCompact('clock', t('ui2.recordsTrash'), t('ui2.loadingSub'))]
@@ -147,50 +155,37 @@ export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: Recor
                 icon: 'trash-2',
                 iconMuted: true,
                 title: it.path || it.name,
-                meta: `${formatBytes(it.size)} · ${formatDateTime(it.at)}`,
-                rightHtml: trashActionButtons(it),
+                meta: `${formatDateTime(it.at)} · ${formatBytes(it.size)}`,
+                rightHtml: vBtn(t('ui2.trashRestore'), { kind: 'ghost', sm: true, onClick: () => restoreTrashItem(it) }),
                 chev: false,
               }),
             )
           : [vEmptyCompact('trash-2', t('ui2.emptyTrashTitle'), t('ui2.emptyTrashSub'))]
-
-      const clearRight = trash.length
-        ? vBtn(t('action.clear'), {
-            kind: 'plain',
-            sm: true,
-            onClick: () => {
-              new ConfirmDangerModal(ctx.app, {
-                heading: t('action.clear'),
-                description: t('trash.clearConfirm'),
-                confirmLabel: t('action.clear'),
-                cancelLabel: t('action.cancel'),
-                onConfirm: () => {
-                  void host.engine.clearTrash().then(() => load())
-                },
-              }).open()
-            },
-          })
-        : undefined
-      cards.push(vCard(t('ui2.trashList', { n: trash.length }), rows, clearRight))
+      cards.push(vCard(t('ui2.trashList', { n: trash.length }), rows))
+      if (trash.length) {
+        below.push(h('div', { cls: 'bz-sync-vtrash-clear', children: [vBtn(t('ui2.emptyTrashBtn'), { kind: 'danger-line', icon: 'trash-2', onClick: clearTrashConfirm })] }))
+      }
     } else {
       const rows: HTMLElement[] = loading
         ? [vEmptyCompact('clock', t('ui2.recordsLedger'), t('ui2.loadingSub'))]
         : ledger.length
           ? ledger.map((entry) => {
               const base = LEDGER_KEY[entry.action] ? t(LEDGER_KEY[entry.action]) : entry.action
-              const title = entry.peerName ? `${base} · ${entry.peerName}` : base
+              const title = entry.path || (entry.peerName ? `${base} · ${entry.peerName}` : base)
               const meta = [
-                formatDateTime(entry.at),
-                ...(entry.bytes ? [formatBytes(entry.bytes)] : []),
-                ...(entry.path ? [entry.path] : []),
+                formatClock(entry.at),
+                ...(entry.peerName && entry.path ? [entry.peerName] : []),
+                ...(entry.detail ? [entry.detail] : entry.bytes ? [formatBytes(entry.bytes)] : []),
               ].join(' · ')
+              const badge = ledgerBadge(entry, t)
+              const warn = entry.result === 'conflict' || entry.result === 'fail' || entry.action === 'conflict' || entry.action === 'error'
               return vListRow({
-                icon: entry.action === 'error' ? 'alert-circle' : 'receipt',
-                iconMuted: entry.action !== 'error',
-                iconTone: entry.action === 'error' ? 'warn' : 'muted',
+                icon: warn ? 'alert-triangle' : 'list',
+                iconTone: warn ? 'warn' : 'accent',
                 title,
                 meta,
-                chev: false,
+                badge: badge.text,
+                tone: badge.tone,
               })
             })
           : [vEmptyCompact('receipt', t('ui2.emptyLedgerTitle'), t('ui2.emptyLedgerSub'))]
@@ -203,7 +198,7 @@ export function mountRecordsPage(ctx: PageCtx, root: HTMLElement, options: Recor
         children: [
           h('div', { cls: 'bz-sync-vsubseg-wrap', children: [seg] }),
           ...cards,
-          vNote(t('ui2.freeVerNote')),
+          ...below,
         ],
       }),
     )

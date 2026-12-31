@@ -15,12 +15,14 @@ import type { PageCtx, PageHandle } from '../contract'
 import { formatDateTime } from '../common'
 import { vBanner, vBtn, vCard, vListRow, vSetRow, vSwitch } from '../v2-widgets'
 import { ConflictResolveModal } from '../modals/conflict-resolve'
+import { mountWideConflictsPage } from './conflicts-wide'
 
 export function conflictReasonText(c: ConflictRecord, t: PageCtx['t']): string {
   return t(`ui2.reason.${c.reason}`)
 }
 
-export function mountConflictsPage(ctx: PageCtx, root: HTMLElement): PageHandle {
+export function mountConflictsPage(ctx: PageCtx, root: HTMLElement, options?: { selectedPath?: string | null }): PageHandle {
+  if (ctx.wide) return mountWideConflictsPage(ctx, root, options)
   const { host, t } = ctx
   let alive = true
   let rescanning = false
@@ -55,7 +57,6 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement): PageHandle 
           icon: 'alert-triangle',
           title: t('ui2.conflictBannerTitle', { n: list.length }),
           sub: t('ui2.conflictBannerSub'),
-          right: vBtn(t('ui2.openConflicts', { n: list.length }), { kind: 'pri', sm: true, onClick: () => { if (list[0]) openResolve(list[0]) } }),
         }),
       )
     }
@@ -63,9 +64,9 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement): PageHandle 
     const listRows: HTMLElement[] = list.length
       ? list.map((c) =>
           vListRow({
-            icon: 'file-warning',
+            icon: c.kind === 'record' ? 'database' : 'file-text',
             iconTone: 'warn',
-            title: c.path,
+            title: c.path || c.label || conflictReasonText(c, t),
             meta: `${conflictReasonText(c, t)} · ${c.peerName || ''} · ${formatDateTime(c.createdAt)}`,
             badge: c.kind === 'record' ? t('ui2.kind.record') : t('ui2.kind.file'),
             tone: 'warn',
@@ -79,15 +80,11 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement): PageHandle 
           }),
         ]
 
-    const rulesRows = h('div', { cls: 'bz-sync-vfoldplain' }, [
-      h('div', { cls: 'bz-sync-vplain-row' }, [
-        h('div', { cls: 'bz-sync-vrow-title', text: t('ui2.fieldMerge') }),
-        h('div', { cls: 'bz-sync-vrow-meta', text: t('ui2.fieldMergeSub') }),
-      ]),
+    const rulesBody = h('div', { cls: 'bz-sync-foldbody-pad bz-sync-vcard-padbox' }, [
       vSetRow({
-        title: t('gsum.syncBill'),
-        meta: t('gsum.billHint'),
-        control: vSwitch(s.syncBillData, t('gsum.syncBill'), (next) => {
+        title: t('ui2.fieldMerge'),
+        meta: t('ui2.fieldMergeSub'),
+        control: vSwitch(s.syncBillData, t('ui2.fieldMerge'), (next) => {
           host.settings.syncBillData = next
           void host.saveSettings().then(() => render())
         }),
@@ -96,34 +93,20 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement): PageHandle 
         title: t('ui2.deleteGuardRow'),
         meta: t('ui2.deleteGuardSub', { pct: s.deleteGuardPercent, min: s.deleteGuardMin }),
         control: vBtn(t('ui2.adjust'), {
-          kind: 'plain',
+          kind: 'ghost',
           sm: true,
           onClick: () => (ctx.openSettingsGroup ? ctx.openSettingsGroup('conflictGrp') : ctx.go('settings')),
         }),
       }),
     ])
 
-    const subSection = h('div', {
-      cls: 'bz-sync-vsubcard',
-      children: [
-        h('div', { cls: 'bz-sync-vsubcard-head', text: t('ui2.mergeRules') }),
-        h('div', { cls: 'bz-sync-vsubcard-body', children: [rulesRows] }),
-      ],
-    })
-
-    const actions = h('div', {
-      cls: 'bz-sync-vcard-footbtns',
-      children: [
-        vBtn(t('ui2.rescan'), { kind: 'plain', sm: true, icon: 'scan-line', disabled: rescanning, onClick: doRescan }),
-      ],
-    })
-
     root.replaceChildren(
       h('div', {
         cls: 'bz-sync-vpage bz-sync-v2',
         children: [
           ...nodes,
-          vCard(t('ui2.openConflicts', { n: list.length }), [...listRows, subSection, actions]),
+          vCard(t('ui2.openConflicts', { n: list.length }), listRows),
+          vCard(t('ui2.mergeRules'), [rulesBody], vBtn(t('ui2.rescan'), { kind: 'plain', sm: true, icon: 'refresh-cw', disabled: rescanning, onClick: doRescan })),
         ],
       }),
     )

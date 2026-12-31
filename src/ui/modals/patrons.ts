@@ -47,7 +47,7 @@ export class PatronsModal extends BzsModal {
   private readonly t: TFn
 
   constructor(app: App, opts: PatronsModalOptions) {
-    super(app, { heading: opts.t('patrons.title'), size: 'md' })
+    super(app, { heading: opts.t('patrons.title'), size: 'md', className: 'bz-sync-patrons-modal' })
     this.host = opts.host
     this.t = opts.t
   }

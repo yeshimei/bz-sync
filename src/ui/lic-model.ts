@@ -74,7 +74,7 @@ export function buildLicView(
   const relicense = opts.relicense === true
   const checking = opts.checking === true
   const checkFail = opts.checkFail ?? null
-  const hasCode = Boolean(snap.codePresent)
+  const hasCode = Boolean(snap.codePresent || snap.masked)
   const tier = snap.tier
   const isTrialPlan = snap.plan === 'trial'
 
@@ -99,6 +99,9 @@ export function buildLicView(
     } else if (tier === 'grace' && snap.offlineBlocked) {
       paid = false
       tierText = t('lic.offlineGrace')
+    } else if (tier === 'grace') {
+      const gDays = Math.max(1, Math.ceil((snap.graceRemainingMs || 0) / 86_400_000))
+      tierText = t('lic.graceActive', { who, days: gDays })
     } else {
       if (tier === 'patron' || snap.patron) patron = true
       tierText = patron

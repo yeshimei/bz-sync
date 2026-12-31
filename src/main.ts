@@ -73,6 +73,7 @@ import { SyncSettingTab } from './ui/settings-tab'
 import { BzSyncShellView, VIEW_TYPE as SHELL_VIEW_TYPE } from './ui/shell-view'
 import { ConflictResolveModal } from './ui/modals/conflict-resolve'
 import { PatronsModal } from './ui/modals/patrons'
+import { SupportModal } from './ui/modals/support'
 import { openChangelogModal } from './ui/modals/changelog'
 import { openAnnouncementModal } from './ui/modals/announcement'
 import type { SyncHost } from './ui/host'
@@ -884,6 +885,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       openChangelog: async () => {
         openChangelogModal(this.makeCtx())
       },
+      openSupport: async () => {
+        this.openSupport()
+      },
+      openSettingsGroup: async (groupId?: string) => {
+        if (groupId) this.openSettingsGroup(groupId)
+      },
       openLink: (kind) => {
         const url = this.syncLinks()[kind]
         if (url) openExternalUrl(url)
@@ -1032,7 +1039,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       }
       case 'open-versions':
       case 'openVersions':
-        this.openVersions('')
+        this.openVersions(typeof record.path === 'string' ? record.path : '')
+        return { ok: true }
+      case 'open-support':
+      case 'openSupport':
+        this.openSupport()
+        return { ok: true }
+      case 'open-settings':
+      case 'openSettings':
+        this.openSettingsGroup(typeof record.group === 'string' ? record.group : '')
         return { ok: true }
       default:
         return { ok: false, message: `未支持的动作：${action}` }
@@ -2596,19 +2611,39 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.openAnnouncement()
       return
     }
+    if (page === 'support') {
+      this.openSupport()
+      return
+    }
+    if (page === 'patrons') {
+      PatronsModal.open(this.app, this, uiT)
+      return
+    }
+    if (page === 'changelog') {
+      openChangelogModal(this.makeCtx())
+      return
+    }
     void this.revealShell(page)
   }
 
-  private async revealShell(page?: string, group?: string): Promise<void> {
+  openSupport(): void {
+    new SupportModal(this.app, { host: this, t: uiT }).open()
+  }
+
+  private async revealShell(page?: string, group?: string, path?: string): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(SHELL_VIEW_TYPE)[0]
     const leaf = existing ?? this.app.workspace.getLeaf('tab')
     if (!existing) {
-      const state = group ? { page: page ?? 'settings', group } : page ? { page } : {}
+      const state: Record<string, string> = { page: page ?? 'settings' }
+      if (group) state.group = group
+      if (path) state.path = path
       await leaf.setViewState({ type: SHELL_VIEW_TYPE, active: true, state })
     }
     await this.app.workspace.revealLeaf(leaf)
     const view = leaf.view
-    if ((page || group) && view instanceof BzSyncShellView) view.openTarget(page ?? 'settings', group)
+    if ((page || group || path) && view instanceof BzSyncShellView) {
+      view.openTarget(page ?? 'settings', group, path ? { path } : undefined)
+    }
   }
 
   private readUiLang(): UiLocale {
@@ -2686,8 +2721,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return this.engine.restoreVersions(items)
   }
 
-  openVersions(_path: string): void {
-    this.openCenter('versions')
+  openVersions(path: string): void {
+    void this.revealShell('versions', undefined, path || undefined)
   }
 
   openRestoreCenter(): void {

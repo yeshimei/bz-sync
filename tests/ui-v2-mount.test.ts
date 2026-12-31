@@ -211,6 +211,7 @@ describe('BzSyncShellView topbar and route mapping', () => {
     const leaf = { app: {} } as unknown as ConstructorParameters<typeof BzSyncShellView>[0]
     const view = new BzSyncShellView(leaf, host)
     view.contentEl = document.createElement('div')
+    Object.defineProperty(view.contentEl, 'clientWidth', { value: 420, configurable: true })
     document.body.appendChild(view.contentEl)
     await view.onOpen()
 
