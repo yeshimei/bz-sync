@@ -25,6 +25,7 @@
 | ieee754 | 1.2.1 | BSD-3-Clause | <https://github.com/feross/ieee754> |
 | inherits | 2.0.4 | ISC | <https://github.com/isaacs/inherits> |
 | ip-address | 10.7.7 | MIT | <https://github.com/beaugunderson/ip-address> |
+| jsqr | 1.4.0 | Apache-2.0 | <https://github.com/cozmo/jsQR> |
 | lru-cache | 10.4.3 | ISC | <https://github.com/isaacs/node-lru-cache> |
 | minimist | 1.2.8 | MIT | <https://github.com/minimistjs/minimist> |
 | mqtt | 5.18.0 | MIT | <https://github.com/mqttjs/MQTT.js> |
@@ -147,6 +148,11 @@
 
 - License: MIT
 - Source: <https://github.com/beaugunderson/ip-address>
+
+## jsqr 1.4.0
+
+- License: Apache-2.0
+- Source: <https://github.com/cozmo/jsQR>
 
 ## lru-cache 10.4.3
 

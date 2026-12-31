@@ -168,6 +168,7 @@ export const zh = {
   'lanPair.error.wrongCode': '确认码不符，请核对 12 位字母数字后重试',
   'lanPair.error.rateLimited': '尝试次数过多，请稍后再试',
   'lanPair.error.failed': '配对失败，请重试',
+  'lanPair.localNetworkHint': '同一 Wi‑Fi 仍连不上：iPhone 请在 系统设置 → 隐私与安全性 → 本地网络 打开 Obsidian；路由器若开了「AP 隔离 / 访客网络」，请改连主网络。',
 
   'diag.code.ok': '连接正常',
   'diag.code.address-invalid': '地址格式不对，应为 192.168.1.5:8747 这样的「地址:端口」',
@@ -793,6 +794,7 @@ export const en: Record<I18nKey, string> = {
   'lanPair.error.wrongCode': 'The confirmation code did not match; check the 12-character code and try again',
   'lanPair.error.rateLimited': 'Too many attempts; try again later',
   'lanPair.error.failed': 'Pairing failed; please try again',
+  'lanPair.localNetworkHint': 'Still failing on the same Wi‑Fi? On iPhone, turn on Obsidian under Settings → Privacy & Security → Local Network. If your router enables AP isolation or a guest network, join the main network.',
 
   'diag.code.ok': 'Connected',
   'diag.code.address-invalid': 'Invalid address: use address:port, e.g. 192.168.1.5:8747',

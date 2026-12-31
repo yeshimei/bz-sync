@@ -181,6 +181,7 @@ export const zh: Record<string, string> = {
   'addDevice.pairCode': '配对码',
   'addDevice.p2pCode': '六位房间码',
   'addDevice.nearbyEmpty': '未发现附近设备',
+  'addDevice.nearbyHint': '请确认手机和电脑连的是同一个 Wi‑Fi（别用访客网络）；iPhone 还要在 系统设置 → 隐私与安全性 → 本地网络 里允许 Obsidian。也可以改用「配对码」：填入电脑上显示的地址，或直接扫电脑屏幕上的二维码。',
   'addDevice.connecting': '正在连接…',
 
   /* 冲突解决 */

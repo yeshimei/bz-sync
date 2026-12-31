@@ -180,6 +180,7 @@ export const en: Record<string, string> = {
   'addDevice.pairCode': 'Pairing code',
   'addDevice.p2pCode': 'Six-digit room code',
   'addDevice.nearbyEmpty': 'No nearby devices',
+  'addDevice.nearbyHint': 'Make sure the phone and computer use the same Wi‑Fi (not a guest network). On iPhone, allow Obsidian under Settings → Privacy & Security → Local Network. You can also switch to Pairing code: enter the address shown on the computer, or scan the QR code on its screen.',
   'addDevice.connecting': 'Connecting…',
 
   /* 冲突解决 */
