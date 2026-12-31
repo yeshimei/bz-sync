@@ -24,6 +24,10 @@ export interface BzsModalOptions {
   closable?: boolean
   /** 底部按钮区（也可后续 setFooter） */
   footer?: readonly KitChild[]
+  /** 移动端（body.is-mobile）底部抽屉变体：公告 / 更新日志走这套，其余弹窗保持居中卡 */
+  sheet?: boolean
+  /** 抽屉体型标记（如公告 / 更新日志），配合 sheet 挂到卡片上 */
+  sheetKind?: string
 }
 
 const SIZE_CLS: Record<ModalSize, string> = {
@@ -48,6 +52,7 @@ export class BzsModal extends Modal {
   override onOpen(): void {
     const layer = this.containerEl
     layer.classList.add('bz-sync-modal-layer')
+    if (this.options.sheet) layer.classList.add('bz-sync-sheet-layer')
 
     const closeBtn = this.closable
       ? iconButton('x', { label: t('action.close'), onClick: () => this.closeRequested() })
@@ -65,7 +70,11 @@ export class BzsModal extends Modal {
     this.footerEl = h('div', { cls: 'bz-sync-modal-f' })
 
     this.cardEl = h('div', {
-      cls: ['bz-sync-modal', SIZE_CLS[this.options.size ?? 'md']],
+      cls: [
+        'bz-sync-modal',
+        SIZE_CLS[this.options.size ?? 'md'],
+        ...(this.options.sheetKind ? [this.options.sheetKind] : []),
+      ],
       children: [header, this.bodyEl, this.footerEl],
     })
     layer.append(this.cardEl)

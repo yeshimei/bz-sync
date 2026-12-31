@@ -759,6 +759,45 @@
   padding: 14px 20px 18px;
 }
 
+/* ── 移动端底部抽屉：公告 / 更新日志（2026-12-31，六插件同口径） ──────────
+   判定只认 body.is-mobile：手机上它稳定生效，宽度媒体查询在个别机型/系统缩放下
+   不命中时会出现错配。抽屉贴底、全宽、顶角圆角 18px；公告跟内容走（最高 92%），
+   更新日志约九成屏高，头部固定 / 正文滚动 / 底栏占位，底栏只补系统手势安全区。 */
+body.is-mobile .bz-sync-modal-layer.bz-sync-sheet-layer {
+  align-items: flex-end;
+  padding: 0;
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-modal {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 18px 18px 0 0;
+  border-bottom: 0;
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-announce-modal {
+  height: auto;
+  max-height: min(92vh, 100%);
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-changelog-modal {
+  height: 90%;
+  max-height: 90%;
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-modal-h {
+  padding: 18px 20px 12px;
+  border-bottom: 1px solid var(--bzs-border);
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-modal-b {
+  min-height: 0;
+  padding: 16px 20px;
+}
+body.is-mobile .bz-sync-sheet-layer .bz-sync-modal-f {
+  flex: none;
+  flex-wrap: wrap;
+  padding: 12px 20px calc(16px + max(12px, env(safe-area-inset-bottom, 0px)));
+  border-top: 1px solid var(--bzs-border);
+}
+
 .bz-sync-modal-desc-row {
   display: flex;
   gap: 12px;

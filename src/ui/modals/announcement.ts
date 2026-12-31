@@ -48,7 +48,12 @@ export class AnnouncementModal extends BzsModal {
     announcement?: Announcement | null,
     resolved?: ResolvedAnnouncement | null,
   ) {
-    super(ctx.app, { heading: ctx.t('announcement.title'), size: 'md' })
+    super(ctx.app, {
+      heading: ctx.t('announcement.title'),
+      size: 'md',
+      sheet: true,
+      sheetKind: 'bz-sync-announce-modal',
+    })
     this.ctx = ctx
     this.announcement = announcement ?? ctx.host.announcement()
     this.resolved = resolved ?? null
