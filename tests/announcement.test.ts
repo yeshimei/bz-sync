@@ -19,7 +19,7 @@ describe('服务端公告转换', () => {
   it('正文文本块 + 动作链接块', () => {
     const ann = licenseNoticeToAnnouncement(base)
     expect(ann.id).toBe('n1')
-    expect(ann.title.zh).toBe('升级提示')
+    expect(ann.title?.zh).toBe('升级提示')
     expect(ann.blocks).toHaveLength(2)
     expect(ann.blocks[0]).toEqual({ type: 'text', text: { zh: '请到下载页更新', en: '请到下载页更新' } })
     expect(ann.blocks[1]).toEqual({ type: 'link', text: { zh: '去下载', en: '去下载' }, href: 'https://example.com/rel' })
@@ -34,7 +34,7 @@ describe('服务端公告转换', () => {
       { ...base, title: '', actionLabel: '', actionUrl: '' },
       { title: 'bz sync', actionLabel: '查看' },
     )
-    expect(ann.title.zh).toBe('bz sync')
+    expect(ann.title?.zh).toBe('bz sync')
     expect(ann.blocks).toHaveLength(1)
   })
 

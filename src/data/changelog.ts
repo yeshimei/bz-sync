@@ -7,7 +7,8 @@
  *
  * 远程结构（parse 容错：缺字段 / 坏类型不炸，落回空块）：
  *   syncChangelog: [{ version, date, blocks: [{ type:'text'|'link', text, href? }] }]
- *   announcement?: { id, title, body, blocks?, actionLabel?, actionUrl?, severity?, dismissible?, once?, priority? }
+ *   announcement?: { id, from?, until?, plugins?, tiers?, langs?, title?, summary?, blocks?,
+ *                     body?, actionLabel?, actionUrl?, severity?, dismissible?, once?, priority? }
  *   qqGroup?: string
  *
  * 网络通道由平台层注入，本模块不 import obsidian。
@@ -27,18 +28,65 @@ export interface L10nText {
   en: string
 }
 
+/** 公告档位（与规格 §3 对齐） */
+export type AnnouncementTier = 'basic' | 'pro' | 'sponsor'
+
+/** 公告语言白名单 */
+export type AnnouncementLang = 'zh' | 'non-zh'
+
+/** 更新日志条目块（仅 text / link） */
 export type AnnouncementBlock =
   | { type: 'text'; text: L10nText }
   | { type: 'link'; text: L10nText; href: string }
 
+/** 公告归一化文案（缺的一侧归一为空串） */
+export type AnnouncementL10n = L10nText
+
+/** 公告归一化块（解析层产物，已过滤非法块） */
+export type NormalizedBlock =
+  | { type: 'text'; text: AnnouncementL10n }
+  | { type: 'image'; src: string }
+  | { type: 'link'; text: AnnouncementL10n; href: string }
+  | { type: 'video'; href: string }
+  | { type: 'action'; action: 'settings' | 'changelog'; text: AnnouncementL10n }
+
+/** 解析后的公告（规格 §1 / §8.2 归一化产物） */
 export interface Announcement {
   id: string
-  title: L10nText
-  blocks: AnnouncementBlock[]
+  /** 北京时间起，YYYY-MM-DD；缺省 null（该侧不设限） */
+  from: string | null
+  until: string | null
+  /** 白名单内插件 id；空数组 = 所有插件都显示 */
+  plugins: string[]
+  /** 白名单内档位；空数组 = 所有档位都显示 */
+  tiers: AnnouncementTier[]
+  /** 白名单内语言；空数组 = 所有语言都显示 */
+  langs: AnnouncementLang[]
+  /** 标题 / 摘要；两侧都空 → null */
+  title: AnnouncementL10n | null
+  summary: AnnouncementL10n | null
+  blocks: NormalizedBlock[]
   severity: 'info' | 'warning' | 'error'
   dismissible: boolean
   once: boolean
   priority: number
+}
+
+/** 已过滤 + 已选文的扁平公告块（UI 渲染 / 用例契约形状） */
+export type ResolvedBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; src: string }
+  | { type: 'link'; text: string; href: string }
+  | { type: 'video'; href: string }
+  | { type: 'action'; action: 'settings' | 'changelog'; text: string }
+
+/** 已解析并通过展示过滤的公告（resolveAnnouncement 产物） */
+export interface ResolvedAnnouncement {
+  id: string
+  lang: 'zh' | 'en'
+  title: string | null
+  summary: string | null
+  blocks: ResolvedBlock[]
 }
 
 export interface ChangelogRelease {
@@ -74,6 +122,17 @@ export const BUILTIN_CHANGELOG: readonly ChangelogRelease[] = [
     ],
   },
 ]
+
+// ────────────────────────── 公告规格常量（§1 / §8.2） ──────────────────────────
+
+const ANNOUNCEMENT_PLUGINS = ['bz', 'bz-reader', 'bz-review', 'bz-bill', 'bz-home', 'bz-sync'] as const
+const ANNOUNCEMENT_TIERS = ['basic', 'pro', 'sponsor'] as const
+const ANNOUNCEMENT_LANGS = ['zh', 'non-zh'] as const
+const MAX_BLOCKS = 8
+const MAX_TEXT_LEN = 2000
+const MAX_URL_LEN = 2048
+const ID_RE = /^[a-z0-9._-]{1,60}$/
+const QQ_GROUP_RE = /^qq-group:\d{5,12}$/
 
 let http: ChangelogHttp | null = null
 let backend: ChangelogBackend | null = null
@@ -156,23 +215,192 @@ export function parseSyncChangelog(raw: unknown): ChangelogRelease[] {
   return out
 }
 
-function normalizeAnnouncement(raw: unknown): Announcement | null {
+// ────────────────────────── 公告解析（规格 §1 / §8.2） ──────────────────────────
+
+/** 控制字符换空格、连续空白压成一个、首尾 trim；公告文案截 2000 字。 */
+function cleanText(v: unknown, limit: number): string {
+  if (typeof v !== 'string') return ''
+  let stripped = ''
+  for (const char of v) {
+    const code = char.codePointAt(0) ?? 0
+    stripped += code < 32 || code === 127 ? ' ' : char
+  }
+  const s = stripped.replace(/\s+/g, ' ').trim()
+  return s.length > limit ? s.slice(0, limit) : s
+}
+
+/** 标题 / 摘要 L10n：zh、en 至少一个有内容；两侧都空 → null。 */
+function cleanTitleL10n(v: unknown): AnnouncementL10n | null {
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>
+    const zh = cleanText(o.zh, MAX_TEXT_LEN)
+    const en = cleanText(o.en, MAX_TEXT_LEN)
+    if (!zh && !en) return null
+    return { zh, en }
+  }
+  const s = cleanText(v, MAX_TEXT_LEN)
+  return s ? { zh: s, en: s } : null
+}
+
+/** 块文案 L10n：zh 必须非空；en 可缺 / 可空白（归一为 ""）；缺 zh → 整块丢弃。 */
+function cleanBlockL10n(v: unknown): AnnouncementL10n | null {
+  if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>
+    const zh = cleanText(o.zh, MAX_TEXT_LEN)
+    if (!zh) return null
+    const en = cleanText(o.en, MAX_TEXT_LEN)
+    return { zh, en }
+  }
+  const s = cleanText(v, MAX_TEXT_LEN)
+  return s ? { zh: s, en: s } : null
+}
+
+/** https 校验：protocol === 'https:'，返回归一后的 URL；不合法返回 ''。 */
+function httpsUrl(v: unknown): string {
+  const s = cleanText(v, MAX_URL_LEN)
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    return u.protocol === 'https:' ? u.toString() : ''
+  } catch {
+    return ''
+  }
+}
+
+/** qq-group:<5~12 位数字> 原样保留（trim 后）；不合法返回 ''。 */
+function qqGroupRef(v: unknown): string {
+  const s = cleanText(v, MAX_URL_LEN)
+  return QQ_GROUP_RE.test(s) ? s : ''
+}
+
+/** YYYY-MM-DD 且是真实日历日；不合法返回 null（不当错误，忽略该字段）。 */
+function validDay(v: unknown): string | null {
+  const s = cleanText(v, 32)
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
+  if (!m) return null
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null
+  const t = Date.UTC(y, mo - 1, d)
+  const dt = new Date(t)
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null
+  return s
+}
+
+/** 枚举白名单 + 去重；过滤后为空 → 调用方当没写（不限）。 */
+function enumList<T extends string>(v: unknown, allowed: readonly T[]): T[] {
+  if (!Array.isArray(v)) return []
+  const out: T[] = []
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const s = item.trim()
+    const hit = allowed.find((x) => x === s)
+    if (hit && !out.includes(hit)) out.push(hit)
+  }
+  return out
+}
+
+function normalizeAnnouncementBlock(raw: unknown): NormalizedBlock | null {
   if (!raw || typeof raw !== 'object') return null
-  const a = raw as Record<string, unknown>
-  const id = str(a.id)
-  if (!id) return null
-  const blocks = Array.isArray(a.blocks)
-    ? a.blocks.map(normalizeBlock).filter((x): x is AnnouncementBlock => x !== null)
-    : []
+  const b = raw as Record<string, unknown>
+  switch (b.type) {
+    case 'text': {
+      const text = cleanBlockL10n(b.text)
+      return text ? { type: 'text', text } : null
+    }
+    case 'image': {
+      const src = httpsUrl(b.src)
+      return src ? { type: 'image', src } : null
+    }
+    case 'link': {
+      const text = cleanBlockL10n(b.text)
+      if (!text) return null
+      const href = httpsUrl(b.href) || qqGroupRef(b.href)
+      return href ? { type: 'link', text, href } : null
+    }
+    case 'video': {
+      const href = httpsUrl(b.href)
+      return href ? { type: 'video', href } : null
+    }
+    case 'action': {
+      const action: 'settings' | 'changelog' | '' =
+        b.action === 'settings' || b.action === 'changelog' ? b.action : ''
+      if (!action) return null
+      const text = cleanBlockL10n(b.text)
+      return text ? { type: 'action', action, text } : null
+    }
+    default:
+      return null
+  }
+}
+
+function legacyFields(a: Record<string, unknown>): Pick<Announcement, 'severity' | 'dismissible' | 'once' | 'priority'> {
   const severity = a.severity === 'warning' || a.severity === 'error' ? a.severity : 'info'
+  const priority = Number(a.priority)
   return {
-    id,
-    title: l10n(a.title),
-    blocks: blocks.length ? blocks : [{ type: 'text', text: l10n(a.body) }],
     severity,
     dismissible: a.dismissible !== false,
     once: a.once !== false,
-    priority: Number.isFinite(Number(a.priority)) ? Number(a.priority) : 0,
+    priority: Number.isFinite(priority) ? priority : 0,
+  }
+}
+
+/**
+ * 解析远程公告（规格 §1 / §8.2）。id 不合法、无合法块等整条作废 → null。
+ */
+export function parseAnnouncement(raw: unknown): Announcement | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const a = raw as Record<string, unknown>
+  const id = typeof a.id === 'string' ? a.id.trim() : ''
+  if (!ID_RE.test(id)) return null
+
+  const blocks: NormalizedBlock[] = []
+  if (Array.isArray(a.blocks)) {
+    for (const item of a.blocks) {
+      if (blocks.length >= MAX_BLOCKS) break
+      const block = normalizeAnnouncementBlock(item)
+      if (block) blocks.push(block)
+    }
+  }
+  if (!blocks.length) return null
+
+  return {
+    id,
+    from: validDay(a.from),
+    until: validDay(a.until),
+    plugins: enumList(a.plugins, ANNOUNCEMENT_PLUGINS),
+    tiers: enumList(a.tiers, ANNOUNCEMENT_TIERS),
+    langs: enumList(a.langs, ANNOUNCEMENT_LANGS),
+    title: cleanTitleL10n(a.title),
+    summary: cleanTitleL10n(a.summary),
+    blocks,
+    ...legacyFields(a),
+  }
+}
+
+/** 旧版服务端通知兼容：body 纯文本兜底；无 id / 无正文 → null。 */
+function normalizeAnnouncement(raw: unknown): Announcement | null {
+  const parsed = parseAnnouncement(raw)
+  if (parsed) return parsed
+  if (!raw || typeof raw !== 'object') return null
+  const a = raw as Record<string, unknown>
+  const id = typeof a.id === 'string' ? a.id.trim() : ''
+  if (!ID_RE.test(id)) return null
+  const body = cleanText(a.body, MAX_TEXT_LEN)
+  if (!body) return null
+  const blocks: NormalizedBlock[] = [{ type: 'text', text: { zh: body, en: body } }]
+  return {
+    id,
+    from: null,
+    until: null,
+    plugins: [],
+    tiers: [],
+    langs: [],
+    title: cleanTitleL10n(a.title),
+    summary: null,
+    blocks,
+    ...legacyFields(a),
   }
 }
 
@@ -183,6 +411,92 @@ export function parseRemoteExtras(raw: unknown): RemoteExtras {
   return {
     qqGroup: str(o.qqGroup),
     announcement: normalizeAnnouncement(o.announcement),
+  }
+}
+
+// ────────────────────────── 公告解析后过滤 / 选文（规格 §8.1） ──────────────────────────
+
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+
+function beijingStart(day: string): number {
+  const [y, m, d] = day.split('-').map(Number) as [number, number, number]
+  return Date.UTC(y, m - 1, d, 0, 0, 0, 0) - BEIJING_OFFSET_MS
+}
+
+function beijingEnd(day: string): number {
+  const [y, m, d] = day.split('-').map(Number) as [number, number, number]
+  return Date.UTC(y, m - 1, d, 23, 59, 59, 999) - BEIJING_OFFSET_MS
+}
+
+/** 界面语言判定：仅简中白名单算 zh；zh-TW / zh-HK / en / ja / 空串等一律 non-zh。 */
+export function isZhLocale(locale: string): boolean {
+  const norm = locale.trim().toLowerCase().replace(/_/g, '-')
+  return (
+    norm === 'zh' ||
+    norm === 'zh-cn' ||
+    norm === 'zh-hans' ||
+    norm === 'zh-hans-cn' ||
+    norm === 'zh-sg' ||
+    norm === 'zh-hans-sg'
+  )
+}
+
+export interface ResolveAnnouncementOptions {
+  now: Date
+  /** 当前插件 id（plugins 白名单命中判定） */
+  plugin: string
+  /** 当前档位（tiers 白名单命中判定） */
+  tier: AnnouncementTier
+  /** 界面语言（langs 白名单 + 选文） */
+  locale: string
+}
+
+/**
+ * 按规格 §8.1 做展示过滤（时间窗 → plugins → tiers → langs）与选文；
+ * 任一条件不满足返回 null。已读判定由调用方在弹窗前完成。
+ */
+export function resolveAnnouncement(
+  parsed: Announcement,
+  opts: ResolveAnnouncementOptions,
+): ResolvedAnnouncement | null {
+  const now = opts.now.getTime()
+  if (parsed.from && now < beijingStart(parsed.from)) return null
+  if (parsed.until && now > beijingEnd(parsed.until)) return null
+  if (parsed.plugins.length > 0 && !parsed.plugins.includes(opts.plugin)) return null
+  if (parsed.tiers.length > 0 && !parsed.tiers.includes(opts.tier)) return null
+
+  const zhUI = isZhLocale(opts.locale)
+  const bucket: AnnouncementLang = zhUI ? 'zh' : 'non-zh'
+  if (parsed.langs.length > 0 && !parsed.langs.includes(bucket)) return null
+
+  const pick = (l: AnnouncementL10n): string => (zhUI ? l.zh || l.en : l.en || l.zh)
+  const blocks: ResolvedBlock[] = []
+  for (const block of parsed.blocks) {
+    switch (block.type) {
+      case 'text':
+        blocks.push({ type: 'text', text: pick(block.text) })
+        break
+      case 'image':
+        blocks.push({ type: 'image', src: block.src })
+        break
+      case 'link':
+        blocks.push({ type: 'link', text: pick(block.text), href: block.href })
+        break
+      case 'video':
+        blocks.push({ type: 'video', href: block.href })
+        break
+      case 'action':
+        blocks.push({ type: 'action', action: block.action, text: pick(block.text) })
+        break
+    }
+  }
+
+  return {
+    id: parsed.id,
+    lang: zhUI ? 'zh' : 'en',
+    title: parsed.title ? pick(parsed.title) : null,
+    summary: parsed.summary ? pick(parsed.summary) : null,
+    blocks,
   }
 }
 

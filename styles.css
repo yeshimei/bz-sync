@@ -1434,6 +1434,16 @@
   text-wrap: balance;
 }
 
+.bz-sync-announce-image {
+  max-width: 100%;
+  border-radius: var(--bzs-radius-md);
+}
+
+.bz-sync-announce-video {
+  max-width: 100%;
+  border-radius: var(--bzs-radius-md);
+}
+
 /* ── 更新日志 ───────────────────────────────────────────── */
 .bz-sync-release {
   display: flex;

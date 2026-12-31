@@ -234,6 +234,9 @@ export const en: Record<string, string> = {
 
   /* 公告 / 日志 / 支持者 */
   'announcement.title': 'Announcement',
+  'announcement.close': 'Got it',
+  'announcement.qqCopied': 'Group number copied',
+  'announcement.video': 'Open video',
   'changelog.title': 'Changelog',
   'changelog.loading': 'Loading…',
   'changelog.error': 'Failed to load changelog',

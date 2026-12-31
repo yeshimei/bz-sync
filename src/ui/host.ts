@@ -1,7 +1,7 @@
 /** UI 对主插件的最小依赖面：模态框和设置页都只认这个接口。 */
 import type { App } from 'obsidian'
 
-import type { Announcement, ChangelogRelease, ChangelogStatus } from '../data/changelog'
+import type { Announcement, AnnouncementTier, ChangelogRelease, ChangelogStatus } from '../data/changelog'
 import type { BackupFile } from '../platform/backup-archive'
 import type { Patron } from '../data/patrons'
 import type { Diagnosis } from '../core/diagnosis'
@@ -108,6 +108,12 @@ export interface SyncHost {
   changelog(): ChangelogRelease[]
   /** 服务端公告（无则 null） */
   announcement(): Announcement | null
+  /** 当前公告档位（basic / pro / sponsor；拿不到授权信息按 basic） */
+  getAnnouncementTier(): AnnouncementTier
+  /** 本插件自己的已读兜底 id（data.json announcementSeenId） */
+  announcementSeenId(): string
+  /** 记录本次已读 id（兜底落 data.json） */
+  recordAnnouncementSeen(id: string): void
   /** 支持者名单（远程 / 缓存 / 内置快照） */
   patrons(): Patron[]
 
