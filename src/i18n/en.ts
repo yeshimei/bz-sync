@@ -952,4 +952,17 @@ export const en: Record<string, string> = {
   "preflight.quotaPlaceholder": "Empty = no limit, e.g. 3",
   "preflight.note": "This check is read-only and uploads nothing. Sync starts only after you confirm; the capacity guard sits at 90% of the limit.",
   "preflight.start": "Start sync",
+
+  "security.loopbackPlaintext": "Loopback plaintext is for local development only; enable TLS for real devices",
+  "security.plaintextNonLoopback": "Credentials over plaintext are forbidden off-loopback; use TLS (wss/https)",
+  "security.unknownScheme": "Unrecognized transport address",
+  "security.insecureCredential": "Credentials must not travel over plaintext off-loopback",
+  "settings.transport.tlsName": "Enable TLS encrypted transport",
+  "settings.transport.tlsDesc": "Enable wss/https once certificate and private key are set; off-loopback plaintext is warned otherwise",
+  "settings.transport.allowLoopbackHttp": "Allow loopback plaintext (debugging only)",
+  "settings.transport.allowLoopbackHttpDesc": "Only 127.0.0.1 / localhost plaintext is allowed; LAN and public networks still forbid plaintext credentials",
+  "settings.discovery.segments": "Custom probe segments",
+  "settings.discovery.segmentsDesc": "One private IPv4 /24 prefix per line (e.g. 192.168.10) for active peer probing",
+  "settings.p2p.turn": "TURN relay",
+  "settings.p2p.turnDesc": "Fallback TURN traversal after signaling brokers fail; credentials live in secure storage, not logs",
 }

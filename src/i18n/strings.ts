@@ -636,6 +636,19 @@ export const zh = {
   'sync.data.missingIdLine': "第 {line} 行缺少身份字段，已跳过",
   'sync.data.parseIssues': "{count} 条记录未能解析，已原样保留待人工核对",
   'sync.data.concurrentModified': "文件被其它程序改动，已备份后跳过写入，避免覆盖",
+  /* 审计项 4/5/6/7/14：传输安全 / 发现网段 / TURN / 凭据存储 */
+  'security.loopbackPlaintext': '回环明文仅本机开发可用；连接真实设备请启用 TLS',
+  'security.plaintextNonLoopback': '非回环地址禁止明文传输凭据；请使用 TLS（wss/https）',
+  'security.unknownScheme': '无法识别的传输地址',
+  'security.insecureCredential': '凭据不能通过明文非回环地址传输',
+  'settings.transport.tlsName': '启用 TLS 加密传输',
+  'settings.transport.tlsDesc': '配齐证书与私钥后启用 wss/https；未配齐时非回环连接按明文强告警处理',
+  'settings.transport.allowLoopbackHttp': '允许回环明文（仅开发调试）',
+  'settings.transport.allowLoopbackHttpDesc': '仅 127.0.0.1 / localhost 明文放行；真实局域网与公网仍禁止明文传凭据',
+  'settings.discovery.segments': '自定义探测网段',
+  'settings.discovery.segmentsDesc': '每行一个私有 IPv4 /24 前缀（如 192.168.10），用于主动探测附近设备',
+  'settings.p2p.turn': 'TURN 中继',
+  'settings.p2p.turnDesc': '信号 broker 失败后经 TURN 兜底穿透；凭据存入安全存储，不进日志',
 } as const
 
 export type I18nKey = keyof typeof zh
@@ -1277,6 +1290,19 @@ export const en: Record<I18nKey, string> = {
   'sync.data.missingIdLine': "Line {line} has no identity field; skipped",
   'sync.data.parseIssues': "{count} records could not be parsed and were kept as-is for review",
   'sync.data.concurrentModified': "The file changed elsewhere; it was backed up and the write was skipped to avoid overwriting",
+  /* Audit items 4/5/6/7/14: transport security / discovery segments / TURN / credential storage */
+  'security.loopbackPlaintext': 'Loopback plaintext is for local development only; enable TLS for real devices',
+  'security.plaintextNonLoopback': 'Credentials over plaintext are forbidden off-loopback; use TLS (wss/https)',
+  'security.unknownScheme': 'Unrecognized transport address',
+  'security.insecureCredential': 'Credentials must not travel over plaintext off-loopback',
+  'settings.transport.tlsName': 'Enable TLS encrypted transport',
+  'settings.transport.tlsDesc': 'Enable wss/https once certificate and private key are set; off-loopback plaintext is warned otherwise',
+  'settings.transport.allowLoopbackHttp': 'Allow loopback plaintext (debugging only)',
+  'settings.transport.allowLoopbackHttpDesc': 'Only 127.0.0.1 / localhost plaintext is allowed; LAN and public networks still forbid plaintext credentials',
+  'settings.discovery.segments': 'Custom probe segments',
+  'settings.discovery.segmentsDesc': 'One private IPv4 /24 prefix per line (e.g. 192.168.10) for active peer probing',
+  'settings.p2p.turn': 'TURN relay',
+  'settings.p2p.turnDesc': 'Fallback TURN traversal after signaling brokers fail; credentials live in secure storage, not logs',
 }
 
 export type Lang = 'zh' | 'en'

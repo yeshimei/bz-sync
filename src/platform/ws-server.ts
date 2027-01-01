@@ -8,13 +8,22 @@
 import { utf8Decode, utf8Encode } from '../core/bytes'
 import { keyFromToken, openValue, sealValue } from '../core/crypto'
 import type { ApiRequest } from '../core/protocol'
-import { encodeWsFrame, parseWsFrame, WS_PATH, WS_PROTOCOL, type WsFrame } from '../core/ws-protocol'
+import {
+  encodeWsFrame,
+  parseWsFrame,
+  WS_PATH,
+  WS_PROTOCOL,
+  type WsFrame,
+  type WsNotifyKind,
+} from '../core/ws-protocol'
+import { MAX_MESSAGE_BYTES } from '../core/ws-framing'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
 import { answerPair, answerPairHello } from './ws-pair'
 import { PairRateLimiter } from './pair-rate-limit'
 import { PairSessionStore } from './pair-session'
 import { ReplayCache } from './replay-cache'
 import { listenWithFallback } from './listen'
+import { ConnectionRegistry, normalizeWsLimits, type WsLimitPolicy } from './ws-limits'
 
 interface UpgradeRequestLike {
   url?: string
@@ -49,15 +58,18 @@ export type WsServerDeps = ApiDeps & {
   pairSessions?: PairSessionStore
   pairRateLimit?: PairRateLimiter
   replayCache?: ReplayCache
+  /** WS 连接上限 / 空闲 / ping-pong 策略（审计项 4）；缺省走安全默认。 */
+  wsLimits?: Partial<WsLimitPolicy>
 }
 
 export interface WsSyncServer {
   port: number
   close(): void
+  /** 向所有已鉴权订阅连接主动推送变更通知（审计项 1）。 */
+  notify(kind: WsNotifyKind): void
 }
 
-const AUTH_TIMEOUT_MS = 10_000
-const MAX_FRAME_BYTES = 16 * 1024 * 1024
+const MAX_FRAME_BYTES = MAX_MESSAGE_BYTES
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 // ───────────────────────────── SHA-1 / Base64（握手用，纯 JS） ─────────────────────────────
@@ -188,6 +200,17 @@ interface DecodedFrame {
   consumed: number
 }
 
+const fatalDecoder = new TextDecoder('utf-8', { fatal: true })
+
+/** 二进制帧按 UTF-8 严格解码；非合法 UTF-8 返回 null（调用方关闭 1003）。 */
+function decodeUtf8Strict(payload: Uint8Array): string | null {
+  try {
+    return fatalDecoder.decode(payload)
+  } catch {
+    return null
+  }
+}
+
 function decodeFrame(buffer: Uint8Array): DecodedFrame | null {
   if (buffer.length < 2) return null
   const first = buffer[0]!
@@ -263,6 +286,20 @@ class WireSocket {
     this.raw.write(encodeFrame(0xa, payload))
   }
 
+  /** 文本帧直接解码；二进制帧按严格 UTF-8 解码（审计项 2：兼容二进制等价大块分片）。 */
+  private emitMessage(opcode: number, payload: Uint8Array): void {
+    if (opcode === 0x1) {
+      this.messageHandler?.(utf8Decode(payload))
+      return
+    }
+    const text = decodeUtf8Strict(payload)
+    if (text === null) {
+      this.close(1003, 'binary-not-utf8')
+      return
+    }
+    this.messageHandler?.(text)
+  }
+
   close(code = 1000, reason = ''): void {
     if (this.readyState !== 1) return
     this.readyState = 2
@@ -301,8 +338,7 @@ class WireSocket {
       this.buffer = this.buffer.subarray(frame.consumed)
       if (frame.opcode === 0x1 || frame.opcode === 0x2) {
         if (frame.fin) {
-          if (frame.opcode === 0x1) this.messageHandler?.(utf8Decode(frame.payload))
-          else this.close(1003, 'binary-unsupported')
+          this.emitMessage(frame.opcode, frame.payload)
         } else {
           this.fragments = [frame.payload]
           this.fragmentOpcode = frame.opcode
@@ -328,8 +364,7 @@ class WireSocket {
           const opcode = this.fragmentOpcode
           this.fragments = []
           this.fragmentOpcode = 0
-          if (opcode === 0x1) this.messageHandler?.(utf8Decode(merged))
-          else this.close(1003, 'binary-unsupported')
+          this.emitMessage(opcode, merged)
         }
       } else if (frame.opcode === 0x8) {
         this.close(1000, '')
@@ -375,6 +410,21 @@ function rejectHandshake(socket: UpgradeSocketLike, status: number, message: str
   socket.destroy()
 }
 
+/** 握手已完成后再拒绝（如连接数上限）：发 close 帧并销毁 socket。 */
+function rejectAfterHandshake(socket: UpgradeSocketLike, code: number, reason: string): void {
+  const reasonBytes = utf8Encode(reason)
+  const payload = new Uint8Array(2 + reasonBytes.length)
+  payload[0] = (code >> 8) & 0xff
+  payload[1] = code & 0xff
+  payload.set(reasonBytes, 2)
+  try {
+    socket.write(encodeFrame(0x8, payload))
+  } catch {
+    /* 已断开 */
+  }
+  socket.destroy()
+}
+
 function pathOf(url: string | undefined): string {
   if (!url) return ''
   const cut = url.indexOf('?')
@@ -389,6 +439,8 @@ interface ConnState {
   peer: { id: string; token: string } | null
   authed: boolean
   authTimer: number | null
+  connId: string
+  subscribed: boolean
 }
 
 export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncServer {
@@ -401,6 +453,8 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
   const pairSessions = deps.pairSessions ?? new PairSessionStore()
   const pairRateLimit = deps.pairRateLimit ?? new PairRateLimiter()
   const replayCache = deps.replayCache ?? new ReplayCache()
+  const policy = normalizeWsLimits(deps.wsLimits)
+  const registry = new ConnectionRegistry(policy)
   const checkReplay = (
     peerId: string,
     nonce: string,
@@ -410,17 +464,49 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
       ? deps.checkReplay(peerId, nonce, timestamp)
       : replayCache.accept(peerId, nonce, timestamp)
 
+  const closeConn = (conn: ConnState, code: number, reason: string): void => {
+    registry.remove(conn.connId)
+    conns.delete(conn)
+    conn.socket.close(code, reason)
+  }
+
   const sweep = (): void => {
     sweepApiState(pendingUploads, peerLocks, Date.now())
     pairSessions.prune()
     pairRateLimit.prune()
     replayCache.prune()
+    // 空闲超时 / pong 超时回收（审计项 4）
+    const idle = new Set(registry.idleTimedOut())
+    const pong = new Set(registry.pongTimedOut())
+    for (const conn of conns) {
+      if (idle.has(conn.connId)) closeConn(conn, 1000, 'idle-timeout')
+      else if (pong.has(conn.connId)) closeConn(conn, 1006, 'pong-timeout')
+    }
   }
   const sweepTimer = window.setInterval(sweep, 60_000)
   ;(sweepTimer as unknown as { unref?: () => void }).unref?.()
 
+  // 保活 ping：周期向连接发 ping，等待 pong；超时由 sweep 回收（审计项 4）。
+  const pingTimer = window.setInterval(() => {
+    for (const conn of conns) {
+      if (!conn.authed) continue
+      registry.markPing(conn.connId)
+      conn.socket.send(encodeWsFrame({ t: 'ping' }))
+    }
+  }, policy.pingIntervalMs)
+  ;(pingTimer as unknown as { unref?: () => void }).unref?.()
+
   const onFrame = async (conn: ConnState, frame: WsFrame): Promise<void> => {
+    registry.touch(conn.connId)
     switch (frame.t) {
+      case 'subscribe':
+        conn.subscribed = true
+        return
+
+      case 'pong':
+        registry.markPong(conn.connId)
+        return
+
       case 'hello':
         conn.socket.send(
           encodeWsFrame({
@@ -477,6 +563,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
         }
         conn.peer = peer
         conn.authed = true
+        registry.markAuthed(conn.connId)
         if (conn.authTimer) {
           window.clearTimeout(conn.authTimer)
           conn.authTimer = null
@@ -541,6 +628,11 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
     }
     writeHandshake(socket, clientKey)
 
+    const admission = registry.add()
+    if (!admission.accepted) {
+      rejectAfterHandshake(socket, 1013, 'connection-limit')
+      return
+    }
     const wire = new WireSocket(socket, head)
     const conn: ConnState = {
       socket: wire,
@@ -548,17 +640,19 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
       peer: null,
       authed: false,
       authTimer: null,
+      connId: admission.id,
+      subscribed: false,
     }
     conns.add(conn)
     conn.authTimer = window.setTimeout(() => {
-      if (!conn.authed) wire.close(4008, 'auth-timeout')
-    }, AUTH_TIMEOUT_MS)
+      if (!conn.authed) closeConn(conn, 4008, 'auth-timeout')
+    }, policy.authTimeoutMs)
     ;(conn.authTimer as unknown as { unref?: () => void }).unref?.()
 
     wire.on('message', (text) => {
       const frame = parseWsFrame(text)
       if (!frame) {
-        wire.close(4002, 'bad-frame')
+        closeConn(conn, 4002, 'bad-frame')
         return
       }
       void onFrame(conn, frame).catch((error: unknown) => {
@@ -570,6 +664,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
     wire.on('close', () => {
       if (conn.authTimer) window.clearTimeout(conn.authTimer)
       conn.authTimer = null
+      registry.remove(conn.connId)
       conns.delete(conn)
     })
 
@@ -583,13 +678,24 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
   const address = server.address()
   const port = address && typeof address === 'object' ? address.port : 0
 
+  const notify = (kind: WsNotifyKind): void => {
+    const at = Date.now()
+    const frame = encodeWsFrame({ t: 'notify', kind, at })
+    for (const conn of conns) {
+      if (conn.authed && conn.subscribed) conn.socket.send(frame)
+    }
+  }
+
   return {
     port,
+    notify,
     close: () => {
       window.clearInterval(sweepTimer)
+      window.clearInterval(pingTimer)
       server.off?.('upgrade', onUpgrade)
       for (const conn of conns) conn.socket.close(1001, 'server-close')
       conns.clear()
+      registry.drain()
     },
   }
 }
@@ -609,6 +715,7 @@ export function startWsServer(deps: WsServerDeps & { http: unknown }, port: numb
 
   return listenWithFallback(server, port).then((actual) => ({
     port: actual,
+    notify: (kind: WsNotifyKind) => wsServer.notify(kind),
     close: () => {
       wsServer.close()
       try {

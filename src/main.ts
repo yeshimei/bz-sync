@@ -52,6 +52,7 @@ import { buildDiagnostics, type DiagnosticsOutput } from './core/diagnostics'
 import { writeDiagnosticsToDataRoot } from './platform/diagnostics-export'
 import { startSyncServer, keyIdOf, type ServerDeps, type SyncServer } from './platform/server'
 import type { ApiDeps } from './platform/api'
+import type { WsSyncServer } from './platform/ws-server'
 
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
 import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
@@ -191,7 +192,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   isMobile = Platform.isMobile
   version = '0.1.0'
   server: SyncServer | null = null
-  wsServer: { port: number; close(): void } | null = null
+  wsServer: WsSyncServer | null = null
   serverError: string | undefined
   private p2pLink: P2pLink | null = null
   private p2pRole: 'host' | 'client' | null = null
@@ -1267,25 +1268,46 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   }
 
+  /** 本机变更后主动通知已连接的 WS 订阅端（审计项 1）；无连接时静默。 */
+  private notifyPeers(kind: 'changed' | 'peers' | 'conflicts' = 'changed'): void {
+    try {
+      this.wsServer?.notify(kind)
+    } catch {
+      /* 推送失败不影响本机同步 */
+    }
+  }
+
   private setupVaultEvents(): void {
     this.registerEvent(
       this.app.vault.on('create', (file) => {
-        if (file instanceof TFile) this.engine?.noteChange('create', file.path)
+        if (file instanceof TFile) {
+          this.engine?.noteChange('create', file.path)
+          this.notifyPeers('changed')
+        }
       }),
     )
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
-        if (file instanceof TFile) this.engine?.noteChange('modify', file.path)
+        if (file instanceof TFile) {
+          this.engine?.noteChange('modify', file.path)
+          this.notifyPeers('changed')
+        }
       }),
     )
     this.registerEvent(
       this.app.vault.on('delete', (file) => {
-        if (file instanceof TFile) this.engine?.noteChange('delete', file.path)
+        if (file instanceof TFile) {
+          this.engine?.noteChange('delete', file.path)
+          this.notifyPeers('changed')
+        }
       }),
     )
     this.registerEvent(
       this.app.vault.on('rename', (file, oldPath) => {
-        if (file instanceof TFile) this.engine?.noteChange('rename', file.path, oldPath)
+        if (file instanceof TFile) {
+          this.engine?.noteChange('rename', file.path, oldPath)
+          this.notifyPeers('changed')
+        }
       }),
     )
     this.registerEvent(
@@ -2293,7 +2315,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const join = await this.loadTrystero()
     let hadPeer = false
     const link = new P2pLink(
-      { roomId, password, relayUrls: this.settings.p2pRelayUrls },
+      { roomId, password, relayUrls: this.settings.p2pRelayUrls, turn: this.settings.turn },
       join,
       {
         log: (message) => this.logP2P(message),
@@ -2594,7 +2616,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         try {
           // 动态 import：ws-server 只在桌面端加载，手机端不会执行握手/帧解析代码。
           const { attachWsServer } = await import('./platform/ws-server')
-          this.wsServer = attachWsServer(deps, server.raw)
+          this.wsServer = attachWsServer({ ...deps, wsLimits: this.settings.wsLimits }, server.raw)
         } catch (error) {
           console.error('[bz sync] ws server failed', error)
           this.serverError = error instanceof Error ? error.message : String(error)

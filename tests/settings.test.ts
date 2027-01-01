@@ -268,3 +268,41 @@ describe('S8 version retention setting normalization', () => {
     expect(normalizeSettings({ versionRetentionDays: 7.9 }).versionRetentionDays).toBe(7)
   })
 })
+
+describe('审计项 4/5/6/7/14 新设置归一', () => {
+  it('旧配置不含新字段，保持兼容（安全默认不落盘）', () => {
+    const legacy = normalizeSettings({ peers: [{ id: 'x', token: 't', address: '192.168.1.2' }] })
+    expect(legacy.wsLimits).toBeUndefined()
+    expect(legacy.discoverySegments).toBeUndefined()
+    expect(legacy.turn).toBeUndefined()
+    expect(legacy.transportSecurity).toBeUndefined()
+    expect(legacy.tls).toBeUndefined()
+  })
+
+  it('wsLimits 坏值归一到安全区间', () => {
+    const out = normalizeSettings({ wsLimits: { maxConnections: -3, pingIntervalMs: 5 } })
+    expect(out.wsLimits?.maxConnections).toBe(1)
+    expect(out.wsLimits?.pingIntervalMs).toBeGreaterThanOrEqual(1_000)
+  })
+
+  it('自定义网段只保留私有前缀，公网/非法丢弃', () => {
+    const out = normalizeSettings({ discoverySegments: ['192.168.10', '8.8.8.8', '10.0.0.2'] })
+    expect(out.discoverySegments).toEqual(['192.168.10', '10.0.0'])
+  })
+
+  it('TURN 只认 turn:/turns: 地址，凭据限长', () => {
+    const out = normalizeSettings({
+      turn: { urls: ['turns://t.example:3478', 'ws://bad.example'], username: 'u', credential: 'secret' },
+    })
+    expect(out.turn?.urls).toEqual(['turns://t.example:3478'])
+    expect(out.turn?.username).toBe('u')
+    expect(out.turn?.credential).toBe('secret')
+  })
+
+  it('传输安全默认关闭宽松例外；TLS 半配剥离', () => {
+    const out = normalizeSettings({ transportSecurity: { allowLoopbackHttp: 1, requireTls: 'yes' } })
+    expect(out.transportSecurity).toEqual({ allowLoopbackHttp: false, requireTls: false })
+    const tls = normalizeSettings({ tls: { cert: ' CERT ', key: '' } })
+    expect(tls.tls).toBeUndefined()
+  })
+})

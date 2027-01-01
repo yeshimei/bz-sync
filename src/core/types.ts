@@ -1,5 +1,6 @@
 /** 同步的公共类型：文件清单、设备基线、冲突、台账、设置。 */
 import type { DiagnosisCode } from './diagnosis'
+import type { TlsConfig } from './transport-security'
 
 export type Platform = 'desktop' | 'mobile'
 
@@ -305,6 +306,22 @@ export interface Settings {
   hub?: HubSettings
   /** Hub 服务器地址草稿（未入空间前保存的非敏感地址） */
   hubServerUrl?: string
+  /** WS 连接上限 / 空闲超时 / ping-pong 保活（审计项 4）；缺省走安全默认 */
+  wsLimits?: {
+    maxConnections?: number
+    idleTimeoutMs?: number
+    pingIntervalMs?: number
+    pongTimeoutMs?: number
+    authTimeoutMs?: number
+  }
+  /** 自定义探测网段（审计项 5）：私有 IPv4 /24 前缀列表，如 192.168.10 */
+  discoverySegments?: string[]
+  /** P2P TURN 中继（审计项 6）；凭据本体优先进 SecretStorage，此处为旧明文/降级兜底 */
+  turn?: { urls: string[]; username?: string; credential?: string }
+  /** 传输安全口径（审计项 7/14）：allowLoopbackHttp 仅显式开发例外；requireTls 强制 TLS */
+  transportSecurity?: { allowLoopbackHttp?: boolean; requireTls?: boolean }
+  /** 可选 TLS 证书/私钥（审计项 7）；配齐才启用 wss/https，缺一侧按明文强告警处理 */
+  tls?: TlsConfig
 
 }
 

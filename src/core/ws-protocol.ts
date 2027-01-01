@@ -129,6 +129,20 @@ export interface WsPong {
   id?: string
 }
 
+/** 服务端主动推送（审计项 1）：长连接保持期间由服务端通知对端有变更，触发下一轮同步。 */
+export type WsNotifyKind = 'changed' | 'peers' | 'conflicts'
+
+export interface WsNotify {
+  t: 'notify'
+  kind: WsNotifyKind
+  at: number
+}
+
+/** 客户端订阅通知（常驻通道建立后发送；旧端忽略未知帧）。 */
+export interface WsSubscribe {
+  t: 'subscribe'
+}
+
 export type WsFrame =
   | WsHello
   | WsHelloReply
@@ -146,6 +160,8 @@ export type WsFrame =
   | WsResponseError
   | WsPing
   | WsPong
+  | WsNotify
+  | WsSubscribe
 
 export function encodeWsFrame(frame: WsFrame): string {
   return JSON.stringify(frame)

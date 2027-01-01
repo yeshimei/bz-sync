@@ -3,6 +3,9 @@ import { randomHex } from './crypto'
 import { normalizeAddress, normalizeErrorCode } from './diagnosis'
 import { parseSpaceCode } from '../platform/storage-crypto'
 import { fromBase64Url, isHubVaultId, normalizeHubUrl } from './hub-protocol'
+import { normalizeTlsConfig } from './transport-security'
+import { normalizeCustomSegments } from '../platform/discovery-memory'
+import { normalizeWsLimits } from '../platform/ws-limits'
 import type { HubSettings, PeerConfig, Platform, PluginDataId, PluginDataSyncMap, Settings, StorageConfig } from './types'
 
 
@@ -414,6 +417,36 @@ export function normalizeHubSettings(value: unknown): HubSettings | undefined {
   }
 }
 
+/** TURN 中继归一：地址只认 turn:/turns:；用户名/凭据限长，坏值回落缺省。 */
+function normalizeTurn(raw: unknown): Settings['turn'] | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  const urls = Array.isArray(item.urls)
+    ? item.urls
+        .map((u) => String(u ?? '').trim())
+        .filter((u) => /^turns?:\/\/\S+$/i.test(u))
+        .slice(0, 8)
+    : []
+  const username = typeof item.username === 'string' && item.username.length <= 256 ? item.username.trim() : ''
+  const credential = typeof item.credential === 'string' && item.credential.length <= 1024 ? item.credential : ''
+  if (urls.length === 0 && !username && !credential) return undefined
+  return {
+    urls,
+    ...(username ? { username } : {}),
+    ...(credential ? { credential } : {}),
+  }
+}
+
+/** 传输安全口径归一：默认全闭（不允许回环明文例外、不强制 TLS 以外的宽松）。 */
+function normalizeTransportSecurity(raw: unknown): Settings['transportSecurity'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  return {
+    allowLoopbackHttp: item.allowLoopbackHttp === true,
+    requireTls: item.requireTls === true,
+  }
+}
+
 export function normalizeStorages(raw: unknown, previous: StorageConfig[] = []): StorageConfig[] {
   if (!Array.isArray(raw)) return []
   const prevById = new Map(previous.map((item) => [item.id, item] as const))
@@ -523,7 +556,14 @@ export function normalizeSettings(
     storages: normalizeStorages(value.storages, previous?.storages ?? []),
     ...(normalizedHubSetting ? { hub: normalizedHubSetting } : {}),
     ...(normalizedHubUrl ? { hubServerUrl: normalizedHubUrl } : {}),
-
-
+    ...(value.wsLimits && typeof value.wsLimits === 'object' ? { wsLimits: normalizeWsLimits(value.wsLimits) } : {}),
+    ...(Array.isArray(value.discoverySegments) && normalizeCustomSegments(value.discoverySegments).length > 0
+      ? { discoverySegments: normalizeCustomSegments(value.discoverySegments) }
+      : {}),
+    ...(normalizeTurn(value.turn) ? { turn: normalizeTurn(value.turn) } : {}),
+    ...(normalizeTransportSecurity(value.transportSecurity)
+      ? { transportSecurity: normalizeTransportSecurity(value.transportSecurity) }
+      : {}),
+    ...(normalizeTlsConfig(value.tls) ? { tls: normalizeTlsConfig(value.tls) } : {}),
   }
 }
