@@ -153,8 +153,8 @@ export function mountWideConflictsPage(
             onClick: () => selectConflict(c.id),
           }),
         )
-      : [h('div', { cls: 'bz-sync-dcard-b-pad', children: [vEmptyCompact('check', t('ui2.noConflictsTitle'), t('ui2.noConflictsSub'))] })]
-    const listCard = dcard(t('ui2.dconfListTitle', { n: list.length }), leftItems, { icon: 'git-merge', pad: false })
+      : [vEmptyCompact('check', t('ui2.noConflictsTitle'), t('ui2.noConflictsSub'))]
+    const listCard = dcard(t('ui2.dconfListTitle', { n: list.length }), leftItems, { icon: 'git-merge', cls: 'bz-sync-dlistcard', pad: false })
 
     const rulesBody = h('div', {
       cls: 'bz-sync-drules-body',

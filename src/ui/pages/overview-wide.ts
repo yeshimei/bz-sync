@@ -80,7 +80,6 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
             : t('ui2.allSync')
   const peers = s.peers ?? []
   const onlinePeers = peers.filter((p) => isPeerOnline(p)).length
-  const onlineDevices = 1 + onlinePeers
   const subText =
     kind === 'syncing'
       ? (prog && (prog as { currentPath?: string }).currentPath ? `${t('ui2.syncBusySub')} · ${(prog as { currentPath?: string }).currentPath}` : t('ui2.syncBusySub'))
@@ -90,7 +89,7 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
           ? t('ui2.offlineHeroSub')
           : health === 'channel-issue'
             ? t('ui2.channelIssueSub')
-            : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlineDevices })
+            : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlinePeers })
   const pct = prog && prog.total > 0 ? Math.round((prog.done / Math.max(1, prog.total)) * 100) : kind === 'idle' ? 100 : 62
 
   const root = h('div', { cls: 'bz-sync-ovwide' })
@@ -134,7 +133,7 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
       h('div', {
         cls: 'bz-sync-ostatus-chips',
         children: [
-          vPill(t('ui2.donlineDevicesSub', { online: onlineDevices, total: 1 + peers.length }), onlinePeers === peers.length ? 'ok' : 'base'),
+          vPill(t('ui2.donlineDevicesSub', { online: onlinePeers, total: peers.length }), onlinePeers === peers.length ? 'ok' : 'base'),
           ...(kind === 'syncing' ? [vPill(`${pct}%`, 'accent')] : []),
           vPill(`${(s.storages?.length ?? 0) + (hub?.configured ? 1 : 0)} · ${t('ui2.statRemotes')}`, 'base'),
         ],
@@ -240,17 +239,8 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
     }),
   })
 
-  // 设备在线状态
-  const devBody: HTMLElement[] = [
-    h('div', {
-      cls: 'bz-sync-oselfrow',
-      children: [
-        h('span', { cls: 'bz-sync-drow-ico', children: [iconEl('monitor')] }),
-        h('div', { cls: 'bz-sync-drow-main', children: [h('span', { cls: 'bz-sync-drow-title', text: `${t('ui2.dthisDevice')} · ${s.deviceName || ''}` }), h('span', { cls: 'bz-sync-drow-meta', text: host.addresses().slice(0, 2).join(' / ') || t('ui2.dlanRowLabel') })] }),
-        vPill(t('ui2.online'), 'ok'),
-      ],
-    }),
-  ]
+  // 设备在线状态：只列已配对的对端设备，本机不混入列表与计数
+  const devBody: HTMLElement[] = []
   for (const p of peers.slice(0, 6)) {
     const online = isPeerOnline(p)
     devBody.push(

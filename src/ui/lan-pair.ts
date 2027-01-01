@@ -72,6 +72,7 @@ export class LanPairModal extends Modal {
   }
 
   override onOpen(): void {
+    this.containerEl.addClass('bz-sync-modal-container')
     this.modalEl.addClass('bz-sync-modal')
     this.render()
     void this.run()
@@ -228,6 +229,7 @@ export class LanPairConfirmModal extends Modal {
   }
 
   override onOpen(): void {
+    this.containerEl.addClass('bz-sync-modal-container')
     this.modalEl.addClass('bz-sync-modal')
     this.render()
     this.timer = window.setInterval(() => {

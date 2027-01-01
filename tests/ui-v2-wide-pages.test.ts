@@ -174,6 +174,11 @@ describe('wide overview dashboard', () => {
     syncBtns[0]!.click()
     expect(host.syncAll).toHaveBeenCalledTimes(1)
 
+    const devCard = root.querySelector('.bz-sync-odevices')
+    expect(devCard?.textContent).toContain('工作室 iMac')
+    expect(devCard?.textContent).not.toContain(uiT('ui2.dthisDevice'))
+    expect(root.querySelector('.bz-sync-ostatus')?.textContent).toContain(uiT('ui2.donlineDevicesSub', { online: 1, total: 2 }))
+
     const peerRow = root.querySelector('.bz-sync-odevices .bz-sync-selrow') as HTMLElement
     expect(peerRow).toBeTruthy()
     peerRow.click()
@@ -230,6 +235,8 @@ describe('wide devices master-detail', () => {
 
     expect(root.querySelector('.bz-sync-dmd')).toBeTruthy()
     expect(root.querySelector('.bz-sync-dmd-left [data-self]')).toBeNull()
+    expect(root.querySelector('.bz-sync-dpagehead')?.textContent).toContain(uiT('ui2.ddevicesSub', { n: 2, online: 1, members: 2 }))
+    expect(root.querySelector('.bz-sync-dpagehead')?.textContent).not.toContain('含本机')
     const rows = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-dmd-left .bz-sync-selrow[data-pid]'))
     expect(rows.length).toBe(2)
     expect(root.querySelectorAll('.bz-sync-dmd-left .bz-sync-selrow').length).toBe(2)

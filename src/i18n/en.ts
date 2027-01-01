@@ -727,7 +727,7 @@ export const en: Record<string, string> = {
   "ui2.dhubRowLabel": "Hub relay",
   "ui2.dlanRowLabel": "LAN direct service",
   "ui2.ddevicesTitle": "Devices & pairing",
-  "ui2.ddevicesSub": "{n} paired devices (incl. this) · {online} online · {members} storage members",
+  "ui2.ddevicesSub": "{n} paired devices · {online} online · {members} storage members",
   "ui2.ddeviceListTitle": "Paired devices ({n})",
   "ui2.dcopyFingerprint": "Copy device ID",
   "ui2.dfingerprintCopied": "Device ID copied",

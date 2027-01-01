@@ -854,6 +854,9 @@ describe('Native Modal subclasses: PairQrModal & LanPair modals', () => {
     const m = new PairQrModal(host)
     const { el, close } = mountNative(m)
     await flush(6)
+    expect(m.containerEl.classList.contains('bz-sync-modal-container')).toBe(true)
+    expect(m.modalEl.classList.contains('bz-sync-modal')).toBe(true)
+    expect(m.modalEl.classList.contains('bz-sync-modal-layer')).toBe(false)
     expect(el.textContent?.length).toBeGreaterThan(5)
     for (const sel of Array.from(el.querySelectorAll<HTMLButtonElement>('button'))) {
       try { sel.dispatchEvent(new Event('change', { bubbles: true })); if (!sel.classList.contains('modal-close-button') && !sel.disabled) sel.click() } catch { /* ignore */ }

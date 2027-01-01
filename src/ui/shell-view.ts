@@ -335,8 +335,8 @@ export class BzSyncShellView extends ItemView {
     const nav = navKeyForRoute(this.route)
     const conflictsCount = this.host.engine.listConflicts().length
     const peersCount = this.host.settings.peers?.length ?? 0
-    const onlineCount = 1 + (this.host.settings.peers ?? []).filter((p) => isPeerOnline(p)).length
-    const totalDevices = peersCount + 1
+    const onlineCount = (this.host.settings.peers ?? []).filter((p) => isPeerOnline(p)).length
+    const totalDevices = peersCount
     const licView = buildLicView(this.host.getLicenseState(), {}, uiT)
     const st = this.sidebarStatusInfo()
 

@@ -728,7 +728,7 @@ export const zh: Record<string, string> = {
   "ui2.dhubRowLabel": "Hub 加密中继",
   "ui2.dlanRowLabel": "局域网直连服务",
   "ui2.ddevicesTitle": "设备与配对",
-  "ui2.ddevicesSub": "已配对 {n} 台设备（含本机）· {online} 台在线 · {members} 个存储空间成员",
+  "ui2.ddevicesSub": "已配对 {n} 台设备 · {online} 台在线 · {members} 个存储空间成员",
   "ui2.ddeviceListTitle": "已配对设备（{n}）",
   "ui2.dcopyFingerprint": "复制设备标识",
   "ui2.dfingerprintCopied": "设备标识已复制",

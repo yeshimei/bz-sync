@@ -354,7 +354,7 @@ export function mountWideRecordsPage(ctx: PageCtx, root: HTMLElement, options: R
     const leftCard = dcard(
       sub === 'versions' ? t('ui2.dverListTitle', { n: versions.length }) : sub === 'trash' ? t('ui2.trashList', { n: trash.length }) : t('ui2.ledgerList', { n: ledger.length }),
       leftItems,
-      { icon: 'list', pad: false },
+      { icon: 'list', cls: 'bz-sync-dlistcard', pad: false },
     )
     root.replaceChildren(
       h('div', {

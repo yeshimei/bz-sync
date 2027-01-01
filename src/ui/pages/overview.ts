@@ -126,7 +126,6 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
     const peers = s.peers ?? []
     const onlinePeers = peers.filter((p) => isPeerOnline(p)).length
-    const onlineDevices = 1 + onlinePeers
 
     const subText =
       kind === 'syncing'
@@ -135,7 +134,7 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
           ? t('ui2.syncPausedSub')
           : kind === 'offline'
             ? t('ui2.offlineHeroSub')
-            : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlineDevices })
+            : t('ui2.syncIdleSub', { time: eng.lastSyncAt ? formatRelative(eng.lastSyncAt, t) : t('ui2.neverSync'), n: onlinePeers })
 
     const pct = prog && prog.total > 0 ? Math.round((prog.done / Math.max(1, prog.total)) * 100) : kind === 'idle' ? 100 : 62
 
@@ -218,7 +217,7 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
     const stats = h('div', {
       cls: 'bz-sync-vstats4',
       children: [
-        { value: String(onlineDevices), label: t('ui2.statOnline') },
+        { value: String(onlinePeers), label: t('ui2.statOnline') },
         { value: String(conflicts), label: t('ui2.statConflicts') },
         { value: String((s.storages?.length ?? 0) + (hub?.configured ? 1 : 0)), label: t('ui2.statRemotes') },
         { value: usage.count.toLocaleString(), label: t('ui2.statVersions') },

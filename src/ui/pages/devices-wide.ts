@@ -90,7 +90,7 @@ export function mountWideDevicesPage(
     ]
     const head = dpageHead(
       t('ui2.ddevicesTitle'),
-      t('ui2.ddevicesSub', { n: peers.length + 1, online: onlineCount + 1, members: members.length }),
+      t('ui2.ddevicesSub', { n: peers.length, online: onlineCount, members: members.length }),
       acts,
     )
 
@@ -142,7 +142,7 @@ export function mountWideDevicesPage(
     if (!listItems.length) {
       listItems.push(vEmptyCompact('smartphone', t('ui2.noDevices'), t('ui2.noDevicesSub')))
     }
-    const deviceListCard = dcard(t('ui2.ddeviceListTitle', { n: peers.length }), listItems, { icon: 'monitor', pad: false })
+    const deviceListCard = dcard(t('ui2.ddeviceListTitle', { n: peers.length }), listItems, { icon: 'monitor', cls: 'bz-sync-dlistcard', pad: false })
 
     const memberItems: HTMLElement[] = members.length
       ? members.slice(0, 8).map((m) => {
@@ -156,7 +156,7 @@ export function mountWideDevicesPage(
           })
         })
       : [h('div', { cls: 'bz-sync-dmember-empty', text: t('ui2.storageMembersNote') })]
-    const membersCard = dcard(t('ui2.storageMembers'), memberItems, { icon: 'hard-drive', pad: false })
+    const membersCard = dcard(t('ui2.storageMembers'), memberItems, { icon: 'hard-drive', cls: 'bz-sync-dmembercard', pad: false })
 
     const left = h('div', { cls: 'bz-sync-dmd-left', children: [pairCard, deviceListCard, membersCard] })
 
@@ -333,7 +333,7 @@ export function mountWideDevicesPage(
             ],
           }))
         : [vEmptyCompact('clock', t('ui2.emptyLedgerTitle'), t('ui2.emptyLedgerSub'))],
-      { icon: 'history', pad: false }),
+      { icon: 'history', cls: 'bz-sync-dlogcard' }),
     )
 
     const right = h('div', { cls: 'bz-sync-dmd-right', children: rightChildren })

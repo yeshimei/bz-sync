@@ -20,6 +20,7 @@ export class PairQrModal extends Modal {
   }
 
   override onOpen(): void {
+    this.containerEl.addClass('bz-sync-modal-container')
     this.modalEl.addClass('bz-sync-modal')
     this.modalEl.addClass('bz-sync-qr-modal')
     this.render()
@@ -35,7 +36,6 @@ export class PairQrModal extends Modal {
     el.empty()
     if (!this.host.server) {
       // 手机端没有本地同步 server，出不了自己的二维码；改为引导连接电脑（应用内扫码 / 粘贴二维码链接）
-      this.modalEl.addClass('bz-sync-modal-layer')
       el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
       el.createDiv({ text: t('pair.qrClientHint'), cls: 'bz-sync-muted bz-sync-note' })
       const scanRow = el.createDiv('bz-sync-qrscan-actions')

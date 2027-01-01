@@ -906,7 +906,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         cls: 'bz-sync-dcard bz-sync-dsecnote-card',
         children: [
           h('div', {
-            cls: 'bz-sync-dcard-b bz-sync-dsecnote',
+            cls: 'bz-sync-dcard-b bz-sync-dcard-pad bz-sync-dsecnote',
             children: [iconEl('shield-check'), h('div', { text: t('ui2.dlicSecNote') })],
           }),
         ],

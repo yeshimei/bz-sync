@@ -25,6 +25,7 @@ export class P2PModal extends Modal {
   }
 
   override onOpen(): void {
+    this.containerEl.addClass('bz-sync-modal-container')
     this.modalEl.addClass('bz-sync-modal')
     this.modalEl.addClass('bz-sync-p2p-modal')
     this.render()

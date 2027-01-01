@@ -10,6 +10,7 @@
 /* ── 结构 token（与主题无关） ─────────────────────────────────────────── */
 .bz-sync-shell,
 .bz-sync-modal-layer,
+.bz-sync-modal-container,
 .bz-sync-entry,
 .bz-sync-toast {
   --bz-sync-space-xs: 4px;
@@ -68,6 +69,7 @@
 /* ── 浅色 ──────────────────────────────────────────────────────────── */
 .theme-light .bz-sync-shell,
 .theme-light .bz-sync-modal-layer,
+.theme-light .bz-sync-modal-container,
 .theme-light .bz-sync-entry,
 .theme-light .bz-sync-toast {
   --bz-sync-surface-0: #f2f3f5;
@@ -105,6 +107,7 @@
 /* ── 深色 ──────────────────────────────────────────────────────────── */
 .theme-dark .bz-sync-shell,
 .theme-dark .bz-sync-modal-layer,
+.theme-dark .bz-sync-modal-container,
 .theme-dark .bz-sync-entry,
 .theme-dark .bz-sync-toast {
   --bz-sync-surface-0: #101014;
@@ -1622,11 +1625,11 @@
  * Obsidian 自带 button:not(.clickable-icon)（权重 0,1,1）会给所有按钮刷上
  * var(--interactive-normal) 底色、var(--text-color) 字色与 --input-shadow 内阴影，
  * input/textarea 也有一套同类默认样式；单类选择器 (0,1,0) 压不过它们。
- * 这里统一用 :is(.bz-sync-shell, .bz-sync-modal-layer) 把权重抬到 (0,2,0)，
+ * 这里统一用 :is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) 把权重抬到 (0,2,0)，
  * 既不改宿主全局，也让真实库里的按钮 / 输入与原型一致。
  * ========================================================================== */
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) :is(
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) :is(
     .bz-sync-nav-tab,
     .bz-sync-tabbar-item,
     .bz-sync-icon-btn,
@@ -1637,65 +1640,70 @@
   box-shadow: none;
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-nav-tab {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-nav-tab {
   color: var(--bz-sync-text-2);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-nav-tab:hover {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-nav-tab:hover {
   background-color: var(--bz-sync-surface-hover);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-nav-tab.is-on {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-nav-tab.is-on {
   color: var(--bz-sync-text-1);
   background-color: var(--bz-sync-surface-hover);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-tabbar-item {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-tabbar-item {
   color: var(--bz-sync-text-3);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-tabbar-item.is-on {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-tabbar-item.is-on {
   color: var(--bz-sync-accent);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-icon-btn {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-icon-btn {
   color: var(--bz-sync-text-2);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-icon-btn:hover {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-icon-btn:hover {
   background-color: var(--bz-sync-surface-hover);
   color: var(--bz-sync-text-1);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn {
   border: 1px solid transparent;
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn-primary {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn-primary {
   background-color: var(--bz-sync-accent);
   color: var(--bz-sync-on-accent);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn-ink {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn-ink {
   background-color: var(--bz-sync-surface-2);
   border-color: var(--bz-sync-border-strong);
   color: var(--bz-sync-text-1);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn-plain {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn-plain {
+  background-color: var(--bz-sync-accent-soft);
+  border-color: var(--bz-sync-accent-line);
   color: var(--bz-sync-accent);
+  font-weight: var(--bz-sync-weight-semibold);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn-danger {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn-danger {
   background-color: var(--bz-sync-danger-soft);
   color: var(--bz-sync-danger);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-btn-ghost {
-  color: var(--bz-sync-text-2);
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-btn-ghost {
+  background-color: var(--bz-sync-surface);
+  border-color: var(--bz-sync-line-2);
+  color: var(--bz-sync-text-1);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-input {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-input {
   background-color: var(--bz-sync-surface-2);
   color: var(--bz-sync-text-1);
   border: 1px solid var(--bz-sync-border-strong);
@@ -1703,39 +1711,39 @@
   box-shadow: none;
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-input:focus {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-input:focus {
   border-color: var(--bz-sync-accent);
   box-shadow: 0 0 0 2px var(--bz-sync-accent-soft);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-input.bz-sync-input-is-error {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-input.bz-sync-input-is-error {
   border-color: var(--bz-sync-danger);
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-switch {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-switch {
   background-color: var(--bz-sync-track);
   box-shadow: none;
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-switch.is-on {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-switch.is-on {
   background-color: var(--bz-sync-accent);
 }
 
 /* 分段 Tabs 的按钮同样被 Obsidian 默认按钮底色 / 内阴影盖住，按双类权重复位 */
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-tab {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-tab {
   background-color: transparent;
   color: var(--bz-sync-text-2);
   box-shadow: none;
 }
 
-:is(.bz-sync-shell, .bz-sync-modal-layer) .bz-sync-tab.is-on {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) .bz-sync-tab.is-on {
   background-color: var(--bz-sync-surface-2);
   color: var(--bz-sync-text-1);
   box-shadow: var(--bz-sync-shadow-sm);
 }
 
 /* 焦点环：宿主 button:focus-visible 的 box-shadow 同样按双类权重复位 */
-:is(.bz-sync-shell, .bz-sync-modal-layer) button:focus-visible {
+:is(.bz-sync-shell, .bz-sync-modal-layer, .bz-sync-modal-container) button:focus-visible {
   box-shadow: none;
 }
 
@@ -2498,6 +2506,7 @@
 /* ── v2 token：色值仅定义在 --bz-sync-* 变量内 ─────────────────────── */
 .theme-light .bz-sync-shell,
 .theme-light .bz-sync-modal-layer,
+.theme-light .bz-sync-modal-container,
 .theme-light .bz-sync-entry,
 .theme-light .bz-sync-toast {
   --bz-sync-bg: #f5f5f7;
@@ -2536,6 +2545,7 @@
 
 .theme-dark .bz-sync-shell,
 .theme-dark .bz-sync-modal-layer,
+.theme-dark .bz-sync-modal-container,
 .theme-dark .bz-sync-entry,
 .theme-dark .bz-sync-toast {
   --bz-sync-bg: #141419;
@@ -2590,7 +2600,8 @@
 }
 
 .bz-sync-shell button,
-.bz-sync-modal-layer button {
+.bz-sync-modal-layer button,
+.bz-sync-modal-container button {
   appearance: none;
   font-family: inherit;
   box-shadow: none;
@@ -2598,7 +2609,8 @@
 }
 
 .bz-sync-shell button:focus-visible,
-.bz-sync-modal-layer button:focus-visible {
+.bz-sync-modal-layer button:focus-visible,
+.bz-sync-modal-container button:focus-visible {
   box-shadow: 0 0 0 2px var(--bz-sync-accent-soft);
 }
 
@@ -3189,16 +3201,17 @@
 
 .bz-sync-shell button.bz-sync-vbtn-ghost,
 .bz-sync-modal-layer button.bz-sync-vbtn-ghost {
-  background-color: transparent;
-  border-color: transparent;
-  color: var(--bz-sync-text-2);
+  background-color: var(--bz-sync-surface);
+  border-color: var(--bz-sync-line-2);
+  color: var(--bz-sync-text-1);
 }
 
 .bz-sync-shell button.bz-sync-vbtn-plain,
 .bz-sync-modal-layer button.bz-sync-vbtn-plain {
-  background-color: transparent;
-  border-color: transparent;
+  background-color: var(--bz-sync-accent-soft);
+  border-color: var(--bz-sync-accent-line);
   color: var(--bz-sync-accent);
+  font-weight: 600;
 }
 
 .bz-sync-shell button.bz-sync-vbtn-danger,
@@ -3284,9 +3297,10 @@
 }
 
 .bz-sync-modal-layer button.bz-sync-btn-plain {
-  background-color: transparent;
-  border-color: transparent;
+  background-color: var(--bz-sync-accent-soft);
+  border-color: var(--bz-sync-accent-line);
   color: var(--bz-sync-accent);
+  font-weight: 600;
 }
 
 .bz-sync-modal-layer button.bz-sync-btn-danger {
@@ -3296,9 +3310,9 @@
 }
 
 .bz-sync-modal-layer button.bz-sync-btn-ghost {
-  background-color: transparent;
-  border-color: transparent;
-  color: var(--bz-sync-text-2);
+  background-color: var(--bz-sync-surface);
+  border-color: var(--bz-sync-line-2);
+  color: var(--bz-sync-text-1);
 }
 
 .bz-sync-sheet-foot button.bz-sync-btn-ghost,
@@ -5257,7 +5271,9 @@ body.is-mobile .bz-sync-vbtnrow .bz-sync-vbtn-sm { flex: 1 1 auto; }
 .bz-sync-qbar { display: flex; gap: 3px; height: 6px; border-radius: 4px; overflow: hidden; background: var(--bz-sync-sunken); }
 .bz-sync-qseg { flex: 1 1 0; background: transparent; border-radius: 2px; }
 .bz-sync-qseg.is-on { background: var(--bz-sync-accent); }
-.bz-sync-dsecnote { display: flex; align-items: flex-start; gap: 10px; font-size: 12px; color: var(--bz-sync-text-2); line-height: 1.6; }
+.bz-sync-dsecnote { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; font-size: 12px; color: var(--bz-sync-text-2); line-height: 1.6; }
+.bz-sync-dsecnote > .bz-sync-icon { flex: 0 0 auto; margin-top: 2px; width: 16px; height: 16px; color: var(--bz-sync-ok); }
+.bz-sync-dsecnote > .bz-sync-icon svg { width: 16px; height: 16px; }
 
 .bz-sync-dsetov-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .bz-sync-setov-card {
@@ -5972,7 +5988,8 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
 }
 
 /* ── 合并补齐：SheetModal 三件套弹窗层 --bzs-* 令牌（仅作用 .bz-sync-modal-layer，不污染 UI v2 壳） ── */
-.theme-light .bz-sync-modal-layer {
+.theme-light .bz-sync-modal-layer,
+.theme-light .bz-sync-modal-container {
   --bzs-space-xs: 4px;
   --bzs-space-sm: 8px;
   --bzs-space-md: 12px;
@@ -6048,7 +6065,8 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
   --bzs-island-border: rgba(255, 255, 255, 0.1);
 }
 
-.theme-dark .bz-sync-modal-layer {
+.theme-dark .bz-sync-modal-layer,
+.theme-dark .bz-sync-modal-container {
   --bzs-space-xs: 4px;
   --bzs-space-sm: 8px;
   --bzs-space-md: 12px;
@@ -6122,4 +6140,63 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
   --bzs-island-text: #e8e8ec;
   --bzs-island-sub: #9a9aa5;
   --bzs-island-border: rgba(255, 255, 255, 0.1);
+}
+
+/* ── UI 真机修正：主从列表内边距、成员/日志/说明卡、旧式弹窗按钮与层级 ── */
+.bz-sync-dlistcard > .bz-sync-dcard-b { padding: 8px; gap: 2px; }
+.bz-sync-dlistcard > .bz-sync-dcard-b > .bz-sync-vempty { padding: 10px 6px; }
+.bz-sync-dmembercard > .bz-sync-dcard-b { gap: 0; padding: 14px 16px; }
+.bz-sync-dlogcard > .bz-sync-dcard-b { gap: 2px; padding: 12px 16px; }
+
+.bz-sync-modal-container.modal-container { z-index: 1000; }
+.bz-sync-modal-container .bz-sync-modal { font-family: var(--font-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif); }
+.bz-sync-modal-container .bz-sync-modal .modal-content { padding: 0 20px 18px; max-height: min(78dvh, 760px); overflow-y: auto; box-sizing: border-box; }
+.bz-sync-modal-container .bz-sync-modal .bz-sync-title { margin: 0 0 8px; font-size: 16px; font-weight: 600; color: var(--bz-sync-text-1); }
+.bz-sync-modal-container .bz-sync-modal .bz-sync-footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.bz-sync-modal-container .bz-sync-modal .bz-sync-qr-card { margin-top: 12px; border: 1px solid var(--bz-sync-line); border-radius: 12px; background: var(--bz-sync-surface); }
+.bz-sync-modal-container .bz-sync-modal .bz-sync-pair-code { border: 1px solid var(--bz-sync-line); border-radius: 10px; background: var(--bz-sync-sunken); }
+
+.bz-sync-modal-container button.bz-sync-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  height: auto;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--bz-sync-line-2);
+  background-color: var(--bz-sync-surface);
+  color: var(--bz-sync-text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  box-sizing: border-box;
+}
+.bz-sync-modal-container button.bz-sync-btn-primary {
+  background-color: var(--bz-sync-accent-soft);
+  border-color: var(--bz-sync-accent-line);
+  color: var(--bz-sync-accent);
+  font-weight: 600;
+}
+.bz-sync-modal-container button.bz-sync-btn-ink {
+  background-color: var(--bz-sync-surface);
+  border-color: var(--bz-sync-line-2);
+  color: var(--bz-sync-text-1);
+}
+.bz-sync-modal-container button.bz-sync-btn-plain {
+  background-color: var(--bz-sync-accent-soft);
+  border-color: var(--bz-sync-accent-line);
+  color: var(--bz-sync-accent);
+  font-weight: 600;
+}
+.bz-sync-modal-container button.bz-sync-btn-danger {
+  background-color: var(--bz-sync-danger-soft);
+  border-color: var(--bz-sync-danger-line);
+  color: var(--bz-sync-danger);
+}
+.bz-sync-modal-container button.bz-sync-btn-ghost {
+  background-color: var(--bz-sync-surface);
+  border-color: var(--bz-sync-line-2);
+  color: var(--bz-sync-text-1);
 }
