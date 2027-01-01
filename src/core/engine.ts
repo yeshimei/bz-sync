@@ -118,8 +118,10 @@ interface LoserEnvelope {
   at: number
 }
 
-/** 已解决冲突在存储里保留的宽限期；超过后自动清理（台账已留存审计引用） */
-const RESOLVED_CONFLICT_GRACE_MS = 30 * 60 * 1000
+/** 已解决冲突的保留期：本地完整保留两份版本与处理记录，30 天内可查看 / 撤回；超期自动清理 */
+export const RESOLVED_CONFLICT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+/** 已解决冲突最多保留的条数（按 resolvedAt 保留最新，超出的淘汰最旧） */
+export const RESOLVED_CONFLICT_KEEP_MAX = 100
 /** 墓碑裁剪单批处理量（有界批量，避免一次全量 O(n²)） */
 const TOMBSTONE_PRUNE_BATCH = 500
 
@@ -310,9 +312,20 @@ export class SyncEngine {
     this.startInterval()
   }
 
-  /** 自动清理超宽限期的已解决冲突；open 与新产生冲突一律不动。返回本次清理条数。 */
-  async pruneResolvedConflicts(maxAgeMs: number = RESOLVED_CONFLICT_GRACE_MS): Promise<number> {
-    return this.conflicts.pruneResolved(maxAgeMs, this.clock.now())
+  /** 自动清理超保留期 / 超保留条数的已解决冲突；open 与新产生冲突一律不动。返回本次清理条数。 */
+  async pruneResolvedConflicts(
+    maxAgeMs: number = RESOLVED_CONFLICT_RETENTION_MS,
+    maxCount: number = RESOLVED_CONFLICT_KEEP_MAX,
+  ): Promise<number> {
+    return this.conflicts.pruneResolved(maxAgeMs, this.clock.now(), maxCount)
+  }
+
+  /** 已处理的冲突（保留期内，可按 resolvedAt 撤回 / 查看）；按 resolvedAt 倒序，最新在前。 */
+  listResolvedConflicts(): ConflictRecord[] {
+    return this.conflicts
+      .list()
+      .filter((item) => item.status === 'resolved')
+      .sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt))
   }
 
   /** 有界批量裁剪墓碑：单趟匹配存活记录摘掉复活墓碑，保留裁剪结果与审计计数；失败不丢数据。 */
@@ -3318,6 +3331,7 @@ export class SyncEngine {
     id: string,
     choice: 'local' | 'remote' | 'merge',
     merged?: Uint8Array,
+    blockChoices?: Array<'local' | 'remote'>,
   ): Promise<void> {
     return this.runLocalWrite(async () => {
     const item = this.conflicts.find(id)
@@ -3349,7 +3363,7 @@ export class SyncEngine {
       setLocalFile(this.deps.state, item.path, null)
     }
     this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path, resolved: true })
-    await this.conflicts.markResolved(id, choice)
+    await this.conflicts.markResolved(id, choice, blockChoices ? { choices: blockChoices } : {})
     await this.pruneResolvedConflicts()
     await this.deps.saveState()
     await this.ledger.append({
@@ -3370,6 +3384,7 @@ export class SyncEngine {
     id: string,
     choices: Record<string, 'local' | 'remote'>,
     side?: 'local' | 'remote',
+    blockChoices?: Array<'local' | 'remote'>,
   ): Promise<void> {
     return this.runLocalWrite(async () => {
     const item = this.conflicts.find(id)
@@ -3419,7 +3434,7 @@ export class SyncEngine {
         id: item.recordId,
         resolved: true,
       })
-      await this.conflicts.markResolved(id, keep)
+      await this.conflicts.markResolved(id, keep, { choices: blockChoices ?? [keep] })
       await this.pruneResolvedConflicts()
       await this.deps.saveState()
       if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
@@ -3450,7 +3465,7 @@ export class SyncEngine {
       id: item.recordId,
       resolved: true,
     })
-    await this.conflicts.markResolved(id, 'custom')
+    await this.conflicts.markResolved(id, 'custom', blockChoices ? { choices: blockChoices } : {})
     await this.pruneResolvedConflicts()
     await this.deps.saveState()
     if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
@@ -3462,6 +3477,113 @@ export class SyncEngine {
     }
     this.deps.onStatus()
     if (!this.batchResolving) void this.syncPeer(item.peerId, false)
+    })
+  }
+
+  /**
+   * 撤回一次已处理的冲突：
+   * 1. 本机内容恢复为处理前的「本地版本」（conflicts/<id>/local 原文；当前内容先进撤回栈）；
+   * 2. 冲突条目从 resolved 改回 open（原三份内容保留，逐块选择清空），重新出现在待处理里；
+   * 3. 撤掉 pendingPush 里这条路径的 resolved 标记；
+   * 4. 不立即触发同步（等用户在新一轮里重新决定）。
+   */
+  async revertResolvedConflict(id: string): Promise<boolean> {
+    return this.runLocalWrite(async () => {
+    const item = this.conflicts.find(id)
+    if (!item || item.status !== 'resolved') return false
+    const now = this.clock.now()
+    const localBytes = await this.conflicts.content(id, 'local')
+    // 处理前的本地版本没留下来（被清理）却还记着本地 hash：不能把当前内容误当「本地已删除」删掉
+    if (!localBytes && item.localHash) throw new Error('conflict-content-missing')
+    if (item.kind === 'file') {
+      const currentBytes = await this.readIfExists(item.path)
+      const before = currentBytes ?? new Uint8Array()
+      if (localBytes) {
+        await this.undo.push({
+          path: item.path,
+          label: 'revert',
+          before,
+          after: localBytes,
+          beforeExisted: currentBytes !== undefined,
+        })
+        await atomicWriteFile(this.deps.port, item.path, localBytes)
+        setLocalFile(this.deps.state, item.path, { hash: sha256(localBytes), size: localBytes.length, mtime: Date.now() })
+      } else {
+        await this.undo.push({ path: item.path, label: 'revert', before, beforeExisted: currentBytes !== undefined })
+        if (currentBytes !== undefined) {
+          await this.trashFile(
+            item.path,
+            { ...(item.peerId ? { peerId: item.peerId } : {}), ...(item.peerName ? { peerName: item.peerName } : {}) },
+            this.newVersionBatch('resolve'),
+          )
+        }
+        setLocalFile(this.deps.state, item.path, null)
+      }
+      this.deps.state.pendingPush = this.deps.state.pendingPush.filter(
+        (entry) => !(entry.resolved && entry.kind === 'file' && entry.path === item.path),
+      )
+      await this.conflicts.reopen(id, now)
+      await this.deps.saveState()
+      await this.ledger.append({
+        at: now,
+        peerId: item.peerId,
+        peerName: item.peerName,
+        action: 'resolve',
+        path: item.path,
+        result: 'info',
+        detail: 'revert',
+      })
+      this.deps.onStatus()
+      return true
+    }
+
+    if (!item.recordId) return false
+    const set = this.dataSets.get(item.path) ?? (await this.discoverDataSet(item.path))
+    if (!set) return false
+    let record: JsonRecord | undefined
+    if (localBytes) {
+      try {
+        record = JSON.parse(utf8Decode(localBytes)) as JsonRecord
+      } catch {
+        record = undefined
+      }
+    }
+    if (record) {
+      set.records.set(item.recordId, record)
+      if (!set.order.includes(item.recordId)) set.order.push(item.recordId)
+    } else {
+      set.records.delete(item.recordId)
+      set.order = set.order.filter((rid) => rid !== item.recordId)
+    }
+    const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
+    if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+    const hash = record ? hashRecord(record) : null
+    setLocalRecord(this.deps.state, item.path, item.recordId, hash)
+    if (record && hash) await this.blobs.putText(hash, canonical(record))
+    this.deps.state.pendingPush = this.deps.state.pendingPush.filter(
+      (entry) =>
+        !(entry.resolved && entry.kind === 'record' && entry.path === item.path && entry.id === item.recordId),
+    )
+    await this.conflicts.reopen(id, now)
+    await this.deps.saveState()
+    if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
+      try {
+        await this.deps.reloadPlugin(set.reloadPlugin)
+      } catch {
+        /* 插件可能没装 */
+      }
+    }
+    await this.ledger.append({
+      at: now,
+      peerId: item.peerId,
+      peerName: item.peerName,
+      action: 'resolve',
+      path: `${item.path}#${item.recordId}`,
+      result: 'info',
+      detail: 'revert',
+    })
+    this.deps.onStatus()
+    return true
     })
   }
 

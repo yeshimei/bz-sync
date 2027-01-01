@@ -14,6 +14,9 @@ import { mountRecordsPage } from '../src/ui/pages/records'
 import { renderMarkdownSafe } from '../src/ui/desktop-kit'
 import { StorageEditModal } from '../src/ui/modals/storage'
 import { ConflictResolveModal } from '../src/ui/modals/conflict-resolve'
+import { ApplyConfirmModal } from '../src/ui/conflict-workbench'
+import { ConflictRecordModal } from '../src/ui/modals/conflict-record'
+import { ConflictDriftError } from '../src/core/engine'
 
 const uiT: TFn = (key, vars) => {
   let s = (zh as Record<string, string>)[key] ?? key
@@ -115,7 +118,7 @@ function makeHost(): SyncHost {
     restoreVersion: vi.fn(async () => undefined), restoreVersions: vi.fn(async () => []),
     hubStatus: () => ({ configured: true, hubUrl: 'https://hub.example.com', vaultId: 'v1', deviceId: 'd1', autoSync: true, syncing: false, lastSyncAt: NOW - 60000 }),
     openHubModal: vi.fn(), updateState: () => ({ checkedAt: NOW, latest: '9.9.9', notified: '', hasUpdate: true }), dismissUpdate: vi.fn(),
-    openLink: vi.fn(), toast: vi.fn(), openCenter: vi.fn(), openConflicts: vi.fn(), openSettings: vi.fn(), openVersions: vi.fn(),
+    openLink: vi.fn(), toast: vi.fn(), notify: vi.fn(), openCenter: vi.fn(), openConflicts: vi.fn(), openSettings: vi.fn(), openVersions: vi.fn(),
     go: vi.fn(), subscribePeersChanged: () => () => undefined,
   } as unknown as SyncHost
   return host
@@ -302,96 +305,270 @@ describe('wide devices master-detail', () => {
   })
 })
 
-describe('wide conflicts master-detail', () => {
-  it('renders left list + rules and right inline diff with 3 switchable views, block merge and wide modal entry', async () => {
+describe('conflict blocks workbench', () => {
+  const confirmApply = (): void => {
+    vi.spyOn(ApplyConfirmModal.prototype, 'open').mockImplementation(function (this: unknown) {
+      ;(this as { opts: { onConfirm: () => void } }).opts.onConfirm()
+    })
+  }
+
+  it('splits file and record conflicts into independent blocks, pick/cancel/select-all, and applies with per-block choices', async () => {
     const host = makeHost()
     const root = document.createElement('div')
-    const handle = mountConflictsPage(makeCtx(host), root, { selectedPath: '知识库/双端笔记.md' })
+    const handle = mountConflictsPage(makeCtx(host), root)
     await flush()
 
-    expect(root.querySelector('.bz-sync-dmd')).toBeTruthy()
-    const items = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-dmd-left .bz-sync-selrow[data-cid]'))
-    expect(items.length).toBe(2)
-    expect(items[0]!.classList.contains('bz-sync-dsel')).toBe(true)
-    expect(root.querySelector('.bz-sync-drules')).toBeTruthy()
+    const groups = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-cb-group'))
+    expect(groups.length).toBe(2)
+    expect(groups[0]!.getAttribute('data-cid')).toBe('c1')
+    expect(groups[1]!.getAttribute('data-cid')).toBe('c2')
 
-    // 并排对照默认
-    expect(root.querySelector('.bz-sync-dmd-right')?.getAttribute('data-mode')).toBe('side')
-    expect(root.querySelectorAll('.bz-sync-diff-cols .bz-sync-difcol').length).toBe(2)
-    expect(root.querySelector('.bz-sync-diff-cols')?.textContent).toContain('本地新增段落：明早十点开会')
-    expect(root.querySelector('.bz-sync-diff-cols')?.textContent).toContain('远端新增段落：晚上整理清单')
-    // 底栏拆成「信息区 + 按钮组」：窄卡可整体改为 2×2 等宽按钮，不再零散折行
-    const acts = root.querySelector('.bz-sync-dinline-acts')
-    expect(acts?.querySelector('.bz-sync-dinline-meta')).toBeTruthy()
-    expect(acts?.querySelectorAll('.bz-sync-dinline-btns .bz-sync-vbtn').length).toBe(4)
+    // 文件 c1：merge3 拆块（2 个冲突块），两栏原文直出
+    const c1Blocks = Array.from(groups[0]!.querySelectorAll<HTMLElement>('.bz-sync-cb-block'))
+    expect(c1Blocks.length).toBe(2)
+    const firstOpts = Array.from(c1Blocks[0]!.querySelectorAll<HTMLElement>('.bz-sync-cb-opt'))
+    expect(firstOpts.length).toBe(2)
+    expect(firstOpts[0]!.textContent).toContain('本地新增段落：明早十点开会')
+    expect(firstOpts[1]!.textContent).toContain('远端新增段落：晚上整理清单')
+    // 自动合并的相同行折叠，点开可见原文
+    const gap = groups[0]!.querySelector<HTMLButtonElement>('.bz-sync-cb-gap')
+    expect(gap).toBeTruthy()
+    gap!.click()
+    expect(root.querySelector('.bz-sync-cb-gaptext')?.textContent).toContain('# 双端笔记')
 
-    // 切合并预览
-    ;(root.querySelector('.bz-sync-dseg-btn[data-val="merge"]') as HTMLButtonElement).click()
-    await flush()
-    expect(root.querySelector('.bz-sync-dmd-right')?.getAttribute('data-mode')).toBe('merge')
+    // 记录 c2：按字段拆块（amount 一块），值为直出文本
+    const c2Blocks = Array.from(groups[1]!.querySelectorAll<HTMLElement>('.bz-sync-cb-block'))
+    expect(c2Blocks.length).toBe(1)
+    expect(c2Blocks[0]!.textContent).toContain('amount')
+    expect(c2Blocks[0]!.querySelector('.bz-sync-cb-opt[data-side="local"]')?.textContent).toContain('20')
+    expect(c2Blocks[0]!.querySelector('.bz-sync-cb-opt[data-side="remote"]')?.textContent).toContain('25')
 
-    // 切上下对照
-    ;(root.querySelector('.bz-sync-dseg-btn[data-val="stack"]') as HTMLButtonElement).click()
-    await flush()
-    expect(root.querySelector('.bz-sync-dmd-right')?.getAttribute('data-mode')).toBe('stack')
+    // 点本地 → 选中；点远端 → 换边；再点远端 → 取消回未决
+    const clickOpt = (blockEl: HTMLElement, side: 'local' | 'remote'): void => {
+      ;(blockEl.querySelector(`.bz-sync-cb-opt[data-side="${side}"]`) as HTMLButtonElement).click()
+    }
+    clickOpt(c1Blocks[0]!, 'local')
+    expect(root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelectorAll('.bz-sync-cb-block')[0]!.getAttribute('data-pick')).toBe('local')
+    expect(root.querySelector('.bz-sync-cb-bstate.is-ok')?.textContent).toBe(uiT('cb.pickedLocal'))
 
-    // 切回并排并应用合并（直接调 engine.resolveFileConflict('merge', bytes)）
-    ;(root.querySelector('.bz-sync-dseg-btn[data-val="side"]') as HTMLButtonElement).click()
+    let blockNow = root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelectorAll<HTMLElement>('.bz-sync-cb-block')[0]!
+    clickOpt(blockNow, 'remote')
+    blockNow = root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelectorAll<HTMLElement>('.bz-sync-cb-block')[0]!
+    expect(blockNow.getAttribute('data-pick')).toBe('remote')
+    clickOpt(blockNow, 'remote')
+    expect(root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelectorAll('.bz-sync-cb-block')[0]!.getAttribute('data-pick')).toBe('none')
+    // 吸底条：还差 3 块
+    expect(root.querySelector('[data-act="apply"]')?.hasAttribute('disabled')).toBe(true)
+    expect(root.querySelector('.bz-sync-cb-barhint')?.textContent).toContain('3')
+
+    // 组级全选：c1 全部远端
+    ;(root.querySelector('[data-act="group-remote"][data-cid="c1"]') as HTMLButtonElement).click()
+    expect(host.engine.resolveRecordConflict).not.toHaveBeenCalled()
+    const c1After = Array.from(root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelectorAll('.bz-sync-cb-block'))
+    expect(c1After.every((b) => b.getAttribute('data-pick') === 'remote')).toBe(true)
+    expect(root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelector('.bz-sync-cb-ready')).toBeTruthy()
+    expect(root.querySelector('.bz-sync-cb-barhint')?.textContent).toContain('1')
+    // 只应用就绪的项：c2 未决时主按钮只含 c1
+    expect(root.querySelector('[data-act="apply"]')?.textContent).toContain('应用 1 项（2 块）')
+
+    // 全局重置 → 全未决；全局全部本地 → 全选本地
+    ;(root.querySelector('[data-act="reset"]') as HTMLButtonElement).click()
+    expect(root.querySelectorAll('.bz-sync-cb-block').length).toBe(3)
+    expect(root.querySelector('[data-act="apply"]')?.hasAttribute('disabled')).toBe(true)
+    clickBtnByText(root.querySelector('.bz-sync-cb-toolbar')!, uiT('cb.allLocal'))
+    expect(Array.from(root.querySelectorAll('.bz-sync-cb-block')).every((b) => b.getAttribute('data-pick') === 'local')).toBe(true)
+    expect(root.querySelector('[data-act="apply"]')?.textContent).toContain('应用 2 项（3 块）')
+
+    // 应用：先弹确认（逐项列结果摘要），确认后按块应用
+    confirmApply()
+    ;(root.querySelector('[data-act="apply"]') as HTMLButtonElement).click()
     await flush()
-    clickBtnByText(root, uiT('ui2.dapplyMerge'))
-    await flush()
-    const mergeCalls = (host.engine.resolveFileConflict as unknown as ReturnType<typeof vi.fn>).mock.calls
-    const mergeCall = mergeCalls.find((c) => c[1] === 'merge')
+
+    const fileCalls = (host.engine.resolveFileConflict as unknown as ReturnType<typeof vi.fn>).mock.calls
+    const mergeCall = fileCalls.find((c) => c[1] === 'merge')
     expect(mergeCall).toBeTruthy()
     expect(mergeCall![0]).toBe('c1')
-    expect(ArrayBuffer.isView(mergeCall![2]) && (mergeCall![2] as Uint8Array).byteLength > 0).toBe(true)
+    expect((mergeCall![2] as Uint8Array).byteLength).toBeGreaterThan(0)
+    expect(mergeCall![3]).toEqual(['local', 'local'])
+    const recCalls = (host.engine.resolveRecordConflict as unknown as ReturnType<typeof vi.fn>).mock.calls
+    expect(recCalls.length).toBe(1)
+    expect(recCalls[0]![0]).toBe('c2')
+    expect(recCalls[0]![1]).toEqual({ amount: 'local' })
+    expect(recCalls[0]![3]).toEqual(['local'])
 
-    // 保留本地 → 二次确认 → resolveFileConflict('local')
-    vi.spyOn(ConfirmDangerModal.prototype, 'open').mockImplementation(function (this: unknown) {
-      ;(this as { confirmOptions: { onConfirm: () => void } }).confirmOptions.onConfirm()
-    })
-    clickBtnByText(root, uiT('ui2.dkeepLocal'))
-    await flush()
-    expect(host.engine.resolveFileConflict).toHaveBeenCalledWith('c1', 'local')
-
-    // 宽弹窗入口
-    const modalSpy = vi.spyOn(ConflictResolveModal.prototype, 'open').mockImplementation(() => undefined as never)
-    clickBtnByText(root, uiT('ui2.dopenWideModal'))
-    expect(modalSpy).toHaveBeenCalled()
+    // 应用后 toast：已应用 2 项 · 3 块 + 带撤回按钮
+    expect(root.querySelector('.bz-sync-cb-toast')?.textContent).toContain('已应用 2 项 · 3 块')
+    const undoBtn = root.querySelector<HTMLButtonElement>('.bz-sync-cb-toast-undo[data-act="toast-undo"]')
+    expect(undoBtn).toBeTruthy()
+    // 两项都应用后列表清空，剩空态 + 带撤回的 toast
+    expect(root.querySelector('.bz-sync-cb-group')).toBeNull()
+    expect(root.textContent).toContain(uiT('ui2.noConflictsTitle'))
 
     handle.destroy()
   })
 
-  it('handles record conflict field radios and resolveRecordConflict + selectedPath routing', async () => {
+  it('keyboard: L/R pick and jump to next undecided block, arrows move cursor, Enter opens apply confirm only when ready', async () => {
     const host = makeHost()
     const root = document.createElement('div')
-    const handle = mountConflictsPage(makeCtx(host), root, { selectedPath: 'bz-data/bills.json' })
+    const handle = mountConflictsPage(makeCtx(host), root)
     await flush()
-    expect(root.querySelector('.bz-sync-selrow[data-cid="c2"]')?.classList.contains('bz-sync-dsel')).toBe(true)
-    const radios = root.querySelectorAll<HTMLInputElement>('input[type="radio"]')
-    expect(radios.length).toBeGreaterThanOrEqual(2)
-    radios[1]!.click()
-    clickBtnByText(root, uiT('ui2.dapplyMerge'))
+
+    const press = (key: string): void => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    }
+    const openSpy = vi.spyOn(ApplyConfirmModal.prototype, 'open').mockImplementation(() => undefined as never)
+
+    // 没有光标时 L 从第一块开始选本地并跳到下一个未决块
+    press('l')
+    let blocks = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-cb-block'))
+    expect(blocks[0]!.getAttribute('data-pick')).toBe('local')
+    expect(blocks[1]!.classList.contains('is-cursor')).toBe(true)
+    // 还有冲突项没选完：Enter 不开确认
+    press('Enter')
+    expect(openSpy).not.toHaveBeenCalled()
+
+    // R 选远端并跳到下一个未决块（第二条冲突的第一块）
+    press('r')
+    blocks = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-cb-block'))
+    expect(blocks[1]!.getAttribute('data-pick')).toBe('remote')
+    expect(blocks[2]!.classList.contains('is-cursor')).toBe(true)
+
+    // J / K 移动光标（同步重新渲染）
+    press('j')
+    expect(root.querySelectorAll<HTMLElement>('.bz-sync-cb-block')[2]!.classList.contains('is-cursor')).toBe(true)
+    press('k')
+    expect(root.querySelectorAll<HTMLElement>('.bz-sync-cb-block')[1]!.classList.contains('is-cursor')).toBe(true)
+    press('j')
+
+    // 第一项已就绪（2 块都选了）：Enter 打开确认
+    press('Enter')
+    expect(openSpy).toHaveBeenCalledTimes(1)
+
+    // 选完最后一块：全部就绪
+    press('l')
+    expect(root.querySelector('.bz-sync-cb-ready')).toBeTruthy()
+
+    // 取消掉其中一块后：该项回到未决，主按钮只含仍就绪的 c2
+    const first = root.querySelectorAll<HTMLElement>('.bz-sync-cb-block')[0]!
+    ;(first.querySelector('.bz-sync-cb-opt[data-side="local"]') as HTMLButtonElement).click()
+    expect(root.querySelectorAll('.bz-sync-cb-group')[0]!.querySelector('.bz-sync-cb-ready')).toBeNull()
+    expect(root.querySelector('[data-act="apply"]')?.textContent).toContain('应用 1 项（1 块）')
+
+    // 弹窗打开时（存在 .bz-sync-modal-layer .bz-sync-modal）键盘不再处理
+    openSpy.mockRestore()
+    const layer = document.createElement('div')
+    layer.className = 'bz-sync-modal-layer'
+    const modal = document.createElement('div')
+    modal.className = 'bz-sync-modal'
+    layer.append(modal)
+    document.body.append(layer)
+    const openSpy2 = vi.spyOn(ApplyConfirmModal.prototype, 'open').mockImplementation(() => undefined as never)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true, cancelable: true }))
+    expect(root.querySelectorAll('.bz-sync-cb-block')[2]!.getAttribute('data-pick')).toBe('local')
+    expect(openSpy2).not.toHaveBeenCalled()
+
+    handle.destroy()
+  })
+
+  it('drift: reloads the item, clears its picks and keeps other items untouched', async () => {
+    const host = makeHost()
+    ;(host.engine.resolveFileConflict as unknown as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new ConflictDriftError('c1'))
+    const root = document.createElement('div')
+    const handle = mountConflictsPage(makeCtx(host), root)
     await flush()
-    expect(host.engine.resolveRecordConflict).toHaveBeenCalled()
+    clickBtnByText(root.querySelector('.bz-sync-cb-toolbar')!, uiT('cb.allLocal'))
+    confirmApply()
+    ;(root.querySelector('[data-act="apply"]') as HTMLButtonElement).click()
+    await flush()
+
+    expect(host.notify).toHaveBeenCalledWith(uiT('cb.driftNote'), 4000)
+    const groups = root.querySelectorAll('.bz-sync-cb-group')
+    expect(groups[0]!.querySelector('.bz-sync-cb-drift')).toBeTruthy()
+    expect(Array.from(groups[0]!.querySelectorAll('.bz-sync-cb-block')).every((b) => b.getAttribute('data-pick') === 'none')).toBe(true)
+    // c2 仍成功应用
+    expect(host.engine.resolveRecordConflict).toHaveBeenCalledTimes(1)
+    expect(root.querySelector('.bz-sync-cb-toast')?.textContent).toContain('已应用 1 项')
+
+    handle.destroy()
+  })
+
+  it('recent resolved list: view opens the record modal; revert confirms and calls revertResolvedConflict', async () => {
+    const host = makeHost()
+    const resolved = {
+      id: 'r1', kind: 'file', path: '知识库/双端笔记.md', label: '双端笔记.md', reason: 'both-modified',
+      peerId: 'peer-1', peerName: '工作室 iMac', createdAt: NOW - 60000, status: 'resolved', resolution: 'merge',
+      resolvedAt: NOW - 30000, choices: ['local', 'remote'],
+    } as unknown as ConflictRecord
+    ;(host.engine as unknown as { listResolvedConflicts: () => ConflictRecord[] }).listResolvedConflicts = () => [resolved]
+    const revert = vi.fn(async () => true)
+    ;(host.engine as unknown as { revertResolvedConflict: (id: string) => Promise<boolean> }).revertResolvedConflict = revert
+    ;(host.engine as unknown as { listConflicts: () => ConflictRecord[] }).listConflicts = () => []
+
+    const root = document.createElement('div')
+    const handle = mountConflictsPage(makeCtx(host), root)
+    await flush()
+
+    const row = root.querySelector<HTMLElement>('.bz-sync-cb-recrow[data-rid="r1"]')
+    expect(row).toBeTruthy()
+    expect(row!.textContent).toContain('知识库/双端笔记.md')
+    expect(row!.textContent).toContain(uiT('cb.sumMixed', { l: 1, r: 1 }))
+    expect(row!.textContent).toContain(uiT('cb.blocksN', { n: 2 }))
+
+    const viewSpy = vi.spyOn(ConflictRecordModal.prototype, 'open').mockImplementation(() => undefined as never)
+    ;(row!.querySelector('[data-act="view"]') as HTMLButtonElement).click()
+    expect(viewSpy).toHaveBeenCalledTimes(1)
+
+    vi.spyOn(ConfirmDangerModal.prototype, 'open').mockImplementation(function (this: unknown) {
+      ;(this as { confirmOptions: { onConfirm: () => void } }).confirmOptions.onConfirm()
+    })
+    ;(row!.querySelector('[data-act="revert"]') as HTMLButtonElement).click()
+    await flush()
+    expect(revert).toHaveBeenCalledWith('r1')
+    expect(host.notify).toHaveBeenCalledWith(uiT('cb.revertedToast'), 2600)
 
     // 保护规则字段合并开关真实保存
-    const sw = root.querySelector('.bz-sync-drules button[role="switch"]') as HTMLButtonElement
+    const sw = root.querySelector('.bz-sync-drules-body button[role="switch"]') as HTMLButtonElement
+    expect(sw).toBeTruthy()
     sw.click()
     expect(host.settings.syncBillData).toBe(false)
+    await flush()
     expect(host.saveSettings).toHaveBeenCalled()
 
     handle.destroy()
   })
 
+  it('applied toast undo reverts the applied ids', async () => {
+    const host = makeHost()
+    const revert = vi.fn(async () => true)
+    ;(host.engine as unknown as { revertResolvedConflict: (id: string) => Promise<boolean> }).revertResolvedConflict = revert
+    ;(host.engine as unknown as { listResolvedConflicts: () => ConflictRecord[] }).listResolvedConflicts = () => []
+    const root = document.createElement('div')
+    const handle = mountConflictsPage(makeCtx(host), root)
+    await flush()
+    clickBtnByText(root.querySelector('.bz-sync-cb-toolbar')!, uiT('cb.allLocal'))
+    confirmApply()
+    ;(root.querySelector('[data-act="apply"]') as HTMLButtonElement).click()
+    await flush()
+
+    vi.spyOn(ConfirmDangerModal.prototype, 'open').mockImplementation(function (this: unknown) {
+      ;(this as { confirmOptions: { onConfirm: () => void } }).confirmOptions.onConfirm()
+    })
+    ;(root.querySelector('.bz-sync-cb-toast-undo') as HTMLButtonElement).click()
+    await flush()
+    expect(revert).toHaveBeenCalledWith('c1')
+    expect(revert).toHaveBeenCalledWith('c2')
+    handle.destroy()
+  })
+
   it('empty conflicts state renders clean placeholder without errors', async () => {
     const host = makeHost()
-    ;(host.engine.listConflicts as unknown as { mockReturnValue: (v: unknown[]) => void }).mockReturnValue?.([])
     ;(host.engine as unknown as { listConflicts: () => ConflictRecord[] }).listConflicts = () => []
     const root = document.createElement('div')
     const handle = mountConflictsPage(makeCtx(host), root)
     await flush()
     expect(root.textContent).toContain(uiT('ui2.noConflictsTitle'))
+    expect(root.querySelector('.bz-sync-cb-group')).toBeNull()
+    expect(root.querySelector('.bz-sync-cb-foot')).toBeNull()
     handle.destroy()
   })
 })

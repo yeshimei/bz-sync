@@ -361,7 +361,6 @@ import { mountOverviewPage } from '../src/ui/pages/overview'
 import { mountDevicesPage } from '../src/ui/pages/devices'
 import { mountWideDevicesPage } from '../src/ui/pages/devices-wide'
 import { mountConflictsPage } from '../src/ui/pages/conflicts'
-import { mountWideConflictsPage } from '../src/ui/pages/conflicts-wide'
 import { mountRecordsPage } from '../src/ui/pages/records'
 import { mountWideRecordsPage } from '../src/ui/pages/records-wide'
 import { mountSettingsPage } from '../src/ui/pages/settings'
@@ -508,7 +507,7 @@ describe('Overview / Devices / Conflicts / Records wide and compact full interac
   it('sweeps conflicts compact & wide selections and conflict actions', async () => {
     for (const host of [makeHost(), makeHost({ engine: { ...makeHost().engine, listConflicts: () => [] } })]) {
       for (const wide of [true, false]) {
-        const root = mountPageFresh((el) => wide ? mountWideConflictsPage(makeCtx(host, true), el, { selectedPath: '笔记/方案.md' }) : mountConflictsPage(makeCtx(host, false), el, { selectedPath: '笔记/方案.md' }))
+        const root = mountPageFresh((el) => mountConflictsPage(makeCtx(host, wide), el, { selectedPath: '笔记/方案.md' }))
         await flush(5)
         await driveInputs(root)
         const btns = Array.from(root.querySelectorAll<HTMLButtonElement>('button'))
@@ -524,9 +523,9 @@ describe('Overview / Devices / Conflicts / Records wide and compact full interac
     const host = makeHost()
     ;(host.engine as unknown as { listConflicts: () => ConflictRecord[] }).listConflicts = () => [resolved]
     for (const wide of [true, false]) {
-      const root = mountPageFresh((el) => (wide ? mountWideConflictsPage(makeCtx(host, true), el) : mountConflictsPage(makeCtx(host, false), el)))
+      const root = mountPageFresh((el) => mountConflictsPage(makeCtx(host, wide), el))
       await flush(5)
-      expect(root.textContent).not.toContain('笔记/方案.md')
+      expect(root.querySelector('.bz-sync-cb-group')).toBeNull()
       expect(root.textContent).toContain(uiT('ui2.noConflictsTitle'))
     }
   })

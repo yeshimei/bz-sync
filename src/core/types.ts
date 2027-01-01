@@ -363,6 +363,10 @@ export interface ConflictRecord {
   status: 'open' | 'resolved'
   resolution?: 'local' | 'remote' | 'merge' | 'custom'
   resolvedAt?: number
+  /** 解决时每一块的选择（按块顺序，`local` / `remote`）：用于「最近处理」摘要与「查看」记录 */
+  choices?: Array<'local' | 'remote'>
+  /** 被撤回的时间戳（条目从 resolved 回到 open 时记下，重新解决后清空） */
+  revertedAt?: number
 }
 
 export interface LedgerEntry {

@@ -1,52 +1,45 @@
 /* ============================================================
- * bz sync · 冲突解决弹窗
+ * bz sync · 单条冲突解决弹窗（src/ui/modals/conflict-resolve.ts）
  *
- * 文件：三列对比（本地 / 对方 / 合并预览），可逐块取舍；
- * 记录：逐字段取舍；一边删除一边修改只能整条取舍。
- * 保留本地 / 保留对方属不可逆覆盖，走二次确认；解决走 host 引擎真实方法。
+ * 复用工作台的冲突块列表（同一套块渲染、同一套 splitter / merge3 / fieldDiff 数据）：
+ * 每个冲突块独立二选一（本地 / 远端），漂移（ConflictDriftError）自动重载三份内容。
+ * 日常批量处理请用「冲突」页工作台；本弹窗服务于从别的页面直接点开某一条冲突的场景。
  * ============================================================ */
-import { utf8Decode, utf8Encode } from '../../core/bytes'
-import { mergeTexts, resolveMerge, type MergeResult } from '../../core/merge3'
-
-type MergedResult = MergeResult & { text: string }
-import { fieldDiff, fieldMatches } from '../../core/record'
-import { splitLines, isTextPath } from '../../core/text'
-import { MAX_MERGE_BYTES, type ConflictRecord, type JsonRecord } from '../../core/types'
+import { utf8Encode } from '../../core/bytes'
+import { resolveMerge } from '../../core/merge3'
+import { toFieldChoices, type BlockSide } from '../../core/conflict-blocks'
 import { ConflictDriftError } from '../../core/engine'
+import type { ConflictRecord } from '../../core/types'
 import type { PageCtx } from '../contract'
-import {
-  BzsModal,
-  button,
-  clear,
-  ConfirmDangerModal,
-  h,
-  stack,
-} from '../kit'
+import { conflictDisplayName } from '../conflict-summary'
+import { loadConflictBlocks, renderBlockCard, renderGapRow, type LoadedConflict } from '../conflict-workbench'
+import { BzsModal, button, clear, h } from '../kit'
 
 export interface ConflictResolveOptions {
-  /** 解决完成后回调（来源冲突页据此刷新列表）。 */
+  /** 解决完成后回调（来源页面据此刷新列表）。 */
   onDone?: () => void
 }
 
-interface ParsedSides {
-  base?: JsonRecord
-  local?: JsonRecord
-  remote?: JsonRecord
-}
+type Pick = BlockSide | null
 
 export class ConflictResolveModal extends BzsModal {
   private readonly ctx: PageCtx
   private readonly conflict: ConflictRecord
   private readonly opts: ConflictResolveOptions
-  private blockChoices: Array<'local' | 'remote'> = []
-  private fieldChoices: Record<string, 'local' | 'remote'> = {}
-  private activeMerged: MergedResult | null = null
-  private activeEol: '\n' | '\r\n' = '\n'
-  private activeTrailing = false
-  private merging = false
+  private loaded: LoadedConflict | null = null
+  private picks: Pick[] = []
+  private expandedGaps = new Set<string>()
+  private busy = false
+  private drift = false
+  private missing = false
 
   constructor(ctx: PageCtx, conflict: ConflictRecord, options: ConflictResolveOptions = {}) {
-    super(ctx.app, { heading: ctx.t('resolver.title'), size: 'lg', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-resolver-modal' })
+    super(ctx.app, {
+      heading: conflictDisplayName(conflict),
+      size: 'lg',
+      fullMobile: true,
+      className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-resolver-modal bz-sync-cb-resolvem',
+    })
     this.ctx = ctx
     this.conflict = conflict
     this.opts = options
@@ -54,382 +47,154 @@ export class ConflictResolveModal extends BzsModal {
 
   override onOpen(): void {
     super.onOpen()
-    void this.render()
+    void this.load()
   }
 
-  private async render(): Promise<void> {
+  private async load(): Promise<void> {
     clear(this.bodyEl)
-
-    this.bodyEl.append(
-      h('div', { cls: 'bz-sync-conflict-path bz-sync-row-meta', text: this.conflict.path }),
-    )
-    if (this.conflict.recordId) {
-      this.bodyEl.append(
-        h('div', {
-          cls: 'bz-sync-row-meta',
-          text: `${this.conflict.label} · ${this.conflict.recordId}`,
-        }),
-      )
+    this.bodyEl.append(h('div', { cls: 'bz-sync-cb-loading', text: this.ctx.t('cb.loading') }))
+    this.setFooter([])
+    try {
+      this.loaded = await loadConflictBlocks(this.ctx.host, this.conflict)
+    } catch {
+      this.loaded = null
+      this.missing = true
     }
-
-    if (this.conflict.kind === 'record') {
-      await this.renderRecord()
-    } else {
-      await this.renderFile()
-    }
-  }
-
-  private async readText(which: 'base' | 'local' | 'remote'): Promise<string | null> {
-    const bytes = await this.ctx.host.engine.conflicts.content(this.conflict.id, which)
-    if (!bytes) return null
-    if (bytes.length > MAX_MERGE_BYTES) return null
-    return utf8Decode(bytes)
-  }
-
-  /* ── 文件冲突 ──────────────────────────────────────────────── */
-
-  private async renderFile(): Promise<void> {
-    const t = this.ctx.t
-    const [base, local, remote] = await Promise.all([
-      this.readText('base'),
-      this.readText('local'),
-      this.readText('remote'),
-    ])
-    const binary = !isTextPath(this.conflict.path) || base === null || local === null || remote === null
-
-    if (local === null && remote === null) {
-      this.bodyEl.append(h('div', { cls: 'bz-sync-row-meta', text: t('resolver.deleted') }))
-      this.setFooter([button('ghost', { label: t('resolver.cancel'), onClick: () => this.close() })])
+    if (this.loaded && this.loaded.missing) this.missing = true
+    if (this.missing || !this.loaded) {
+      clear(this.bodyEl)
+      this.bodyEl.append(h('div', { cls: 'bz-sync-cb-error', text: this.ctx.t('cb.missingContent') }))
+      this.setFooter([button('ghost', { label: this.ctx.t('cb.close'), onClick: () => this.close() })])
       return
     }
+    this.picks = this.loaded.blocks.map(() => null)
+    this.render()
+  }
 
-    let merged: MergedResult | null = null
-    if (!binary && base !== null && local !== null && remote !== null) {
-      merged = mergeTexts(base, local, remote)
-      this.blockChoices = merged.conflicts.map(() => 'local')
-      const localDoc = splitLines(local)
-      this.activeMerged = merged
-      this.activeEol = localDoc.eol
-      this.activeTrailing = localDoc.trailingNewline
-    } else {
-      this.activeMerged = null
-    }
-
-    this.bodyEl.append(
+  private render(): void {
+    const { t } = this.ctx
+    const loaded = this.loaded
+    if (!loaded) return
+    clear(this.bodyEl)
+    const c = this.conflict
+    const nodes: HTMLElement[] = [
       h('div', {
-        cls: 'bz-sync-compare',
+        cls: 'bz-sync-cb-resolvemeta',
         children: [
-          this.compareCol(t('resolver.local'), local),
-          this.compareCol(t('resolver.remote'), remote),
-          this.compareCol(
-            t('resolver.merge'),
-            merged ? merged.text : null,
-            merged ? undefined : t('resolver.binary'),
-          ),
+          h('span', { cls: 'bz-sync-cb-kind', text: c.kind === 'record' ? t('ui2.kind.record') : t('ui2.kind.file') }),
+          h('span', { text: c.path || c.label || '' }),
         ],
       }),
-    )
+    ]
+    if (this.drift) nodes.push(h('div', { cls: 'bz-sync-cb-drift', text: t('cb.driftNote') }))
+    const note =
+      loaded.wholeReason === 'deleted'
+        ? t('cb.noteDelete')
+        : loaded.wholeReason === 'no-base'
+          ? t('cb.noteAddAdd')
+          : loaded.wholeReason === 'binary'
+            ? t('cb.noteBinary')
+            : null
+    if (note) nodes.push(h('div', { cls: 'bz-sync-cb-bnote', text: note }))
 
-    if (merged && merged.conflicts.length > 0) {
-      this.bodyEl.append(
-        stack(
-          merged.conflicts.map((block, index) =>
-            h('div', {
-              cls: 'bz-sync-block',
-              children: [
-                h('div', { cls: 'bz-sync-block-title', text: t('resolver.block', { n: index + 1 }) }),
-                this.choiceRow('local', t('resolver.useLocal'), block.local.join('\n') || ' ', index),
-                this.choiceRow('remote', t('resolver.useRemote'), block.remote.join('\n') || ' ', index),
-              ],
-            }),
-          ),
-        ),
-      )
-    }
-
-    const canMerge = merged !== null
-    this.setFooter([
-      button('ink', { label: t('action.keepLocal'), onClick: () => this.confirmKeep('local') }),
-      button('ink', { label: t('action.keepRemote'), onClick: () => this.confirmKeep('remote') }),
-      button('primary', {
-        label: t('action.applyMerge'),
-        disabled: !canMerge || this.merging,
-        onClick: () => void this.applyMerge(),
-      }),
-    ])
-  }
-
-  private compareCol(title: string, text: string | null, note?: string): HTMLElement {
-    return h('div', {
-      cls: 'bz-sync-compare-col',
-      children: [
-        h('div', { cls: 'bz-sync-compare-title', text: title }),
-        text !== null
-          ? h('pre', { cls: 'bz-sync-pre', text: text })
-          : h('div', { cls: 'bz-sync-row-meta', text: note ?? this.ctx.t('resolver.deleted') }),
-      ],
-    })
-  }
-
-  private choiceRow(side: 'local' | 'remote', label: string, body: string, index: number): HTMLElement {
-    return h('label', {
-      cls: 'bz-sync-choice',
-      children: [
-        h('input', {
-          attr: { type: 'radio', name: `bz-sync-block-${index}` },
-          events: {
-            change: (event) => {
-              const radio = event.target as HTMLInputElement
-              if (radio.checked) {
-                this.blockChoices[index] = side
-                this.refreshMergePreview()
-              }
+    const blocks = loaded.blocks
+    if (blocks.length === 0) {
+      nodes.push(h('div', { cls: 'bz-sync-cb-clean', text: t('cb.autoClean') }))
+    } else {
+      const gapKey = (k: string): string => `${c.id}:${k}`
+      blocks.forEach((block, idx) => {
+        if (loaded.mode === 'merge') {
+          const gap = loaded.gaps.find((g) => g.before === idx)
+          if (gap) {
+            nodes.push(renderGapRow(gap, this.expandedGaps.has(gapKey(gap.key)), () => {
+              const k = gapKey(gap.key)
+              if (this.expandedGaps.has(k)) this.expandedGaps.delete(k)
+              else this.expandedGaps.add(k)
+              this.render()
+            }, t))
+          }
+        }
+        nodes.push(
+          renderBlockCard({
+            conflict: c,
+            block,
+            index: idx,
+            pick: this.picks[idx] ?? null,
+            showKeys: false,
+            onPick: (side) => {
+              if (this.busy) return
+              this.picks[idx] = this.picks[idx] === side ? null : side
+              this.render()
             },
-          },
-        }),
-        h('span', { cls: 'bz-sync-choice-label', text: label }),
-        h('pre', { cls: 'bz-sync-pre bz-sync-pre-inline', text: body }),
-      ],
-    })
-  }
-
-  private refreshMergePreview(): void {
-    if (!this.activeMerged) return
-    const preview = this.bodyEl.querySelector('.bz-sync-compare-col:last-child .bz-sync-pre')
-    if (preview) {
-      preview.textContent = resolveMerge(
-        this.activeMerged,
-        this.blockChoices,
-        this.activeEol,
-        this.activeTrailing,
-      )
-    }
-  }
-
-  private confirmKeep(side: 'local' | 'remote'): void {
-    const t = this.ctx.t
-    new ConfirmDangerModal(this.ctx.app, {
-      heading: t('confirm.dangerTitle'),
-      description: side === 'local' ? t('resolver.confirmKeepLocal') : t('resolver.confirmKeepRemote'),
-      confirmLabel: side === 'local' ? t('action.keepLocal') : t('action.keepRemote'),
-      cancelLabel: t('action.cancel'),
-      onConfirm: () => void this.resolveFile(side),
-    }).open()
-  }
-
-  /** 漂移拒绝：提示重载，不关闭弹窗、不覆盖新改动；其它错误照常抛出。 */
-  private handleDrift(error: unknown): boolean {
-    if (!(error instanceof ConflictDriftError)) return false
-    this.ctx.host.notify(this.ctx.t('conflicts.drift'), 4000)
-    return true
-  }
-
-  private async resolveFile(side: 'local' | 'remote'): Promise<void> {
-    try {
-      await this.ctx.host.engine.resolveFileConflict(this.conflict.id, side)
-    } catch (error) {
-      if (this.handleDrift(error)) return
-      throw error
-    }
-    this.close()
-    this.opts.onDone?.()
-  }
-
-  private async applyMerge(): Promise<void> {
-    if (this.merging || !this.activeMerged) return
-    this.merging = true
-    try {
-      const text = resolveMerge(
-        this.activeMerged,
-        this.blockChoices,
-        this.activeEol,
-        this.activeTrailing,
-      )
-      await this.ctx.host.engine.resolveFileConflict(this.conflict.id, 'merge', utf8Encode(text))
-      this.close()
-      this.opts.onDone?.()
-    } catch (error) {
-      if (this.handleDrift(error)) return
-      throw error
-    } finally {
-      this.merging = false
-    }
-  }
-
-  /* ── 记录冲突 ─────────────────────────────────────────────── */
-
-  private async renderRecord(): Promise<void> {
-    const t = this.ctx.t
-    const [baseText, localText, remoteText] = await Promise.all([
-      this.readText('base'),
-      this.readText('local'),
-      this.readText('remote'),
-    ])
-    const parse = (text: string | null): JsonRecord | undefined => {
-      if (!text) return undefined
-      try {
-        return JSON.parse(text) as JsonRecord
-      } catch {
-        return undefined
+            t,
+          }),
+        )
+      })
+      if (loaded.mode === 'merge') {
+        const tail = loaded.gaps.find((g) => g.before === blocks.length)
+        if (tail) {
+          nodes.push(renderGapRow(tail, this.expandedGaps.has(gapKey(tail.key)), () => {
+            const k = gapKey(tail.key)
+            if (this.expandedGaps.has(k)) this.expandedGaps.delete(k)
+            else this.expandedGaps.add(k)
+            this.render()
+          }, t))
+        }
+      }
+      if (loaded.mode === 'record' && loaded.autoMerged > 0) {
+        nodes.push(h('div', { cls: 'bz-sync-cb-footnote', text: t('cb.autoFields', { n: blocks.length + loaded.autoMerged, m: loaded.autoMerged }) }))
       }
     }
-    const sides: ParsedSides = { base: parse(baseText), local: parse(localText), remote: parse(remoteText) }
+    this.bodyEl.append(h('div', { cls: 'bz-sync-cb-resolvebody', children: nodes }))
 
-    if (!sides.local && !sides.remote) {
-      this.bodyEl.append(h('div', { cls: 'bz-sync-row-meta', text: t('resolver.deleted') }))
-      this.setFooter([button('ghost', { label: t('resolver.cancel'), onClick: () => this.close() })])
-      return
-    }
-
-    // 一边删除、一边修改：只能整条取舍，不做字段级合并
-    if (!sides.local || !sides.remote) {
-      const surviving = sides.local ?? sides.remote ?? {}
-      this.bodyEl.append(
-        h('div', {
-          cls: 'bz-sync-note-line',
-          text: sides.local ? t('resolver.remoteDeleted') : t('resolver.localDeleted'),
-        }),
-        h('div', {
-          cls: 'bz-sync-version-card',
-          children: [
-            h('div', { cls: 'bz-sync-compare-title', text: this.conflict.label }),
-            h('pre', {
-              cls: 'bz-sync-pre',
-              text: JSON.stringify(surviving, null, 2).slice(0, 3000),
-            }),
-          ],
-        }),
-      )
-      this.setFooter([
-        button('ink', { label: t('action.keepLocal'), onClick: () => this.confirmRecordKeep('local') }),
-        button('ink', { label: t('action.keepRemote'), onClick: () => this.confirmRecordKeep('remote') }),
-        button('ghost', { label: t('resolver.cancel'), onClick: () => this.close() }),
-      ])
-      return
-    }
-
-    const allDiffs = fieldDiff(sides.base, sides.local, sides.remote)
-    // JSON 文档类记录：引擎已自动合并的字段不再让用户二选一，只展示真正需要决定的冲突字段
-    const neededFields = this.conflict.fields ?? []
-    const diffs = neededFields.length > 0 ? allDiffs.filter((diff) => fieldMatches(neededFields, diff.field)) : allDiffs
-    const deepMerged = allDiffs.length - diffs.length
-    this.fieldChoices = {}
-    this.bodyEl.append(
-      stack(
-        diffs.map((diff) => {
-          this.fieldChoices[diff.field] = 'local'
-          return h('div', {
-            cls: 'bz-sync-field-card',
-            children: [
-              h('div', { cls: 'bz-sync-field-name', text: diff.field }),
-              this.recordChoice('local', diff.field, t('resolver.local'), diff.local),
-              this.recordChoice('remote', diff.field, t('resolver.remote'), diff.remote),
-            ],
-          })
-        }),
-      ),
-    )
-
-    const autoCount = autoMergedCount(sides) + Math.max(0, deepMerged)
-    if (autoCount > 0) {
-      this.bodyEl.append(
-        h('div', { cls: 'bz-sync-row-meta', text: t('resolver.autoFields', { n: autoCount }) }),
-      )
-    }
-
+    const pending = this.picks.filter((p) => p === null).length
+    const ready = !this.busy && blocks.length > 0 && pending === 0
     this.setFooter([
-      button('ghost', { label: t('resolver.cancel'), onClick: () => this.close() }),
+      button('ghost', { label: t('action.cancel'), onClick: () => this.close() }),
       button('primary', {
-        label: t('resolver.applyRecord'),
-        disabled: this.merging,
-        onClick: () => void this.applyRecord(),
+        label: this.busy ? t('cb.applying') : pending > 0 ? t('cb.applyShort', { k: pending }) : t('cb.applyN', { n: 1, m: blocks.length }),
+        disabled: !ready,
+        onClick: () => void this.apply(),
       }),
     ])
   }
 
-  private recordChoice(
-    side: 'local' | 'remote',
-    field: string,
-    label: string,
-    value: unknown,
-  ): HTMLElement {
-    return h('label', {
-      cls: 'bz-sync-choice',
-      children: [
-        h('input', {
-          attr: { type: 'radio', name: `bz-sync-field-${field}` },
-          events: {
-            change: (event) => {
-              const radio = event.target as HTMLInputElement
-              if (radio.checked) this.fieldChoices[field] = side
-            },
-          },
-        }),
-        h('span', { cls: 'bz-sync-choice-label', text: label }),
-        h('code', { cls: 'bz-sync-field-value', text: formatValue(value, this.ctx.t('resolver.deleted')) }),
-      ],
-    })
-  }
-
-  private confirmRecordKeep(side: 'local' | 'remote'): void {
-    const t = this.ctx.t
-    new ConfirmDangerModal(this.ctx.app, {
-      heading: t('confirm.dangerTitle'),
-      description: side === 'local' ? t('resolver.confirmKeepLocal') : t('resolver.confirmKeepRemote'),
-      confirmLabel: side === 'local' ? t('action.keepLocal') : t('action.keepRemote'),
-      cancelLabel: t('action.cancel'),
-      onConfirm: () => void this.resolveRecord(side),
-    }).open()
-  }
-
-  private async resolveRecord(side: 'local' | 'remote'): Promise<void> {
+  private async apply(): Promise<void> {
+    if (this.busy || !this.loaded) return
+    const sides = this.picks.filter((p): p is BlockSide => p === 'local' || p === 'remote')
+    if (sides.length !== this.loaded.blocks.length) return
+    this.busy = true
+    this.render()
     try {
-      await this.ctx.host.engine.resolveRecordConflict(this.conflict.id, {}, side)
-    } catch (error) {
-      if (this.handleDrift(error)) return
-      throw error
-    }
-    this.close()
-    this.opts.onDone?.()
-  }
-
-  private async applyRecord(): Promise<void> {
-    if (this.merging) return
-    this.merging = true
-    try {
-      await this.ctx.host.engine.resolveRecordConflict(this.conflict.id, this.fieldChoices)
+      const c = this.conflict
+      if (c.kind === 'file') {
+        if (this.loaded.mode === 'merge' && this.loaded.merged) {
+          const merged = this.loaded.merged
+          const text = resolveMerge(merged, sides, merged.doc.eol, merged.doc.trailingNewline)
+          await this.ctx.host.engine.resolveFileConflict(c.id, 'merge', utf8Encode(text), sides)
+        } else {
+          const side = sides[0] ?? 'local'
+          await this.ctx.host.engine.resolveFileConflict(c.id, side, undefined, [side])
+        }
+      } else if (this.loaded.mode === 'record') {
+        await this.ctx.host.engine.resolveRecordConflict(c.id, toFieldChoices(this.loaded.blocks, sides), undefined, sides)
+      } else {
+        const side = sides[0] ?? 'local'
+        await this.ctx.host.engine.resolveRecordConflict(c.id, {}, side, [side])
+      }
+      this.busy = false
       this.close()
       this.opts.onDone?.()
     } catch (error) {
-      if (this.handleDrift(error)) return
+      this.busy = false
+      if (error instanceof ConflictDriftError) {
+        this.drift = true
+        this.ctx.host.notify(this.ctx.t('conflicts.drift'), 4000)
+        await this.load()
+        if (!this.missing) this.render()
+        return
+      }
       throw error
-    } finally {
-      this.merging = false
     }
   }
-}
-
-function formatValue(value: unknown, deletedLabel: string): string {
-  if (value === undefined) return deletedLabel
-  if (typeof value === 'string') return value
-  if (value === null) return 'null'
-  return JSON.stringify(value)
-}
-
-function autoMergedCount(sides: ParsedSides): number {
-  const local = sides.local ?? {}
-  const remote = sides.remote ?? {}
-  const base = sides.base ?? {}
-  const fields = new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)])
-  const conflicts = new Set(fieldDiff(sides.base, local, remote).map((diff) => diff.field))
-  let count = 0
-  for (const field of fields) {
-    if ([...conflicts].some((c) => fieldMatches([field], c))) continue
-    const l = JSON.stringify(local[field])
-    const r = JSON.stringify(remote[field])
-    const b = JSON.stringify(base[field])
-    if (l === r) continue
-    if (l === b || r === b) count += 1
-  }
-  return count
 }

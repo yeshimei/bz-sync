@@ -274,8 +274,13 @@ export class ConflictStore {
   /**
    * 标记解决；cascade=true（默认）时同时关闭同一根因的所有同源副本。
    * 只动待处理条目，已解决/新产生的其它条目不受影响。
+   * opts.choices 记下每块的选择（本地 / 远端），供「最近处理」查看与撤回说明使用。
    */
-  async markResolved(id: string, resolution: ConflictRecord['resolution'], opts: { cascade?: boolean } = {}): Promise<void> {
+  async markResolved(
+    id: string,
+    resolution: ConflictRecord['resolution'],
+    opts: { cascade?: boolean; choices?: Array<'local' | 'remote'> } = {},
+  ): Promise<void> {
     const item = this.find(id)
     if (!item) return
     const cascade = opts.cascade !== false
@@ -287,7 +292,24 @@ export class ConflictStore {
       sibling.status = 'resolved'
       sibling.resolution = resolution
       sibling.resolvedAt = now
+      if (opts.choices !== undefined) sibling.choices = [...opts.choices]
+      delete sibling.revertedAt
     }
+    await this.save()
+  }
+
+  /**
+   * 撤回：把一条已解决记录改回待处理（保留原来的三份内容，清掉解决结果与逐块选择）。
+   * 已不是 resolved 的条目不动。
+   */
+  async reopen(id: string, revertedAt: number = Date.now()): Promise<void> {
+    const item = this.find(id)
+    if (!item || item.status !== 'resolved') return
+    item.status = 'open'
+    delete item.resolution
+    delete item.resolvedAt
+    delete item.choices
+    item.revertedAt = revertedAt
     await this.save()
   }
 
@@ -316,12 +338,22 @@ export class ConflictStore {
   }
 
   /**
-   * 自动清理已解决冲突：只摘掉超过保留期（maxAgeMs）的 resolved 条目，
-   * open 条目与新产生冲突一律不动。返回本次清理条数。
+   * 自动清理已解决冲突：只摘掉超过保留期（maxAgeMs）或超出保留条数（maxCount，保留最新的）
+   * 的 resolved 条目，open 条目与新产生冲突一律不动。返回本次清理条数。
    */
-  async pruneResolved(maxAgeMs: number, now: number = Date.now()): Promise<number> {
+  async pruneResolved(
+    maxAgeMs: number,
+    now: number = Date.now(),
+    maxCount: number = Number.POSITIVE_INFINITY,
+  ): Promise<number> {
     const cutoff = now - Math.max(0, Math.floor(maxAgeMs))
-    const doomed = this.items.filter((item) => item.status === 'resolved' && (item.resolvedAt ?? item.createdAt) <= cutoff)
+    const resolved = this.items.filter((item) => item.status === 'resolved')
+    if (resolved.length === 0) return 0
+    const fresh = resolved
+      .filter((item) => (item.resolvedAt ?? item.createdAt) > cutoff)
+      .sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt))
+    const kept = new Set(maxCount === Number.POSITIVE_INFINITY ? fresh : fresh.slice(0, Math.max(0, Math.floor(maxCount))))
+    const doomed = resolved.filter((item) => !kept.has(item))
     if (doomed.length === 0) return 0
     // 先等全部内容删除落盘，再保存索引：避免索引先于删除写盘导致残留副本悬空。
     for (const sibling of doomed) {
