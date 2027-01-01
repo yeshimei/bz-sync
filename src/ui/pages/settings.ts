@@ -25,7 +25,8 @@ import { retentionQuotaModel } from '../shell-mode'
 import { buildFoldGroup } from '../fold-group'
 import { buildLicGroup } from '../lic-group'
 import { buildAboutBar } from '../about-bar'
-import { vBanner, vBtn, vBtnRow, vInput, vNote, vPill, vSelect, vSetRow, vStackField, vSubhead, vSwitch } from '../v2-widgets'
+import { vBanner, vBtn, vBtnRow, vInput, vNote, vPill, vSecretInput, vSelect, vSetRow, vStackField, vSubhead, vSwitch } from '../v2-widgets'
+import { normalizeCustomSegments } from '../../platform/discovery-memory'
 import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
 import { FolderPickModal, normalizeFolderPath } from '../modals/folder-pick'
 import { HubModal } from '../modals/hub'
@@ -660,6 +661,52 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           void persist((st) => { st.p2pRelayUrls = urls })
         },
       })),
+      vStackField(
+        t('settings.discovery.segments'),
+        vInput({
+          value: (s.discoverySegments ?? []).join(', '),
+          mono: true,
+          placeholder: '192.168.10',
+          onCommit: (v) => {
+            const segments = normalizeCustomSegments(v.split(/[\n,]/))
+            void persist((st) => { st.discoverySegments = segments })
+          },
+        }),
+        t('settings.discovery.segmentsDesc'),
+      ),
+      vSubhead(t('settings.p2p.turn')),
+      vStackField(t('settings.p2p.turn'), vInput({
+        value: (s.turn?.urls ?? []).join(', '),
+        mono: true,
+        placeholder: 'turns://…',
+        onCommit: (v) => {
+          const urls = v.split(/[\n,]/).map((x) => x.trim()).filter(Boolean)
+          void persist((st) => { st.turn = { ...(st.turn ?? { urls: [] }), urls } })
+        },
+      }), t('settings.p2p.turnDesc')),
+      vStackField(t('settings.p2p.turn'), vInput({
+        value: s.turn?.username ?? '',
+        mono: true,
+        placeholder: 'TURN username',
+        onCommit: (v) => {
+          const username = v.trim()
+          void persist((st) => { st.turn = { ...(st.turn ?? { urls: [] }), username } })
+        },
+      })),
+      vStackField(t('settings.p2p.turn'), vSecretInput({
+        value: s.turn?.credential ?? '',
+        placeholder: 'TURN credential',
+        onCommit: (v) => {
+          const credential = v
+          void persist((st) => { st.turn = { ...(st.turn ?? { urls: [] }), credential } })
+        },
+      }, t)),
+      vSetRow({
+        title: t('settings.transport.allowLoopbackHttp'),
+        meta: t('settings.transport.allowLoopbackHttpDesc'),
+        control: vSwitch(s.transportSecurity?.allowLoopbackHttp === true, t('settings.transport.allowLoopbackHttp'), (next) =>
+          void persist((st) => { st.transportSecurity = { ...(st.transportSecurity ?? {}), allowLoopbackHttp: next } })),
+      }),
       vNote(t('ui2.localOnlyNote')),
     )
     wrap.append(foldFor('hubGrp', hubBody))
