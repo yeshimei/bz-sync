@@ -15,10 +15,10 @@ import {
   pairTranscript,
 } from '../core/pair-crypto'
 import { sha256 } from '../core/hash'
-import { utf8Encode } from '../core/bytes'
+import { utf8Decode, utf8Encode } from '../core/bytes'
 import { type Manifest, type Platform } from '../core/types'
 import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame, type WsNotifyKind, type WsPair } from '../core/ws-protocol'
-import { InFlightRegistry } from '../core/ws-framing'
+import { InFlightRegistry, ChunkReassembler, decodeChunkHeader, MESSAGE_CHUNK_THRESHOLD, splitMessageBytes } from '../core/ws-framing'
 import { LockHeartbeat } from '../core/lock-heartbeat'
 import { assertCredentialTransport } from '../core/transport-security'
 import {
@@ -40,6 +40,8 @@ export interface WsClientOptions extends BaseClientOptions {
   heartbeatIntervalMs?: number
   /** 流水线在途请求上限（审计项 2）。 */
   maxInFlight?: number
+  /** 二进制分片阈值（UTF-8 字节数）；仅测试/定制覆盖，默认 256 KiB。 */
+  chunkThresholdBytes?: number
 }
 
 export interface WsPairOptions {
@@ -87,11 +89,15 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   private keepaliveTimer: number | null = null
   private lockHeartbeat: LockHeartbeat | null = null
   private readonly inFlight: InFlightRegistry
+  private readonly reassembler = new ChunkReassembler()
+  private readonly chunkThreshold: number
+  private chunkSeq = 0
   private subscribed = false
 
   constructor(opts: WsClientOptions) {
     super(opts)
     this.inFlight = new InFlightRegistry(opts.maxInFlight)
+    this.chunkThreshold = opts.chunkThresholdBytes ?? MESSAGE_CHUNK_THRESHOLD
   }
 
   get peerId(): string {
@@ -122,12 +128,17 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         return
       }
       this.socket = socket
+      try {
+        ;(socket as unknown as { binaryType: string }).binaryType = 'arraybuffer'
+      } catch {
+        /* 旧宿主不支持设置二进制类型 */
+      }
 
       socket.onopen = () => {
         const key = this.opts.encryption
           ? sha256(utf8Encode(this.opts.token)).slice(0, 16)
           : this.opts.token
-        socket.send(
+        this.sendFrameText(
           encodeWsFrame({
             t: 'auth',
             key,
@@ -138,7 +149,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
       }
 
       socket.onmessage = (event: MessageEvent) => {
-        this.onFrame(String(event.data))
+        this.onMessage(event.data)
       }
 
       socket.onerror = () => {
@@ -165,7 +176,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     if (this.subscribed) return
     this.subscribed = true
     try {
-      this.socket?.send(encodeWsFrame({ t: 'subscribe' }))
+      this.sendFrameText(encodeWsFrame({ t: 'subscribe' }))
     } catch {
       /* 连接即将关闭 */
     }
@@ -178,7 +189,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.keepaliveTimer = window.setInterval(() => {
       if (!this.authed || !this.socket || this.socket.readyState !== 1) return
       try {
-        this.socket.send(encodeWsFrame({ t: 'ping' }))
+        this.sendFrameText(encodeWsFrame({ t: 'ping' }))
       } catch {
         /* 下一轮保活再试 */
       }
@@ -242,6 +253,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     const reject = this.connectReject
     this.connectResolve = null
     this.connectReject = null
+    this.reassembler.clear()
     if (reject) reject(new SyncHttpError(code))
     this.rejectAllCalls(code)
     const socket = this.socket
@@ -260,6 +272,45 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
       call.reject(new SyncHttpError(code))
     }
     this.pendingCalls.clear()
+  }
+
+  /** 出站帧：小消息走文本帧；超过阈值走二进制分片帧（与服务端重组对齐）。 */
+  private sendFrameText(text: string): void {
+    const socket = this.socket
+    if (!socket || socket.readyState !== 1) return
+    const bytes = utf8Encode(text)
+    if (bytes.length <= this.chunkThreshold) {
+      socket.send(text)
+      return
+    }
+    const messageId = `c${++this.chunkSeq}`
+    for (const chunk of splitMessageBytes(bytes, messageId)) {
+      socket.send(chunk)
+    }
+  }
+
+  /** 入站分发：文本帧直接解析；二进制帧先识别分块头并按 messageId 重组。 */
+  private onMessage(data: unknown): void {
+    if (typeof data === 'string') {
+      this.onFrame(data)
+      return
+    }
+    const bytes =
+      data instanceof Uint8Array
+        ? data
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : null
+    if (!bytes) return
+    const header = decodeChunkHeader(bytes)
+    if (!header) return
+    const result = this.reassembler.add(header, bytes.subarray(header.headerLength))
+    if (result.error) {
+      this.failConnect('bad-envelope')
+      return
+    }
+    if (!result.complete || result.bytes === undefined) return
+    this.onFrame(utf8Decode(result.bytes))
   }
 
   private onFrame(text: string): void {
@@ -355,7 +406,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         flightId,
       })
       try {
-        socket.send(encodeWsFrame({ t: 'req', id, nonce, ts, body }))
+        this.sendFrameText(encodeWsFrame({ t: 'req', id, nonce, ts, body }))
       } catch {
         this.pendingCalls.delete(id)
         window.clearTimeout(timer)
@@ -370,6 +421,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.stopLockHeartbeat()
     this.stopKeepalive()
     this.subscribed = false
+    this.reassembler.clear()
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     if (this.connectTimer) window.clearTimeout(this.connectTimer)

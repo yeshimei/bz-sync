@@ -2728,6 +2728,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         http,
         httpsModule: httpsModule ?? undefined,
         tls: this.settings.tls,
+        onTlsFallback: () => this.recordTransportWarning('security.missingTlsModule'),
         ...this.syncApiDeps(),
         lanPairing: this.lanPairing,
 
