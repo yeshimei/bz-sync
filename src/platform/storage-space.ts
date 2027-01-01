@@ -10,7 +10,7 @@
  */
 import { randomHex } from '../core/crypto'
 import { sha256 } from '../core/hash'
-import { utf8Decode, utf8Encode } from '../core/bytes'
+import { concatBytes, utf8Decode, utf8Encode } from '../core/bytes'
 import type { Manifest, Platform } from '../core/types'
 import type { PluginStore } from './storage'
 import { isValidStorageConfigId } from '../core/settings'
@@ -42,6 +42,7 @@ import {
 import { summarizeDevices, type ManifestUsage } from './storage-usage'
 import {
   collectReferencedBlobIds,
+  listingGcProtected,
   planGcBlobs,
   runGcDeletes,
   type GcResult,
@@ -51,8 +52,11 @@ import {
   buildChunkIndex,
   chunkPlaintext,
   parseChunkIndex,
+  planPartResume,
+  rangeToChunks,
   DEFAULT_CHUNK_BYTES,
   SEGMENT_THRESHOLD_BYTES,
+  type ParsedChunkIndex,
 } from './storage-chunk'
 import { mapLimit } from './storage-concurrency'
 
@@ -242,6 +246,11 @@ export interface StorageSpaceOptions {
   segmentThresholdBytes?: number
   /** 出站 blob 上传受控并发（条目 11）；缺省 4，上限 16 */
   blobConcurrency?: number
+  /** 条件写降级告警回调：store 不支持条件写、或上一代 manifest 缺 ETag 无法 If-Match 时触发；
+   *  每空间实例最多一次，reason 为安全短码（不含凭据/内容）。缺省回落 console.warn 短码。 */
+  onConditionalFallback?: (reason: string) => void
+  /** manifest 条件写冲突当轮有界重试次数；缺省 3（首次 + 2 次重读重试），上限 10 */
+  manifestConflictRetries?: number
 }
 
 export interface StorageDeviceHead {
@@ -278,6 +287,9 @@ export interface PublishOwnHooks {
 const MANIFEST_TAIL_RE = /^([0-9a-f]{16})\/manifests\/(m-\d{12}-[0-9a-f]{8}\.json)$/
 /** 分块密文对象名：`part-000000`（序号零填充 6 位，字典序与序号一致） */
 const PART_KEY_RE = /^part-(\d{6,})$/
+/** 单对象信封分段 Range 拉取段大小：1 MiB（超大对象优先分段 Range 拼接，失败回退整读） */
+const RANGE_SEGMENT_BYTES = 1024 * 1024
+const DEFAULT_MANIFEST_CONFLICT_RETRIES = 3
 
 /** 稳定序列化（对象 key 排序）——用于"内容没变不发布"的哈希。 */
 function stableStringify(value: unknown): string {
@@ -324,6 +336,11 @@ export class StorageSpace {
   private readonly chunkBytes: number
   private readonly segmentThreshold: number
   private readonly blobConcurrency: number
+  private readonly onConditionalFallback?: (reason: string) => void
+  private readonly manifestConflictRetries: number
+  private conditionalFallbackReported = false
+  /** 分块下载断点缓存：blobId → 已校验块（index → 明文）；供 getBlob/getBlobRange 复用，损坏即清。 */
+  private readonly chunkedResume = new Map<string, Map<number, Uint8Array>>()
 
   constructor(options: StorageSpaceOptions) {
     const parsed = parseSpaceCode(options.spaceCode)
@@ -366,6 +383,11 @@ export class StorageSpace {
     this.blobConcurrency = Math.max(
       1,
       Math.min(16, Math.floor(options.blobConcurrency ?? 4)),
+    )
+    this.onConditionalFallback = options.onConditionalFallback
+    this.manifestConflictRetries = Math.max(
+      0,
+      Math.min(10, Math.floor(options.manifestConflictRetries ?? DEFAULT_MANIFEST_CONFLICT_RETRIES)),
     )
   }
 
@@ -452,31 +474,12 @@ export class StorageSpace {
   /** 按 HMAC blobId 取 blob：分块布局逐块解密组装；旧单对象布局（BZSB1/BZSE1）继续可读。缺对象 → blob-missing */
   async getBlob(blobId: string, expectedSha256?: string): Promise<Uint8Array> {
     if (!isBlobId(blobId)) throw new StorageSpaceError('blob-id-missing', 'blob id is not 64 lowercase hex')
-    // 条目 10：先探测分块索引；存在即走分块布局
-    const indexMeta = await this.store.head(this.blobIndexKey(blobId))
-    if (indexMeta) {
-      const indexObject = await this.store.get(this.blobIndexKey(blobId))
-      if (!indexObject) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} index is missing`)
-      const parsed = parseChunkIndex(
-        JSON.parse(utf8Decode(await openBlobIndex(this.spaceKey, this.spaceId, blobId, indexObject.bytes))),
-      )
-      const settled = await mapLimit(parsed.chunks, this.blobConcurrency, async (descriptor) => {
-        const part = await this.store.get(this.blobPartKey(blobId, descriptor.index))
-        if (!part) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} part ${descriptor.index} is missing`)
-        const data = await openBlobPart(
-          this.spaceKey,
-          this.spaceId,
-          blobId,
-          descriptor.index,
-          part.bytes,
-          { maxPlaintextBytes: parsed.totalLength },
-        )
-        return { index: descriptor.index, data }
-      })
-      const failed = settled.find((item) => !item.ok)
-      if (failed) throw failed.error instanceof Error ? failed.error : new Error(String(failed.error))
+    const parsed = await this.readChunkedIndex(blobId)
+    if (parsed) {
+      const needed = parsed.chunks.map((descriptor) => descriptor.index)
+      const parts = await this.readChunkParts(blobId, parsed, needed)
       const plaintext = await assembleChunks(
-        settled.map((item) => item.value!),
+        parsed.chunks.map((descriptor) => ({ index: descriptor.index, data: parts.get(descriptor.index)! })),
         parsed,
       )
       if (expectedSha256 !== undefined && sha256(plaintext) !== expectedSha256) {
@@ -486,13 +489,179 @@ export class StorageSpace {
     }
 
     // 旧单对象布局：BZSB1（无压缩）/ BZSE1（压缩）信封继续可读
-    const object = await this.store.get(this.blobKey(blobId))
-    if (!object) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} is missing`)
-    const plaintext = await openBlob(this.spaceKey, this.spaceId, blobId, object.bytes)
+    const envelope = await this.readObjectEnvelope(this.blobKey(blobId))
+    if (!envelope) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} is missing`)
+    const plaintext = await openBlob(this.spaceKey, this.spaceId, blobId, envelope)
     if (expectedSha256 !== undefined && sha256(plaintext) !== expectedSha256) {
       throw new StorageSpaceError('blob-hash-mismatch', `plaintext sha256 does not match manifest hash ${expectedSha256.slice(0, 8)}`)
     }
     return plaintext
+  }
+
+  /**
+   * 读取 blob 明文半开区间 [start, end)。
+   * - 分块布局：rangeToChunks 映射到涉及 part，复用已校验断点缓存/按需下载解密后裁明文区间；
+   * - 旧单对象信封（BZSB1/BZSE1）：GCM 认证覆盖整份密文，无法单独解密某段，先整份取回再切片。
+   * 越界裁剪到明文总长；空区间返回空 Uint8Array。
+   */
+  async getBlobRange(blobId: string, start: number, end: number): Promise<Uint8Array> {
+    if (!isBlobId(blobId)) throw new StorageSpaceError('blob-id-missing', 'blob id is not 64 lowercase hex')
+    const requestedStart = Number.isFinite(start) && start >= 0 ? Math.floor(start) : 0
+    const requestedEnd = Number.isFinite(end) && end >= requestedStart ? Math.floor(end) : requestedStart
+    if (requestedEnd <= requestedStart) return new Uint8Array(0)
+
+    const parsed = await this.readChunkedIndex(blobId)
+    if (parsed) {
+      const lo = Math.max(0, Math.min(requestedStart, parsed.totalLength))
+      const hi = Math.max(lo, Math.min(requestedEnd, parsed.totalLength))
+      if (hi <= lo) return new Uint8Array(0)
+      const indexes = rangeToChunks(lo, hi, parsed.chunkSize)
+      const parts = await this.readChunkParts(blobId, parsed, indexes)
+      const slices: Uint8Array[] = []
+      let cursor = lo
+      for (const index of indexes) {
+        const descriptor = parsed.chunks[index]!
+        const data = parts.get(index)
+        if (!data) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} part ${index} is missing`)
+        const sliceLo = Math.max(cursor, descriptor.start)
+        const sliceHi = Math.min(hi, descriptor.end)
+        if (sliceHi > sliceLo) slices.push(data.subarray(sliceLo - descriptor.start, sliceHi - descriptor.start))
+        cursor = sliceHi
+      }
+      return concatBytes(slices)
+    }
+
+    const envelope = await this.readObjectEnvelope(this.blobKey(blobId))
+    if (!envelope) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} is missing`)
+    const plaintext = await openBlob(this.spaceKey, this.spaceId, blobId, envelope)
+    const lo = Math.max(0, Math.min(requestedStart, plaintext.length))
+    const hi = Math.max(lo, Math.min(requestedEnd, plaintext.length))
+    return plaintext.slice(lo, hi)
+  }
+
+  /** 读取并解析分块索引；无索引（旧单对象布局）返回 null。 */
+  private async readChunkedIndex(blobId: string): Promise<ParsedChunkIndex | null> {
+    const indexMeta = await this.store.head(this.blobIndexKey(blobId))
+    if (!indexMeta) return null
+    const indexObject = await this.store.get(this.blobIndexKey(blobId))
+    if (!indexObject) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} index is missing`)
+    return parseChunkIndex(
+      JSON.parse(utf8Decode(await openBlobIndex(this.spaceKey, this.spaceId, blobId, indexObject.bytes))),
+    )
+  }
+
+  /**
+   * 分块下载编排（断点续传）：对照内存断点缓存做 planPartResume 规划，已校验块直接复用；
+   * 缺失块经 getRange（store 支持）整段拉取，失败回退 store.get；解密后逐块校验长度与摘要，
+   * 任一不符清空该 blob 断点缓存并按失败抛出。
+   */
+  private async readChunkParts(
+    blobId: string,
+    parsed: ParsedChunkIndex,
+    indexes: number[],
+  ): Promise<Map<number, Uint8Array>> {
+    const session = this.chunkedResume.get(blobId) ?? new Map<number, Uint8Array>()
+    const present = new Map<number, number>()
+    for (const [index, data] of session) present.set(index, data.length)
+    const resume = planPartResume(parsed.chunks, present)
+    const existing = new Set(resume.existing)
+    const result = new Map<number, Uint8Array>()
+    for (const index of indexes) {
+      if (existing.has(index) && session.has(index)) result.set(index, session.get(index)!)
+    }
+    const needed = [...new Set(indexes.filter((index) => !existing.has(index)))]
+    const settled = await mapLimit(needed, this.blobConcurrency, async (index) => {
+      const descriptor = parsed.chunks[index]!
+      const bytes = await this.readPartBytes(blobId, index)
+      const data = await openBlobPart(
+        this.spaceKey,
+        this.spaceId,
+        blobId,
+        index,
+        bytes,
+        { maxPlaintextBytes: parsed.totalLength },
+      )
+      if (data.length !== descriptor.length || sha256(data) !== descriptor.sha256) {
+        throw new StorageSpaceError('blob-hash-mismatch', `part ${index} digest/length does not match index`)
+      }
+      return { index, data }
+    })
+    const failed = settled.find((item) => !item.ok)
+    if (failed) {
+      this.chunkedResume.delete(blobId)
+      throw failed.error instanceof Error ? failed.error : new Error(String(failed.error))
+    }
+    for (const item of settled) {
+      if (!item.ok || !item.value) continue
+      session.set(item.value.index, item.value.data)
+      result.set(item.value.index, item.value.data)
+    }
+    this.chunkedResume.set(blobId, session)
+    return result
+  }
+
+  /** 读单个分块密文：store 支持 getRange 时按整段 Range 拉取；拿不到/长度不符时回退 store.get。 */
+  private async readPartBytes(blobId: string, index: number): Promise<Uint8Array> {
+    const key = this.blobPartKey(blobId, index)
+    const meta = await this.store.head(key)
+    if (meta) {
+      const ranged = await this.tryGetRange(key, 0, meta.size)
+      if (ranged && ranged.length === meta.size) return ranged
+    }
+    const object = await this.store.get(key)
+    if (!object) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} part ${index} is missing`)
+    return object.bytes
+  }
+
+  /**
+   * 按区间读对象；store 未实现 getRange、Range 异常或返回 null 时返回 null，由上层回退整读。
+   * Range 仅用于搬运完整密文片段，不做分段解密（GCM 认证覆盖整份密文）。
+   */
+  private async tryGetRange(key: string, start: number, end: number): Promise<Uint8Array | null> {
+    const getRange = this.store.getRange?.bind(this.store)
+    if (!getRange) return null
+    try {
+      const object = await getRange(key, start, end)
+      if (!object) return null
+      return object.bytes
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 取回整份对象密文信封。store 支持 getRange 时按 1 MiB 分段拼接；任一段缺失/长度不符/异常 →
+   * 回退 store.get 整读；两者都拿不到返回 null。整份信封交给 openBlob/openBlobPart 做 GCM 认证。
+   */
+  private async readObjectEnvelope(key: string): Promise<Uint8Array | null> {
+    const getRange = this.store.getRange?.bind(this.store)
+    if (!getRange) {
+      const object = await this.store.get(key)
+      return object ? object.bytes : null
+    }
+    let meta: RemoteObjectMeta | null = null
+    try {
+      meta = await this.store.head(key)
+    } catch {
+      meta = null
+    }
+    if (meta && meta.size > 0) {
+      try {
+        const segments: Uint8Array[] = []
+        for (let start = 0; start < meta.size; start += RANGE_SEGMENT_BYTES) {
+          const end = Math.min(meta.size, start + RANGE_SEGMENT_BYTES)
+          const object = await getRange(key, start, end)
+          if (!object || object.bytes.length !== end - start) throw new Error('range-short')
+          segments.push(object.bytes)
+        }
+        const assembled = concatBytes(segments)
+        if (assembled.length === meta.size) return assembled
+      } catch {
+        // 分段拼接失败（服务端忽略 Range / 段缺失 / 异常）→ 回退整读
+      }
+    }
+    const object = await this.store.get(key)
+    return object ? object.bytes : null
   }
 
   /** 清单哈希（明文 SHA-256）→ manifest.blobIds 映射 → HMAC blobId → getBlob + sha256 校验 */
@@ -736,6 +905,9 @@ export class StorageSpace {
    */
   async gcOrphanBlobs(opts: { graceMs?: number; concurrency?: number; retries?: number } = {}): Promise<GcResult> {
     const listing = await this.listDeviceManifests()
+    // 条目 8 保护边界：存在被回滚阻断的设备、或 manifest 损坏等严重告警时，本轮跳过删除（优先不误删）；
+    // 本机 blobsSeen 与全网 head 引用仍按正常口径保护，只是不执行任何回收。
+    const protectedListing = listingGcProtected(listing)
     const referenced = collectReferencedBlobIds(listing.devices)
     const localSeen = new Set(this.local.blobsSeen)
     const metas = await this.store.list(`${this.root}/blobs/`)
@@ -754,6 +926,9 @@ export class StorageSpace {
       group.size += Math.max(0, meta.size)
       if (meta.mtime > group.mtime) group.mtime = meta.mtime
       groups.set(head, group)
+    }
+    if (protectedListing) {
+      return { scanned: groups.size, protected: groups.size, deleted: 0, failed: 0, deletedBytes: 0, failures: [] }
     }
     const entries = [...groups.values()].map((group) => ({ blobId: group.blobId, mtime: group.mtime, size: group.size }))
     const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? opts.graceMs : this.gcGraceMs
@@ -781,6 +956,8 @@ export class StorageSpace {
   ): Promise<void> {
     const putConditional = this.store.putConditional?.bind(this.store)
     if (!putConditional) {
+      // 存储不实现条件写：降级为普通 PUT（不做互斥，依赖单实例发布），报告一次降级。
+      this.reportConditionalFallback('put-conditional-unsupported')
       await this.store.put(key, bytes, { contentType: 'application/json' })
       return
     }
@@ -792,7 +969,12 @@ export class StorageSpace {
         // 上一代已不在前缀：另一实例可能已换身份/发布，保守判冲突，不覆盖。
         throw new StorageSpaceError('manifest-conflict', 'previous head is missing; another writer may have published')
       }
-      if (meta.etag) ifMatch = meta.etag
+      if (meta.etag) {
+        ifMatch = meta.etag
+      } else {
+        // 上一代缺 ETag，无法构造 If-Match：退化为不带前置条件的条件写，报告一次降级。
+        this.reportConditionalFallback('previous-etag-missing')
+      }
     }
     const result = await putConditional(key, bytes, {
       contentType: 'application/json',
@@ -804,7 +986,46 @@ export class StorageSpace {
     }
   }
 
+  /** 条件写降级告警：每空间实例最多一次；优先走注入回调，缺省 console.warn 短码（不含凭据/内容）。 */
+  private reportConditionalFallback(reason: string): void {
+    if (this.conditionalFallbackReported) return
+    this.conditionalFallbackReported = true
+    if (this.onConditionalFallback) {
+      try {
+        this.onConditionalFallback(reason)
+      } catch {
+        /* 回调异常不阻塞发布 */
+      }
+    } else {
+      console.warn(`bz-sync: manifest conditional write degraded: ${reason}`)
+    }
+  }
+
+  /**
+   * 发布本机 manifest（条目 15 冲突当轮有界重试）：捕获 manifest-conflict 后重读本机前缀现状，
+   * 按 max(lastRev, remoteRev)+1 保持单调重试；超过次数仍冲突才抛出，且不推进 lastRev/lastHead/lastContentHash。
+   * 非冲突错误（blob 源缺失/不符、网络/传输错误等）原样抛出，不重试。
+   */
   async publishOwn(
+    manifest: Manifest,
+    blobBytes: (sha256: string) => Promise<Uint8Array | null>,
+    hooks?: PublishOwnHooks,
+  ): Promise<PublishResult> {
+    let attempt = 0
+    for (;;) {
+      try {
+        return await this.publishOwnOnce(manifest, blobBytes, hooks)
+      } catch (error) {
+        const conflict = error instanceof StorageSpaceError && error.code === 'manifest-conflict'
+        if (!conflict || attempt >= this.manifestConflictRetries) throw error
+        attempt += 1
+        // 重读本机前缀现状：另一实例可能已发新代；prev head 的最新 ETag 在条件写内重新 HEAD 取。
+        await this.ownManifestNames()
+      }
+    }
+  }
+
+  private async publishOwnOnce(
     manifest: Manifest,
     blobBytes: (sha256: string) => Promise<Uint8Array | null>,
     hooks?: PublishOwnHooks,

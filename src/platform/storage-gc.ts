@@ -42,6 +42,23 @@ export interface GcResult {
   failures: GcFailure[]
 }
 
+/** GC 暂停保护的严重告警码：manifest 损坏（最新/回退代都无法得到可信 head，引用集不可靠）。 */
+const GC_SEVERE_WARNING_CODES = new Set(['manifest-corrupt'])
+
+export interface GcProtectedListing {
+  blocked: readonly unknown[]
+  warnings: ReadonlyArray<{ code: string }>
+}
+
+/**
+ * 清单是否需要暂停本轮 GC：存在被回滚阻断的设备（blocked，其引用未进受保护集），
+ * 或含损坏 manifest 等严重告警。命中时优先不误删，整轮保留全部扫描对象。
+ */
+export function listingGcProtected(listing: GcProtectedListing): boolean {
+  if (Array.isArray(listing.blocked) && listing.blocked.length > 0) return true
+  return (listing.warnings ?? []).some((warning) => GC_SEVERE_WARNING_CODES.has(warning.code))
+}
+
 /** 从全网清单收集被引用的 blobId（文件 hash 与记录 hash 都经 manifest.blobIds 映射到地址）。 */
 export function collectReferencedBlobIds(devices: GcManifestDevice[]): Set<string> {
   const referenced = new Set<string>()
