@@ -6,6 +6,7 @@
  * 房间工厂通过注入传入，核心与测试都不直接依赖 Trystero 包。
  */
 import type { HttpFn } from './client'
+import { planRelayCandidates, toIceServers, type TurnConfig } from './relay-fallback'
 
 export interface BridgeRequest {
   headers: Record<string, string>
@@ -38,6 +39,8 @@ export interface P2pLinkOptions {
   password: string
   appId?: string
   relayUrls?: string[]
+  /** TURN 中继凭据（审计项 6）；作为信号 broker 失败后的兜底回退。 */
+  turn?: TurnConfig
   maxReceiveBytes?: number
 }
 
@@ -97,13 +100,17 @@ export class P2pLink {
     if (this.room || this.closed) return
     this.phase = 'starting'
     const configuredRelays = (this.opts.relayUrls ?? []).map((url) => url.trim()).filter(Boolean)
+    const candidates = planRelayCandidates(configuredRelays, this.opts.turn)
+    const signalUrls = candidates.filter((c) => c.kind === 'signal').map((c) => c.url)
+    const iceServers = toIceServers(candidates)
     const config = {
       appId: this.opts.appId ?? DEFAULT_APP_ID,
       password: this.opts.password,
       relayConfig: {
-        urls: configuredRelays.length > 0 ? configuredRelays : DEFAULT_RELAY_URLS,
+        urls: signalUrls.length > 0 ? signalUrls : DEFAULT_RELAY_URLS,
         warnOnRelayFailure: false,
       },
+      ...(iceServers.length > 0 ? { iceServers } : {}),
       maxReceiveBytes: this.opts.maxReceiveBytes ?? DEFAULT_MAX_RECEIVE,
     }
     const room = this.join(config, this.opts.roomId)

@@ -17,7 +17,9 @@ import {
 import { sha256 } from '../core/hash'
 import { utf8Encode } from '../core/bytes'
 import { type Manifest, type Platform } from '../core/types'
-import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame, type WsPair } from '../core/ws-protocol'
+import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame, type WsNotifyKind, type WsPair } from '../core/ws-protocol'
+import { InFlightRegistry } from '../core/ws-framing'
+import { LockHeartbeat } from '../core/lock-heartbeat'
 import {
   BasePeerClient,
   SyncHttpError,
@@ -29,6 +31,14 @@ export interface WsClientOptions extends BaseClientOptions {
   path?: string
   reconnect?: boolean
   onStatus?: (status: 'connecting' | 'open' | 'closed') => void
+  /** 收到服务端主动推送通知（审计项 1）。 */
+  onNotify?: (kind: WsNotifyKind) => void
+  /** 保活 ping 周期（ms）；缺省 30s。 */
+  pingIntervalMs?: number
+  /** 持锁续租心跳周期（ms）；缺省 30s。 */
+  heartbeatIntervalMs?: number
+  /** 流水线在途请求上限（审计项 2）。 */
+  maxInFlight?: number
 }
 
 export interface WsPairOptions {
@@ -57,6 +67,7 @@ interface PendingCall {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: number
+  flightId: string
 }
 
 export class WsPeerClient extends BasePeerClient<WsClientOptions> {
@@ -72,6 +83,15 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   private reconnectTimer: number | null = null
   private reconnectDelay = 1_000
   private closedByUser = false
+  private keepaliveTimer: number | null = null
+  private lockHeartbeat: LockHeartbeat | null = null
+  private readonly inFlight: InFlightRegistry
+  private subscribed = false
+
+  constructor(opts: WsClientOptions) {
+    super(opts)
+    this.inFlight = new InFlightRegistry(opts.maxInFlight)
+  }
 
   get peerId(): string {
     return this.peerIdValue
@@ -135,6 +155,60 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     return this.connectPromise
   }
 
+  /** 鉴权成功后订阅服务端推送并启动保活；重连 ready 后会再次执行（幂等）。 */
+  private subscribeAndKeepalive(): void {
+    if (this.subscribed) return
+    this.subscribed = true
+    try {
+      this.socket?.send(encodeWsFrame({ t: 'subscribe' }))
+    } catch {
+      /* 连接即将关闭 */
+    }
+    this.startKeepalive()
+  }
+
+  private startKeepalive(): void {
+    this.stopKeepalive()
+    const interval = this.opts.pingIntervalMs ?? 30_000
+    this.keepaliveTimer = window.setInterval(() => {
+      if (!this.authed || !this.socket || this.socket.readyState !== 1) return
+      try {
+        this.socket.send(encodeWsFrame({ t: 'ping' }))
+      } catch {
+        /* 下一轮保活再试 */
+      }
+    }, interval)
+    ;(this.keepaliveTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer !== null) {
+      window.clearInterval(this.keepaliveTimer)
+      this.keepaliveTimer = null
+    }
+  }
+
+  private startLockHeartbeat(): void {
+    this.stopLockHeartbeat()
+    const interval = this.opts.heartbeatIntervalMs ?? 30_000
+    this.lockHeartbeat = new LockHeartbeat({
+      intervalMs: interval,
+      renew: () =>
+        this
+          .call<{ ok: boolean }>({ op: 'ping' })
+          .then(() => true)
+          .catch(() => false),
+      maxFailures: 3,
+      onExpire: () => this.stopLockHeartbeat(),
+    })
+    this.lockHeartbeat.start()
+  }
+
+  private stopLockHeartbeat(): void {
+    this.lockHeartbeat?.release()
+    this.lockHeartbeat = null
+  }
+
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return
     const delay = this.reconnectDelay
@@ -177,6 +251,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
   private rejectAllCalls(code: string): void {
     for (const [, call] of this.pendingCalls) {
       window.clearTimeout(call.timer)
+      this.inFlight.release(call.flightId)
       call.reject(new SyncHttpError(code))
     }
     this.pendingCalls.clear()
@@ -190,8 +265,14 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         this.authed = true
         this.peerIdValue = frame.peerId
         this.reconnectDelay = 1_000
+        this.subscribed = false
         this.opts.onStatus?.('open')
         this.settleConnect()
+        this.subscribeAndKeepalive()
+        return
+
+      case 'notify':
+        this.opts.onNotify?.(frame.kind)
         return
 
       case 'res': {
@@ -199,6 +280,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         if (!call) return
         this.pendingCalls.delete(frame.id)
         window.clearTimeout(call.timer)
+        this.inFlight.release(call.flightId)
         if (!frame.ok) {
           call.reject(new SyncHttpError(frame.error || 'server-error'))
           return
@@ -240,6 +322,12 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     await this.connect()
     const socket = this.socket
     if (!socket || socket.readyState !== 1) throw new SyncHttpError('not-connected')
+    let flightId: string
+    try {
+      flightId = this.inFlight.acquire()
+    } catch {
+      throw new SyncHttpError('pipeline-full')
+    }
     const key = this.opts.encryption ? keyFromToken(this.opts.token) : null
     const body = await sealValue(payload, key)
     const id = `w${++this.seq}`
@@ -248,8 +336,10 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     const timeout = this.opts.timeoutMs ?? 30_000
 
     return new Promise<T>((resolve, reject) => {
+      const release = (): void => this.inFlight.release(flightId)
       const timer = window.setTimeout(() => {
         this.pendingCalls.delete(id)
+        release()
         reject(new SyncHttpError('timeout'))
       }, timeout)
       ;(timer as unknown as { unref?: () => void }).unref?.()
@@ -257,12 +347,14 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
         resolve: resolve as (value: unknown) => void,
         reject,
         timer,
+        flightId,
       })
       try {
         socket.send(encodeWsFrame({ t: 'req', id, nonce, ts, body }))
       } catch {
         this.pendingCalls.delete(id)
         window.clearTimeout(timer)
+        release()
         reject(new SyncHttpError('network'))
       }
     })
@@ -270,6 +362,9 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
 
   close(): void {
     this.closedByUser = true
+    this.stopLockHeartbeat()
+    this.stopKeepalive()
+    this.subscribed = false
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     if (this.connectTimer) window.clearTimeout(this.connectTimer)
@@ -280,6 +375,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.connectReject = null
     if (reject) reject(new SyncHttpError('closed'))
     this.rejectAllCalls('closed')
+    this.inFlight.drain()
     try {
       this.socket?.close()
     } catch {
@@ -290,6 +386,18 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
 
   get connected(): boolean {
     return this.authed && this.socket?.readyState === 1
+  }
+
+  /** 持锁期间启动续租心跳；解锁/关闭时停止（审计项 3）。 */
+  override async lock(): Promise<boolean> {
+    const ok = await super.lock()
+    if (ok) this.startLockHeartbeat()
+    return ok
+  }
+
+  override async unlock(): Promise<void> {
+    this.stopLockHeartbeat()
+    await super.unlock()
   }
 }
 
