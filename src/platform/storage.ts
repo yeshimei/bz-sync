@@ -4,7 +4,7 @@
  */
 import { randomHex } from '../core/crypto'
 import { toBase64, fromBase64, utf8Decode, utf8Encode } from '../core/bytes'
-import type { ConflictRecord, DeletionBatch, LedgerEntry, VersionEntry } from '../core/types'
+import type { ConflictKind, ConflictRecord, DeletionBatch, LedgerEntry, VersionEntry } from '../core/types'
 import { parentDir, type FilePort } from './file-port'
 
 export class PluginStore {
@@ -169,6 +169,28 @@ export class BlobStore {
   }
 }
 
+/**
+ * 同源指纹：同根因冲突跨轮次/跨 peer 只看 kind/path/子路径/记录 id/两侧内容哈希，
+ * 不看 peerId。指纹一致即视为同一冲突的副本，用于去重与关闭同源。
+ */
+export function conflictRootKey(
+  record: Pick<
+    ConflictRecord,
+    'kind' | 'path' | 'recordId' | 'subPath' | 'localHash' | 'remoteHash' | 'baseHash' | 'fingerprint'
+  >,
+): string {
+  if (record.fingerprint) return record.fingerprint
+  return [
+    record.kind,
+    record.path,
+    record.recordId ?? '',
+    record.subPath ?? '',
+    record.localHash ?? '',
+    record.remoteHash ?? '',
+    record.baseHash ?? '',
+  ].join('|')
+}
+
 export class ConflictStore {
   private store: PluginStore
   private items: ConflictRecord[] = []
@@ -181,11 +203,11 @@ export class ConflictStore {
   async load(): Promise<void> {
     if (this.loaded) return
     this.items = await this.store.readJson<ConflictRecord[]>('conflicts/index.json', [])
-    // 旧版本可能在轮询里重复登记同一处冲突：同一条只留最新的一条
+    // 旧版本可能在轮询里重复登记同一处冲突：同源只留最新的一条（跨 peer 也去重）
     const seen = new Set<string>()
     this.items = this.items.filter((item) => {
       if (item.status !== 'open') return true
-      const key = `${item.kind}|${item.path}|${item.recordId ?? ''}|${item.peerId}`
+      const key = conflictRootKey(item)
       if (seen.has(key)) return false
       seen.add(key)
       return true
@@ -205,6 +227,12 @@ export class ConflictStore {
     return this.items.find((item) => item.id === id)
   }
 
+  /** 找一条同源的待处理冲突（跨 peer）；没有返回 undefined。 */
+  findOpenByRoot(record: Pick<ConflictRecord, 'kind' | 'path' | 'recordId' | 'subPath' | 'localHash' | 'remoteHash' | 'baseHash' | 'fingerprint'>): ConflictRecord | undefined {
+    const key = conflictRootKey(record)
+    return this.items.find((item) => item.status === 'open' && conflictRootKey(item) === key)
+  }
+
   private async save(): Promise<void> {
     await this.store.writeJson('conflicts/index.json', this.items)
   }
@@ -214,8 +242,12 @@ export class ConflictStore {
     contents?: { base?: Uint8Array | null; local?: Uint8Array | null; remote?: Uint8Array | null },
   ): Promise<ConflictRecord> {
     await this.load()
+    const fingerprint = conflictRootKey(record)
+    // 同源已存在待处理副本：不重复生成，返回既有条目（跨轮次/跨 peer 去重）
+    const existing = this.findOpenByRoot({ ...record, fingerprint })
+    if (existing) return existing
     const id = `${Date.now().toString(36)}-${randomHex(4)}`
-    const item: ConflictRecord = { ...record, id, createdAt: Date.now(), status: 'open' }
+    const item: ConflictRecord = { ...record, fingerprint, id, createdAt: Date.now(), status: 'open' }
     this.items.push(item)
     if (contents?.base) await this.store.writeBinary(`conflicts/${id}/base`, contents.base)
     if (contents?.local) await this.store.writeBinary(`conflicts/${id}/local`, contents.local)
@@ -228,26 +260,132 @@ export class ConflictStore {
     return this.store.readBinary(`conflicts/${id}/${which}`)
   }
 
-  async markResolved(id: string, resolution: ConflictRecord['resolution']): Promise<void> {
+  /**
+   * 标记解决；cascade=true（默认）时同时关闭同一根因的所有同源副本。
+   * 只动待处理条目，已解决/新产生的其它条目不受影响。
+   */
+  async markResolved(id: string, resolution: ConflictRecord['resolution'], opts: { cascade?: boolean } = {}): Promise<void> {
     const item = this.find(id)
     if (!item) return
-    item.status = 'resolved'
-    item.resolution = resolution
-    item.resolvedAt = Date.now()
+    const cascade = opts.cascade !== false
+    const key = conflictRootKey(item)
+    const now = Date.now()
+    for (const sibling of this.items) {
+      if (sibling.status !== 'open') continue
+      if (sibling.id !== id && !(cascade && conflictRootKey(sibling) === key)) continue
+      sibling.status = 'resolved'
+      sibling.resolution = resolution
+      sibling.resolvedAt = now
+    }
     await this.save()
   }
 
-  async remove(id: string): Promise<void> {
-    this.items = this.items.filter((item) => item.id !== id)
-    await this.store.remove(`conflicts/${id}/base`)
-    await this.store.remove(`conflicts/${id}/local`)
-    await this.store.remove(`conflicts/${id}/remote`)
+  /** 移除冲突；cascade=true（默认）时一并移除同源副本。 */
+  async remove(id: string, opts: { cascade?: boolean } = {}): Promise<void> {
+    const item = this.find(id)
+    if (!item) return
+    const cascade = opts.cascade !== false
+    const key = conflictRootKey(item)
+    const doomed = this.items.filter(
+      (sibling) => sibling.id === id || (cascade && conflictRootKey(sibling) === key),
+    )
+    for (const sibling of doomed) {
+      await this.store.remove(`conflicts/${sibling.id}/base`)
+      await this.store.remove(`conflicts/${sibling.id}/local`)
+      await this.store.remove(`conflicts/${sibling.id}/remote`)
+    }
+    const doomedIds = new Set(doomed.map((sibling) => sibling.id))
+    this.items = this.items.filter((sibling) => !doomedIds.has(sibling.id))
     await this.save()
   }
 
   async clearResolved(): Promise<void> {
     const resolved = this.items.filter((item) => item.status === 'resolved')
-    for (const item of resolved) await this.remove(item.id)
+    for (const item of resolved) await this.remove(item.id, { cascade: false })
+  }
+
+  /**
+   * 自动清理已解决冲突：只摘掉超过保留期（maxAgeMs）的 resolved 条目，
+   * open 条目与新产生冲突一律不动。返回本次清理条数。
+   */
+  pruneResolved(maxAgeMs: number, now: number = Date.now()): number {
+    const cutoff = now - Math.max(0, Math.floor(maxAgeMs))
+    const doomed = this.items.filter((item) => item.status === 'resolved' && (item.resolvedAt ?? item.createdAt) <= cutoff)
+    if (doomed.length === 0) return 0
+    for (const sibling of doomed) {
+      void this.store.remove(`conflicts/${sibling.id}/base`)
+      void this.store.remove(`conflicts/${sibling.id}/local`)
+      void this.store.remove(`conflicts/${sibling.id}/remote`)
+    }
+    const doomedIds = new Set(doomed.map((sibling) => sibling.id))
+    this.items = this.items.filter((sibling) => !doomedIds.has(sibling.id))
+    void this.save()
+    return doomed.length
+  }
+}
+
+/** 忽略记忆条目：按 kind/path/recordId/subPath 持久化，避免同一忽略冲突反复冒泡。 */
+export interface IgnoredConflict {
+  kind: ConflictKind
+  path: string
+  recordId?: string
+  subPath?: string
+  at: number
+}
+
+const IGNORE_STORE_KEY = 'conflicts/ignored.json'
+const IGNORE_MAX_ENTRIES = 500
+
+/**
+ * 冲突忽略记忆：忽略过的冲突按位置/子路径签名持久生效；重载后同根因冲突不再冒泡。
+ * 只存本机签名，不进笔记库、不同步。
+ */
+export class ConflictIgnoreStore {
+  private store: PluginStore
+  private items: IgnoredConflict[] = []
+  private loaded = false
+
+  constructor(store: PluginStore) {
+    this.store = store
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded) return
+    const raw = await this.store.readJson<IgnoredConflict[]>(IGNORE_STORE_KEY, [])
+    this.items = Array.isArray(raw)
+      ? raw.filter((entry) => entry && typeof entry.kind === 'string' && typeof entry.path === 'string')
+      : []
+    this.loaded = true
+  }
+
+  private signature(record: Pick<IgnoredConflict, 'kind' | 'path' | 'recordId' | 'subPath'>): string {
+    return [record.kind, record.path, record.recordId ?? '', record.subPath ?? ''].join('|')
+  }
+
+  /** 记录一条忽略签名（去重；超上限按 FIFO 裁剪最旧条目）。 */
+  async remember(record: Pick<IgnoredConflict, 'kind' | 'path' | 'recordId' | 'subPath'>): Promise<void> {
+    await this.load()
+    const key = this.signature(record)
+    if (this.items.some((entry) => this.signature(entry) === key)) return
+    this.items.push({ ...record, at: Date.now() })
+    if (this.items.length > IGNORE_MAX_ENTRIES) this.items = this.items.slice(-IGNORE_MAX_ENTRIES)
+    await this.store.writeJson(IGNORE_STORE_KEY, this.items)
+  }
+
+  /** 是否存在匹配的忽略签名（不看 peerId）。 */
+  isIgnored(record: Pick<IgnoredConflict, 'kind' | 'path' | 'recordId' | 'subPath'>): boolean {
+    const key = this.signature(record)
+    return this.items.some((entry) => this.signature(entry) === key)
+  }
+
+  /** 记录被重新解决/复活后可解除忽略（当前流程不调用，保留给后续扩展）。 */
+  async forget(record: Pick<IgnoredConflict, 'kind' | 'path' | 'recordId' | 'subPath'>): Promise<void> {
+    await this.load()
+    const key = this.signature(record)
+    const next = this.items.filter((entry) => this.signature(entry) !== key)
+    if (next.length === this.items.length) return
+    this.items = next
+    await this.store.writeJson(IGNORE_STORE_KEY, this.items)
   }
 }
 
