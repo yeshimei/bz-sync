@@ -952,4 +952,17 @@ export const zh: Record<string, string> = {
   "preflight.quotaPlaceholder": "留空 = 不设限，例如 3",
   "preflight.note": "预检只读统计，不会上传任何文件；确认后才开始同步，容量保护线默认在上限的 90%。",
   "preflight.start": "开始同步",
+
+  "security.loopbackPlaintext": "回环明文仅本机开发可用；连接真实设备请启用 TLS",
+  "security.plaintextNonLoopback": "非回环地址禁止明文传输凭据；请使用 TLS（wss/https）",
+  "security.unknownScheme": "无法识别的传输地址",
+  "security.insecureCredential": "凭据不能通过明文非回环地址传输",
+  "settings.transport.tlsName": "启用 TLS 加密传输",
+  "settings.transport.tlsDesc": "配齐证书与私钥后启用 wss/https；未配齐时非回环连接按明文强告警处理",
+  "settings.transport.allowLoopbackHttp": "允许回环明文（仅开发调试）",
+  "settings.transport.allowLoopbackHttpDesc": "仅 127.0.0.1 / localhost 明文放行；真实局域网与公网仍禁止明文传凭据",
+  "settings.discovery.segments": "自定义探测网段",
+  "settings.discovery.segmentsDesc": "每行一个私有 IPv4 /24 前缀（如 192.168.10），用于主动探测附近设备",
+  "settings.p2p.turn": "TURN 中继",
+  "settings.p2p.turnDesc": "信号 broker 失败后经 TURN 兜底穿透；凭据存入安全存储，不进日志",
 }
