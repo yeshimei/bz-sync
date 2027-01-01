@@ -5,6 +5,7 @@
  * - 兼容旧格式：小块仍走单对象信封；分块只在超过阈值时启用，旧单块对象由上层按 BZSB1/BZSE1 读取。
  */
 import { sha256 } from '../core/hash'
+import type { EnvelopeCompression } from './storage-crypto'
 
 export const DEFAULT_CHUNK_BYTES = 256 * 1024
 /** 分块启用阈值：超过该大小才切分；之下走单对象，避免小对象拆成多个请求 */
@@ -124,4 +125,81 @@ export function planPartResume(
     else missing.push(chunk.index)
   }
   return { existing, missing }
+}
+
+// ───────────────────────── 分块索引信封载荷（条目 10） ─────────────────────────
+
+const HEX64_RE = /^[0-9a-f]{64}$/
+
+/** 索引信封 JSON：版本/压缩标记/块大小/总长/整体摘要 + 每块描述（与 chunkPlaintext 产出一致）。 */
+export interface ChunkIndexPayload {
+  v: 1
+  alg: EnvelopeCompression
+  chunkSize: number
+  totalLength: number
+  totalSha256: string
+  parts: ChunkDescriptor[]
+}
+
+/** 由切分规划生成索引载荷；压缩标记与分块信封保持一致（条目 12）。 */
+export function buildChunkIndex(plan: ChunkedPlaintext, alg: EnvelopeCompression): ChunkIndexPayload {
+  return {
+    v: 1,
+    alg,
+    chunkSize: plan.chunks.length > 0 ? plan.chunks[0]!.length : DEFAULT_CHUNK_BYTES,
+    totalLength: plan.totalLength,
+    totalSha256: plan.totalSha256,
+    parts: plan.chunks.map((chunk) => ({ ...chunk })),
+  }
+}
+
+/** 索引解析后的校验结果：组装阶段直接复用 ChunkedPlaintext 描述。 */
+export interface ParsedChunkIndex extends ChunkedPlaintext {
+  alg: EnvelopeCompression
+  chunkSize: number
+}
+
+function isPlain(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 严格解析并校验索引 JSON：版本/块大小/总长/摘要/逐块序号与区间一致；任一不满足抛 Error（安全短码前缀）。
+ * 不做任何容错补齐——损坏索引按失败处理，由上层丢弃本轮并报错。
+ */
+export function parseChunkIndex(raw: unknown): ParsedChunkIndex {
+  if (!isPlain(raw)) throw new Error('index-format')
+  if (raw.v !== 1) throw new Error('index-format')
+  const alg: EnvelopeCompression = raw.alg === 'deflate' ? 'deflate' : 'none'
+  const chunkSize = raw.chunkSize
+  const totalLength = raw.totalLength
+  const totalSha256 = raw.totalSha256
+  if (
+    typeof chunkSize !== 'number' || !Number.isInteger(chunkSize) || chunkSize <= 0 ||
+    typeof totalLength !== 'number' || !Number.isInteger(totalLength) || totalLength < 0 ||
+    typeof totalSha256 !== 'string' || !HEX64_RE.test(totalSha256) ||
+    !Array.isArray(raw.parts)
+  ) {
+    throw new Error('index-format')
+  }
+  const partsUnknown = raw.parts as unknown[]
+  const chunks: ChunkDescriptor[] = []
+  let offset = 0
+  for (let i = 0; i < partsUnknown.length; i += 1) {
+    const item = partsUnknown[i]
+    if (!isPlain(item)) throw new Error('index-format')
+    const { index, start, end, length, sha256: digest } = item
+    if (
+      typeof index !== 'number' || index !== i ||
+      typeof start !== 'number' || start !== offset ||
+      typeof end !== 'number' || typeof length !== 'number' || end !== start + length ||
+      length <= 0 || typeof digest !== 'string' || !HEX64_RE.test(digest)
+    ) {
+      throw new Error('index-format')
+    }
+    chunks.push({ index, start, end, length, sha256: digest })
+    offset = end
+  }
+  if (offset !== totalLength) throw new Error('index-format')
+  return { alg, chunkSize, chunks, totalLength, totalSha256 }
 }

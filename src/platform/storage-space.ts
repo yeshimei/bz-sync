@@ -10,17 +10,22 @@
  */
 import { randomHex } from '../core/crypto'
 import { sha256 } from '../core/hash'
-import { utf8Encode } from '../core/bytes'
+import { utf8Decode, utf8Encode } from '../core/bytes'
 import type { Manifest, Platform } from '../core/types'
 import type { PluginStore } from './storage'
 import { isValidStorageConfigId } from '../core/settings'
 import type { RemoteObjectMeta, RemoteStore } from './remote-store'
 import {
+  blobIdFor,
   isBlobId,
   isValidSpaceId,
   openBlob,
+  openBlobIndex,
+  openBlobPart,
   parseSpaceCode,
   sealBlob,
+  sealBlobIndex,
+  sealBlobPart,
   SPACE_KEY_BYTES,
   type EnvelopeCompression,
 } from './storage-crypto'
@@ -41,6 +46,15 @@ import {
   runGcDeletes,
   type GcResult,
 } from './storage-gc'
+import {
+  assembleChunks,
+  buildChunkIndex,
+  chunkPlaintext,
+  parseChunkIndex,
+  DEFAULT_CHUNK_BYTES,
+  SEGMENT_THRESHOLD_BYTES,
+} from './storage-chunk'
+import { mapLimit } from './storage-concurrency'
 
 export type StorageSpaceErrorCode =
   | 'blob-missing'
@@ -222,6 +236,12 @@ export interface StorageSpaceOptions {
   compression?: EnvelopeCompression
   /** GC 年轻对象保护窗口（毫秒）；缺省 5 分钟。条目 8。 */
   gcGraceMs?: number
+  /** 分块明文字节数（条目 10）；缺省 DEFAULT_CHUNK_BYTES，测试可调小 */
+  chunkBytes?: number
+  /** 超过该明文字节数才走分块布局；缺省 SEGMENT_THRESHOLD_BYTES，测试可调小 */
+  segmentThresholdBytes?: number
+  /** 出站 blob 上传受控并发（条目 11）；缺省 4，上限 16 */
+  blobConcurrency?: number
 }
 
 export interface StorageDeviceHead {
@@ -256,6 +276,8 @@ export interface PublishOwnHooks {
 }
 
 const MANIFEST_TAIL_RE = /^([0-9a-f]{16})\/manifests\/(m-\d{12}-[0-9a-f]{8}\.json)$/
+/** 分块密文对象名：`part-000000`（序号零填充 6 位，字典序与序号一致） */
+const PART_KEY_RE = /^part-(\d{6,})$/
 
 /** 稳定序列化（对象 key 排序）——用于"内容没变不发布"的哈希。 */
 function stableStringify(value: unknown): string {
@@ -299,6 +321,9 @@ export class StorageSpace {
   private readonly manifestKeep: number
   private readonly compression: EnvelopeCompression
   private readonly gcGraceMs: number
+  private readonly chunkBytes: number
+  private readonly segmentThreshold: number
+  private readonly blobConcurrency: number
 
   constructor(options: StorageSpaceOptions) {
     const parsed = parseSpaceCode(options.spaceCode)
@@ -328,6 +353,20 @@ export class StorageSpace {
       typeof options.gcGraceMs === 'number' && Number.isFinite(options.gcGraceMs) && options.gcGraceMs >= 0
         ? Math.floor(options.gcGraceMs)
         : 5 * 60 * 1000
+    this.chunkBytes =
+      typeof options.chunkBytes === 'number' && Number.isInteger(options.chunkBytes) && options.chunkBytes > 0
+        ? options.chunkBytes
+        : DEFAULT_CHUNK_BYTES
+    this.segmentThreshold =
+      typeof options.segmentThresholdBytes === 'number' &&
+      Number.isFinite(options.segmentThresholdBytes) &&
+      options.segmentThresholdBytes >= 0
+        ? Math.floor(options.segmentThresholdBytes)
+        : SEGMENT_THRESHOLD_BYTES
+    this.blobConcurrency = Math.max(
+      1,
+      Math.min(16, Math.floor(options.blobConcurrency ?? 4)),
+    )
   }
 
   get selfDeviceId(): string {
@@ -340,6 +379,16 @@ export class StorageSpace {
 
   blobKey(blobId: string): string {
     return `${this.root}/blobs/${blobId}`
+  }
+
+  /** 分块索引对象 key（条目 10 提交点：parts 全部就位后最后写 index） */
+  blobIndexKey(blobId: string): string {
+    return `${this.root}/blobs/${blobId}/index`
+  }
+
+  /** 分块密文对象 key（part 序号零填充 6 位，字典序与序号一致） */
+  blobPartKey(blobId: string, partIndex: number): string {
+    return `${this.root}/blobs/${blobId}/part-${String(partIndex).padStart(6, '0')}`
   }
 
   manifestDir(deviceId: string): string {
@@ -400,9 +449,43 @@ export class StorageSpace {
 
   // ───────────────────────────── blob ─────────────────────────────
 
-  /** 按 HMAC blobId 取 blob：GET → openBlob（解密+重算 blobId 校验）→ 可选 sha256 校验。缺对象 → blob-missing */
+  /** 按 HMAC blobId 取 blob：分块布局逐块解密组装；旧单对象布局（BZSB1/BZSE1）继续可读。缺对象 → blob-missing */
   async getBlob(blobId: string, expectedSha256?: string): Promise<Uint8Array> {
     if (!isBlobId(blobId)) throw new StorageSpaceError('blob-id-missing', 'blob id is not 64 lowercase hex')
+    // 条目 10：先探测分块索引；存在即走分块布局
+    const indexMeta = await this.store.head(this.blobIndexKey(blobId))
+    if (indexMeta) {
+      const indexObject = await this.store.get(this.blobIndexKey(blobId))
+      if (!indexObject) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} index is missing`)
+      const parsed = parseChunkIndex(
+        JSON.parse(utf8Decode(await openBlobIndex(this.spaceKey, this.spaceId, blobId, indexObject.bytes))),
+      )
+      const settled = await mapLimit(parsed.chunks, this.blobConcurrency, async (descriptor) => {
+        const part = await this.store.get(this.blobPartKey(blobId, descriptor.index))
+        if (!part) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} part ${descriptor.index} is missing`)
+        const data = await openBlobPart(
+          this.spaceKey,
+          this.spaceId,
+          blobId,
+          descriptor.index,
+          part.bytes,
+          { maxPlaintextBytes: parsed.totalLength },
+        )
+        return { index: descriptor.index, data }
+      })
+      const failed = settled.find((item) => !item.ok)
+      if (failed) throw failed.error instanceof Error ? failed.error : new Error(String(failed.error))
+      const plaintext = await assembleChunks(
+        settled.map((item) => item.value!),
+        parsed,
+      )
+      if (expectedSha256 !== undefined && sha256(plaintext) !== expectedSha256) {
+        throw new StorageSpaceError('blob-hash-mismatch', `plaintext sha256 does not match manifest hash ${expectedSha256.slice(0, 8)}`)
+      }
+      return plaintext
+    }
+
+    // 旧单对象布局：BZSB1（无压缩）/ BZSE1（压缩）信封继续可读
     const object = await this.store.get(this.blobKey(blobId))
     if (!object) throw new StorageSpaceError('blob-missing', `blob ${blobId.slice(0, 8)} is missing`)
     const plaintext = await openBlob(this.spaceKey, this.spaceId, blobId, object.bytes)
@@ -420,21 +503,104 @@ export class StorageSpace {
     return this.getBlob(blobId, hash)
   }
 
-  /** 上传一个 blob（加密信封，按空间配置的压缩算法）；同 blobId 已在 blobsSeen 则跳过。返回 blobId 与明文 sha256。 */
-  async putBlob(plaintext: Uint8Array): Promise<{ blobId: string; sha256: string }> {
+  /**
+   * 上传一个 blob：按明文大小选布局（超过阈值走分块加密布局，否则单对象信封）；同 blobId 已在 blobsSeen 则跳过。
+   * 返回 blobId、明文 sha256 与本轮是否新上传。本地状态由调用方统一 saveLocal。
+   */
+  private async uploadPlaintext(
+    plaintext: Uint8Array,
+    hooks?: PublishOwnHooks,
+  ): Promise<{ blobId: string; sha256: string; uploaded: boolean }> {
     const hash = sha256(plaintext)
-    const sealed = await sealBlob(this.spaceKey, this.spaceId, plaintext, { alg: this.compression })
+    const blobId = await blobIdFor(this.spaceKey, this.spaceId, plaintext)
     const cached = this.local.blobIds[hash]
-    if (cached && cached !== sealed.blobId) {
+    if (cached && cached !== blobId) {
       throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
     }
-    if (!this.local.blobsSeen.includes(sealed.blobId)) {
-      await this.store.put(this.blobKey(sealed.blobId), sealed.bytes, { contentType: 'application/octet-stream' })
-      this.local.blobsSeen.push(sealed.blobId)
+    let uploaded = false
+    if (!this.local.blobsSeen.includes(blobId)) {
+      if (hooks?.shouldStop?.()) throw new Error('stopped')
+      if (plaintext.length > this.segmentThreshold) {
+        await this.uploadChunked(plaintext, blobId, hooks)
+      } else {
+        const sealed = await sealBlob(this.spaceKey, this.spaceId, plaintext, { alg: this.compression })
+        if (cached && cached !== sealed.blobId) {
+          throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
+        }
+        await this.store.put(this.blobKey(sealed.blobId), sealed.bytes, { contentType: 'application/octet-stream' })
+        hooks?.onUpload?.(sealed.bytes.length)
+      }
+      this.local.blobsSeen.push(blobId)
+      uploaded = true
     }
-    this.local.blobIds[hash] = sealed.blobId
+    this.local.blobIds[hash] = blobId
+    return { blobId, sha256: hash, uploaded }
+  }
+
+  /**
+   * 分块上传（条目 10）：已有且校验通过的 part 跳过（断点续传），缺失/损坏块有界并发重传；
+   * parts 全部就位后最后密封并写索引（提交点），失败不发布半成品索引。
+   */
+  private async uploadChunked(plaintext: Uint8Array, blobId: string, hooks?: PublishOwnHooks): Promise<void> {
+    const plan = await chunkPlaintext(plaintext, this.chunkBytes)
+    // WebDAV 需要逐级建集合；S3 无目录概念（ensureCollection 可选省略）
+    await this.store.ensureCollection?.(`${this.root}/blobs/${blobId}`)
+    const prefix = `${this.root}/blobs/${blobId}/`
+    const metas = await this.store.list(prefix)
+    const existing = new Map<number, RemoteObjectMeta>()
+    for (const meta of metas) {
+      const match = PART_KEY_RE.exec(meta.key.slice(prefix.length))
+      if (match) existing.set(Number(match[1]), meta)
+    }
+    const missing: number[] = []
+    for (const descriptor of plan.chunks) {
+      // 存在性按 head 判定；密文长度不等于明文长度，校验以整块 GET 解密 + 摘要为准
+      if (existing.has(descriptor.index)) {
+        const partObject = await this.store.get(this.blobPartKey(blobId, descriptor.index))
+        if (partObject) {
+          try {
+            const data = await openBlobPart(
+              this.spaceKey,
+              this.spaceId,
+              blobId,
+              descriptor.index,
+              partObject.bytes,
+              { maxPlaintextBytes: plan.totalLength },
+            )
+            if (data.length === descriptor.length && sha256(data) === descriptor.sha256) continue
+          } catch {
+            /* 校验失败 → 落入 missing 重传 */
+          }
+        }
+      }
+      missing.push(descriptor.index)
+    }
+    const settled = await mapLimit(missing, this.blobConcurrency, async (index) => {
+      const descriptor = plan.chunks[index]!
+      const slice = plaintext.subarray(descriptor.start, descriptor.end)
+      const { bytes } = await sealBlobPart(this.spaceKey, this.spaceId, blobId, index, slice, { alg: this.compression })
+      await this.store.put(this.blobPartKey(blobId, index), bytes, { contentType: 'application/octet-stream' })
+      hooks?.onUpload?.(bytes.length)
+    })
+    const failed = settled.find((item) => !item.ok)
+    if (failed) throw failed.error instanceof Error ? failed.error : new Error(String(failed.error))
+
+    // 提交点：parts 全部就位后最后密封并写索引；此前不留下任何可被解析的半成品索引
+    const indexPayload = buildChunkIndex(plan, this.compression)
+    const sealedIndex = await sealBlobIndex(
+      this.spaceKey,
+      this.spaceId,
+      blobId,
+      utf8Encode(JSON.stringify(indexPayload)),
+    )
+    await this.store.put(this.blobIndexKey(blobId), sealedIndex.bytes, { contentType: 'application/octet-stream' })
+  }
+
+  /** 上传一个 blob（加密信封，按空间配置的压缩算法）；同 blobId 已在 blobsSeen 则跳过。返回 blobId 与明文 sha256。 */
+  async putBlob(plaintext: Uint8Array): Promise<{ blobId: string; sha256: string }> {
+    const result = await this.uploadPlaintext(plaintext)
     await this.saveLocal()
-    return { blobId: sealed.blobId, sha256: hash }
+    return { blobId: result.blobId, sha256: result.sha256 }
   }
 
   // ───────────────────────────── 设备 manifest ─────────────────────────────
@@ -573,19 +739,32 @@ export class StorageSpace {
     const referenced = collectReferencedBlobIds(listing.devices)
     const localSeen = new Set(this.local.blobsSeen)
     const metas = await this.store.list(`${this.root}/blobs/`)
-    const entries = metas
-      .filter((meta) => meta.key.startsWith(`${this.root}/blobs/`))
-      .map((meta) => ({
-        blobId: meta.key.slice(meta.key.lastIndexOf('/') + 1),
-        mtime: meta.mtime,
-        size: meta.size,
-      }))
-      .filter((entry) => isBlobId(entry.blobId))
+    // 条目 10：分块布局按目录归组（`blobs/<blobId>/index` + `part-XXXXXX`），孤儿回收整组删除；
+    // 单对象布局（`blobs/<blobId>`）各自成组。part/index 子键不单独计数，用量仍按 manifest 汇总。
+    const blobsPrefix = `${this.root}/blobs/`
+    const groups = new Map<string, { blobId: string; mtime: number; size: number; keys: string[] }>()
+    for (const meta of metas) {
+      if (!meta.key.startsWith(blobsPrefix)) continue
+      const rel = meta.key.slice(blobsPrefix.length)
+      const slash = rel.indexOf('/')
+      const head = slash < 0 ? rel : rel.slice(0, slash)
+      if (!isBlobId(head)) continue
+      const group = groups.get(head) ?? { blobId: head, mtime: 0, size: 0, keys: [] }
+      group.keys.push(meta.key)
+      group.size += Math.max(0, meta.size)
+      if (meta.mtime > group.mtime) group.mtime = meta.mtime
+      groups.set(head, group)
+    }
+    const entries = [...groups.values()].map((group) => ({ blobId: group.blobId, mtime: group.mtime, size: group.size }))
     const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? opts.graceMs : this.gcGraceMs
     const plan = planGcBlobs(entries, referenced, localSeen, this.now(), graceMs)
+    const keysByBlob = new Map([...groups].map(([id, group]) => [id, group.keys]))
     return runGcDeletes(
       plan,
-      async (blobId) => this.store.delete(this.blobKey(blobId)),
+      async (blobId) => {
+        const keys = keysByBlob.get(blobId) ?? [this.blobKey(blobId)]
+        for (const key of keys) await this.store.delete(key)
+      },
       { concurrency: opts.concurrency, retries: opts.retries },
     )
   }
@@ -678,43 +857,34 @@ export class StorageSpace {
       for (const hash of Object.values(bucket)) addHash(hash)
     }
 
-    // 4) 先上传全部被引用 blob（验证本地源哈希），得到 sha256 → blobId 映射
+    // 4) 受控并发上传全部被引用 blob（条目 11）：错误隔离（单条失败不中断其余上传），
+    //    全部成功才继续写 manifest；失败不推进游标，已上传 blob 记入本地缓存供下轮幂等续传。
     const blobIds: Record<string, string> = {}
     let uploaded = 0
-    let changedBlobs = false
-    for (const hash of referenced) {
+    const settled = await mapLimit(referenced, this.blobConcurrency, async (hash) => {
       const cached = this.local.blobIds[hash]
-      if (cached && this.local.blobsSeen.includes(cached)) {
-        blobIds[hash] = cached
-        continue
-      }
+      if (cached && this.local.blobsSeen.includes(cached)) return { hash, blobId: cached, uploaded: false }
       const bytes = await blobBytes(hash)
       if (!bytes) {
-        if (changedBlobs) await this.saveLocal()
         throw new StorageSpaceError('blob-source-missing', `local bytes for ${hash.slice(0, 8)} are missing; refusing to publish`)
       }
       if (sha256(bytes) !== hash) {
-        if (changedBlobs) await this.saveLocal()
         throw new StorageSpaceError('blob-source-mismatch', `local bytes do not hash to ${hash.slice(0, 8)}; refusing to publish`)
       }
-      const sealed = await sealBlob(this.spaceKey, this.spaceId, bytes, { alg: this.compression })
-      if (cached && cached !== sealed.blobId) {
-        throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
-      }
-      if (!this.local.blobsSeen.includes(sealed.blobId)) {
-        if (hooks?.shouldStop?.()) {
-          // 已上传的 blob 记进本地缓存（下次不重传），本轮不写新 manifest
-          if (changedBlobs) await this.saveLocal()
-          throw new Error('stopped')
-        }
-        await this.store.put(this.blobKey(sealed.blobId), sealed.bytes, { contentType: 'application/octet-stream' })
-        this.local.blobsSeen.push(sealed.blobId)
-        uploaded += 1
-        changedBlobs = true
-        hooks?.onUpload?.(sealed.bytes.length)
-      }
-      this.local.blobIds[hash] = sealed.blobId
-      blobIds[hash] = sealed.blobId
+      const result = await this.uploadPlaintext(bytes, hooks)
+      return { hash, blobId: result.blobId, uploaded: result.uploaded }
+    })
+    const failed = settled.find((item) => !item.ok)
+    const changedBlobs = settled.some((item) => item.ok && item.value?.uploaded)
+    if (failed) {
+      // 已成功上传的 blob 已记进本地缓存；本轮不写新 manifest、不推进游标
+      if (changedBlobs) await this.saveLocal()
+      throw failed.error instanceof Error ? failed.error : new Error(String(failed.error))
+    }
+    for (const item of settled) {
+      if (!item.ok || !item.value) continue
+      blobIds[item.value.hash] = item.value.blobId
+      if (item.value.uploaded) uploaded += 1
     }
     if (changedBlobs) await this.saveLocal()
 
