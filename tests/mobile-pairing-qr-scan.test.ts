@@ -4,7 +4,6 @@ import type { TFn } from '../src/i18n'
 import { t as i18nT } from '../src/i18n'
 import type { PageCtx } from '../src/ui/contract'
 import type { SyncHost } from '../src/ui/host'
-import { QrScanModal } from '../src/ui/modals/qr-scan'
 import { PairQrModal } from '../src/ui/pair-qr'
 import { AddDeviceModal } from '../src/ui/modals/add-device'
 import { buildPairingLink } from '../src/core/pairing'
@@ -172,141 +171,6 @@ function makeValidLink(): string {
   })
 }
 
-describe('QrScanModal', () => {
-  it('shows camera-unsupported hint when camera/BarcodeDetector missing and pairs pasted link', async () => {
-    const link = makeValidLink()
-    const pairFromLink = vi.fn(async () => ({ ok: true }))
-    const onPaired = vi.fn()
-    const host = makeHost({ pairFromLink })
-    const m = new QrScanModal(host, { onPaired, getUserMedia: null, barcodeDetector: null })
-    const { el } = mountBzs(m)
-    await flush()
-
-    expect(el.textContent).toContain(uiT('pair.qrCameraUnsupported' as never))
-    const input = el.querySelector('input')!
-    input.value = link
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    findButton(el, uiT('pair.qrLinkConnect' as never)).click()
-    await flush()
-
-    expect(pairFromLink).toHaveBeenCalledWith(link)
-    expect(onPaired).toHaveBeenCalledTimes(1)
-  })
-
-  it('shows error text when pasted link pairing fails and stays open', async () => {
-    const pairFromLink = vi.fn(async () => ({ ok: false, error: '连接失败：配对码不对' }))
-    const onPaired = vi.fn()
-    const host = makeHost({ pairFromLink })
-    const m = new QrScanModal(host, { onPaired, getUserMedia: null, barcodeDetector: null })
-    const { el } = mountBzs(m)
-    await flush()
-
-    const input = el.querySelector('input')!
-    input.value = makeValidLink()
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-    findButton(el, uiT('pair.qrLinkConnect' as never)).click()
-    await flush()
-
-    expect(el.textContent).toContain('连接失败：配对码不对')
-    expect(onPaired).not.toHaveBeenCalled()
-  })
-
-  it('scans QR via injected camera + BarcodeDetector and pairs automatically', async () => {
-    vi.useFakeTimers()
-    const link = makeValidLink()
-    const stopTrack = vi.fn()
-    const stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream
-    const getUserMedia = vi.fn(async () => stream)
-    class FakeDetector {
-      async detect(): Promise<Array<{ rawValue: string }>> {
-        return [{ rawValue: link }]
-      }
-    }
-    const pairFromLink = vi.fn(async () => ({ ok: true }))
-    const onPaired = vi.fn()
-    const host = makeHost({ pairFromLink })
-    const m = new QrScanModal(host, { onPaired, getUserMedia, barcodeDetector: FakeDetector })
-    const { el } = mountBzs(m)
-    const video = el.querySelector('video')!
-    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
-    await vi.advanceTimersByTimeAsync(10)
-    await vi.advanceTimersByTimeAsync(500)
-    vi.useRealTimers()
-    await flush(10)
-
-    expect(getUserMedia).toHaveBeenCalledTimes(1)
-    expect(pairFromLink).toHaveBeenCalledWith(link)
-    expect(onPaired).toHaveBeenCalledTimes(1)
-    expect(stopTrack).toHaveBeenCalled()
-  })
-
-  it('falls back to in-page image decoding when BarcodeDetector is unavailable', async () => {
-    vi.useFakeTimers()
-    const link = makeValidLink()
-    const stopTrack = vi.fn()
-    const stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream
-    const getUserMedia = vi.fn(async () => stream)
-    const decodeImageData = vi.fn(() => link)
-    const pairFromLink = vi.fn(async () => ({ ok: true }))
-    const onPaired = vi.fn()
-    const host = makeHost({ pairFromLink })
-    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-      drawImage: vi.fn(),
-      getImageData: () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 }),
-    } as unknown as CanvasRenderingContext2D)
-    const m = new QrScanModal(host, { onPaired, getUserMedia, barcodeDetector: null, decodeImageData })
-    const { el } = mountBzs(m)
-    const video = el.querySelector('video')!
-    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
-    Object.defineProperty(video, 'videoWidth', { value: 640, configurable: true })
-    Object.defineProperty(video, 'videoHeight', { value: 480, configurable: true })
-    await vi.advanceTimersByTimeAsync(10)
-    await vi.advanceTimersByTimeAsync(500)
-    vi.useRealTimers()
-    await flush(10)
-
-    expect(decodeImageData).toHaveBeenCalled()
-    expect(pairFromLink).toHaveBeenCalledWith(link)
-    expect(onPaired).toHaveBeenCalledTimes(1)
-    expect(stopTrack).toHaveBeenCalled()
-    ctxSpy.mockRestore()
-  })
-
-  it('shows permission denied hint when getUserMedia rejects', async () => {
-    const getUserMedia = vi.fn(async () => {
-      throw new Error('PermissionDeniedError')
-    })
-    class FakeDetector {
-      async detect(): Promise<Array<{ rawValue: string }>> {
-        return []
-      }
-    }
-    const host = makeHost()
-    const m = new QrScanModal(host, { getUserMedia, barcodeDetector: FakeDetector })
-    const { el } = mountBzs(m)
-    await flush()
-    expect(el.textContent).toContain(uiT('pair.qrCameraDenied' as never))
-  })
-
-  it('stops tracks immediately if camera resolves after modal already closed', async () => {
-    let release!: (s: MediaStream) => void
-    const getUserMedia = vi.fn(() => new Promise<MediaStream>((res) => { release = res }))
-    const stopTrack = vi.fn()
-    class FakeDetector {
-      async detect(): Promise<Array<{ rawValue: string }>> {
-        return []
-      }
-    }
-    const host = makeHost()
-    const m = new QrScanModal(host, { getUserMedia, barcodeDetector: FakeDetector })
-    const { close } = mountBzs(m)
-    close()
-    release({ getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream)
-    await flush()
-    expect(stopTrack).toHaveBeenCalledTimes(1)
-  })
-})
-
 describe('PairQrModal mobile client view', () => {
   it('renders connect-to-PC guidance instead of noAddresses dead-end on phone without server', async () => {
     const link = makeValidLink()
@@ -318,6 +182,8 @@ describe('PairQrModal mobile client view', () => {
 
     expect(el.textContent).toContain(uiT('pair.qrClientHint' as never))
     expect(el.textContent).not.toContain(uiT('settings.server.noAddresses' as never))
+    // 应用内扫码入口已删除：弹窗只保留粘贴配对链接
+    expect(Array.from(el.querySelectorAll('button')).some((b) => (b.textContent || '').trim() === uiT('pair.qrTitle' as never))).toBe(false)
 
     // 空链接不调用 pairFromLink
     findButton(el, uiT('pair.qrLinkConnect' as never)).click()
@@ -337,21 +203,6 @@ describe('PairQrModal mobile client view', () => {
     await flush()
     close()
   })
-
-  it('opening scan modal from PairQrModal closes the underlying PairQrModal first (no stacked modals)', async () => {
-    const host = makeHost({ server: null })
-    const m = new PairQrModal(host)
-    const { el } = mountNative(m)
-    const openSpy = vi.spyOn(QrScanModal.prototype, 'open').mockImplementation(() => undefined)
-    const closeSpy = vi.spyOn(m, 'close')
-    try {
-      findButton(el, uiT('pair.qrTitle' as never)).click()
-      expect(closeSpy).toHaveBeenCalledTimes(1)
-      expect(openSpy).toHaveBeenCalledTimes(1)
-    } finally {
-      openSpy.mockRestore()
-    }
-  })
 })
 
 describe('AddDeviceModal 3-step wizard', () => {
@@ -359,29 +210,30 @@ describe('AddDeviceModal 3-step wizard', () => {
     return { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
   }
 
-  it('step 1 renders five ways, local client bar and view-my-QR footer; methods switch and change back', async () => {
+  it('step 1 renders four ways (no in-app scan), local client bar and view-my-QR footer; methods switch and change back', async () => {
     const showPairQr = vi.fn()
     const host = makeHost({ server: null, showPairQr })
     const m = new AddDeviceModal(makeCtx(host))
     const { el, close } = mountBzs(m)
     await flush()
 
-    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(4)
     expect(el.textContent).toContain(uiT('addWizard.way.nearby' as never))
     expect(el.textContent).toContain(uiT('addWizard.way.storage' as never))
+    expect(el.textContent).not.toContain(uiT('addWizard.way.scan' as never))
     expect(el.textContent).toContain(uiT('addWizard.localClient' as never))
 
     findButton(el, uiT('addWizard.viewMyQr' as never)).click()
     expect(showPairQr).toHaveBeenCalledTimes(1)
 
-    ;(Array.from(el.querySelectorAll<HTMLButtonElement>('.bz-sync-add-way'))[2]!).click()
+    ;(Array.from(el.querySelectorAll<HTMLButtonElement>('.bz-sync-add-way'))[1]!).click()
     await flush()
     expect(el.textContent).toContain(uiT('addWizard.codeLead' as never))
     expect(el.querySelector('.bz-sync-add-otp')).toBeTruthy()
 
     findButton(el, uiT('addWizard.changeMethod' as never)).click()
     await flush()
-    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(4)
     close()
   })
 
@@ -442,47 +294,5 @@ describe('AddDeviceModal 3-step wizard', () => {
     expect(pairWithPeer).toHaveBeenCalledWith(expect.objectContaining({ address: '192.168.1.45:8748', code: '482910' }))
     expect(host.addPeer).toHaveBeenCalledWith(expect.objectContaining({ id: 'pc-bare-1', address: '192.168.1.45:8748', transport: 'http' }))
     expect(inner.step).toBe(3)
-  })
-
-  it('scan step starts the camera, pairs automatically and enters the done step', async () => {
-    vi.useFakeTimers()
-    const link = makeValidLink()
-    const stopTrack = vi.fn()
-    const stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream
-    const getUserMedia = vi.fn(async () => stream)
-    class FakeDetector {
-      async detect(): Promise<Array<{ rawValue: string }>> {
-        return [{ rawValue: link }]
-      }
-    }
-    const pairFromLink = vi.fn(async () => ({ ok: true }))
-    const onPaired = vi.fn()
-    const host = makeHost({ server: null, pairFromLink })
-    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'scan', getUserMedia, barcodeDetector: FakeDetector, onPaired })
-    const { el } = mountBzs(m)
-    const video = el.querySelector('video')!
-    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
-    await vi.advanceTimersByTimeAsync(10)
-    await vi.advanceTimersByTimeAsync(500)
-    vi.useRealTimers()
-    await flush(10)
-
-    expect(pairFromLink).toHaveBeenCalledWith(link)
-    expect(onPaired).toHaveBeenCalledTimes(1)
-    expect(el.querySelector('.bz-sync-add-done')).toBeTruthy()
-    expect(stopTrack).toHaveBeenCalled()
-  })
-
-  it('scan step exposes album picker and manual code button that switches to code step', async () => {
-    const host = makeHost({ server: null, getUserMedia: null, barcodeDetector: null })
-    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'scan' })
-    const { el, close } = mountBzs(m)
-    await flush()
-    expect(el.textContent).toContain(uiT('pair.qrCameraUnsupported' as never))
-    expect(el.querySelector('input[type="file"]')).toBeTruthy()
-    findButton(el, uiT('addWizard.manualCode' as never)).click()
-    await flush()
-    expect(el.textContent).toContain(uiT('addWizard.codeLead' as never))
-    close()
   })
 })

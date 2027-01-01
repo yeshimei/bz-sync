@@ -1,11 +1,10 @@
-/** 配对二维码弹窗：桌面展示，手机用系统相机扫完直接跳回 Obsidian 完成配对。 */
+/** 配对二维码弹窗：桌面展示二维码，手机粘贴配对链接完成连接。 */
 import { Modal, Setting } from 'obsidian'
 
 import { qrElement } from '../platform/qr-code'
 import { formatLanAddress, makeButton, makeCard } from './common'
 import { field } from './kit'
 import type { SyncHost } from './host'
-import { QrScanModal } from './modals/qr-scan'
 
 export class PairQrModal extends Modal {
   private host: SyncHost
@@ -35,15 +34,9 @@ export class PairQrModal extends Modal {
     const el = this.contentEl
     el.empty()
     if (!this.host.server) {
-      // 手机端没有本地同步 server，出不了自己的二维码；改为引导连接电脑（应用内扫码 / 粘贴二维码链接）
+      // 手机端没有本地同步 server，出不了自己的二维码；引导粘贴电脑端二维码里的配对链接
       el.createEl('h2', { text: t('pair.qrTitle'), cls: 'bz-sync-title' })
       el.createDiv({ text: t('pair.qrClientHint'), cls: 'bz-sync-muted bz-sync-note' })
-      const scanRow = el.createDiv('bz-sync-qrscan-actions')
-      makeButton(scanRow, t('pair.qrTitle'), () => {
-        // 先关掉当前二维码弹窗再开扫码页，避免两个全屏弹窗叠在一起
-        this.close()
-        new QrScanModal(this.host).open()
-      }, 'bz-sync-btn bz-sync-btn-primary')
       el.appendChild(field({
         label: t('pair.qrLinkLabel'),
         placeholder: t('pair.qrLinkPlaceholder'),
