@@ -25,7 +25,7 @@ import {
   requestUrl,
 } from 'obsidian'
 
-import { emptyState } from './core/state'
+import { planStateLoad, readInstallId, sidecarStateFile, STATE_FILE_OWN, type InstallStorage } from './core/device-install'
 import { newDeviceId, normalizeSettings, normalizeStorages, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
 
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
@@ -172,6 +172,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   override settings: Settings = defaultSettings()
   engine!: SyncEngine
   state!: SyncState
+  /** 本机安装 id（只存本机 localStorage，不随库同步） */
+  private localInstallId = ''
+  /** 本安装状态落盘文件名：原始安装为 state.json，整库拷贝到的新设备用专属 sidecar */
+  private stateFile = STATE_FILE_OWN
   t!: (key: I18nKey, vars?: Record<string, string | number>) => string
   isMobile = Platform.isMobile
   version = '0.1.0'
@@ -268,9 +272,25 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       console.warn('[bz sync] legacy store migration skipped', error)
     }
     this.store = new PluginStore(this.port, this.currentRoot)
-    const saved = await this.store.readJson<SyncState | null>('state.json', null)
-    this.state = saved && saved.deviceId ? saved : emptyState(newDeviceId())
-    if (!saved || !saved.deviceId) await this.saveState()
+    this.localInstallId = readInstallId(this.installStorage())
+    const platform = this.isMobile ? 'mobile' : 'desktop'
+    const ownFile = this.localInstallId
+      ? await this.store.readJson<SyncState | null>(sidecarStateFile(this.localInstallId), null)
+      : null
+    const sharedFile = await this.store.readJson<SyncState | null>(STATE_FILE_OWN, null)
+    const plan = planStateLoad({
+      localInstallId: this.localInstallId,
+      platform,
+      ownFile,
+      sharedFile,
+      newDeviceId,
+    })
+    this.stateFile = plan.file
+    this.state = plan.state
+    if (plan.rotated) {
+      console.debug(`[bz sync] data root was copied from another device (${plan.rotated}); using a fresh device identity`)
+    }
+    if (plan.persist) await this.saveState()
 
     this.engine = new SyncEngine({
       port: this.port,
@@ -663,6 +683,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         }
       },
     })
+    // 恢复备份视为主动接管包里的设备身份（换机保留 deviceId / 配对）：认作本安装，重载后不当作外来拷贝换新身份
+    if (this.localInstallId) {
+      const restored = await this.store.readJson<SyncState | null>(STATE_FILE_OWN, null)
+      if (restored && typeof restored.deviceId === 'string' && restored.deviceId) {
+        restored.installId = this.localInstallId
+        restored.platform = this.isMobile ? 'mobile' : 'desktop'
+        await this.store.writeJson(STATE_FILE_OWN, restored)
+      }
+    }
     await this.persistDataJson()
     return { restored: result.files }
   }
@@ -1079,7 +1108,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   private async saveState(): Promise<void> {
-    await this.store.writeJson('state.json', this.state)
+    await this.store.writeJson(this.stateFile, this.state)
+  }
+
+  /** 本机 App 的 localStorage（不随库目录同步）；不可用时返回 null 退回旧行为 */
+  private installStorage(): InstallStorage | null {
+    try {
+      const storage = (window as unknown as { localStorage?: InstallStorage }).localStorage
+      return storage ?? null
+    } catch {
+      return null
+    }
   }
 
   private updateStatus(): void {

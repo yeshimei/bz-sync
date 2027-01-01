@@ -40,6 +40,10 @@ export interface PeerBase {
 export interface SyncState {
   version: 1
   deviceId: string
+  /** 生成本状态的安装 id（只存本机 localStorage；识别整库拷贝到另一台设备，见 device-install.ts） */
+  installId?: string
+  /** 生成本状态的平台；旧状态没有该字段 */
+  platform?: Platform
   rev: number
   files: Record<string, FileMeta>
   data: Record<string, Record<string, string>>
