@@ -238,6 +238,22 @@ function mergeValue(
   if (deepEqual(local, base)) return { value: remote, conflictPaths: [], losers }
   if (deepEqual(remote, base)) return empty
 
+  // 时间戳元字段不参与冲突判断：解析成毫秒选较新一侧，写回保留原始类型
+  // （ISO 字符串仍是字符串，epoch 数字仍是数字），不把字符串戳归一化成 epoch。
+  const stampKey = path[path.length - 1]
+  if (stampKey && (STAMP_FIELDS as readonly string[]).includes(stampKey)) {
+    const stampCandidates: Array<{ raw: unknown; num: number }> = [
+      { raw: base, num: stampToNum(base) },
+      { raw: local, num: stampToNum(local) },
+      { raw: remote, num: stampToNum(remote) },
+    ]
+    let best = stampCandidates[1]!
+    for (const candidate of stampCandidates) {
+      if (candidate.num > best.num) best = candidate
+    }
+    if (best.num > 0) return { value: best.raw, conflictPaths: [], losers }
+  }
+
   // §28：两边同时新增的对象先递归深合并，无冲突字段自动并进来
   if (isPlainObject(local) && isPlainObject(remote)) {
     const b = isPlainObject(base) ? base : {}
@@ -252,12 +268,6 @@ function mergeValue(
       }
       if (!(key in local)) {
         out[key] = (remote as Record<string, unknown>)[key]
-        continue
-      }
-      // 时间戳元字段不参与冲突判断：取较新值，避免把条目拖回整条 LWW
-      if ((STAMP_FIELDS as readonly string[]).includes(key)) {
-        const ts = Math.max(stampToNum(b[key]), stampToNum(local[key]), stampToNum(remote[key]))
-        if (ts > 0) out[key] = ts
         continue
       }
       const res = mergeValue(b[key], (local as Record<string, unknown>)[key], (remote as Record<string, unknown>)[key], [...path, key], identityFields, losers)
@@ -587,7 +597,7 @@ export class JsonDocAdapter implements DataAdapter {
   async discover(key: string, port: FilePort, configDir: string): Promise<DataRecordSet | undefined> {
     const prefix = `${this.id}:`
     if (!key.startsWith(prefix)) return
-    const id = key.slice(prefix.length + 1)
+    const id = key.slice(prefix.length)
     if (!id || id.includes('..') || id.startsWith('/')) return
     const path = await this.opts.resolvePath(id, port, configDir)
     if (!path) return

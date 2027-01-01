@@ -72,7 +72,9 @@ export class ObsidianSecretStore implements CredentialStore {
   }
 
   get available(): boolean {
-    return typeof this.secret.getSecret === 'function'
+    // 读、写方法都在才算可用；缺 setSecret 时上层走非剥离内存/明文兜底路径，
+    // 否则分层 store 会把主存当可写，静默丢掉明文副本。
+    return typeof this.secret.getSecret === 'function' && typeof this.secret.setSecret === 'function'
   }
 
   async get(key: string): Promise<string | null> {
@@ -127,9 +129,26 @@ export class LayeredCredentialStore implements CredentialStore {
   }
 
   async set(key: string, value: string): Promise<void> {
+    if (value === '') {
+      await this.primary.delete(key)
+      await this.fallback.delete(key)
+      return
+    }
     await this.primary.set(key, value)
-    const existing = await this.fallback.get(key)
-    if (existing !== null) await this.fallback.delete(key)
+    // 回读校验：primary 静默吞错/写不进去时，value 落到 fallback 且不清副本，
+    // 保证凭据仍可从兜底侧读到；确认主存真正落盘后才清 fallback。
+    let verified: string | null = null
+    try {
+      verified = await this.primary.get(key)
+    } catch {
+      verified = null
+    }
+    if (verified === value) {
+      const existing = await this.fallback.get(key)
+      if (existing !== null) await this.fallback.delete(key)
+    } else {
+      await this.fallback.set(key, value)
+    }
   }
 
   async delete(key: string): Promise<void> {

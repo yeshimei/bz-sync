@@ -138,7 +138,7 @@ describe('ConflictStore: 全局去重 / 同源关闭 / 已解决清理', () => {
       { ...open, id: 'old-resolved', status: 'resolved', resolution: 'local', resolvedAt: now - 10_000 },
       { ...open, id: 'fresh-resolved', status: 'resolved', resolution: 'remote', resolvedAt: now - 1_000 },
     )
-    const removed = store.pruneResolved(5_000, now)
+    const removed = await store.pruneResolved(5_000, now)
     expect(removed).toBe(1)
     const ids = store.list().map((item) => item.id)
     expect(ids).toContain(open.id)
@@ -434,7 +434,7 @@ describe('engine: 漂移校验 / 批量单次同步 / 精准替换 / 忽略闭�
     await engine.resolveFileConflict(conflict.id, 'local')
     expect(engine.conflicts.list()).toHaveLength(1)
     // 宽限期 0：立即清理已解决
-    const removed = engine.pruneResolvedConflicts(0)
+    const removed = await engine.pruneResolvedConflicts(0)
     expect(removed).toBe(1)
     expect(engine.conflicts.list()).toHaveLength(0)
     expect(engine.conflicts.openCount()).toBe(0)

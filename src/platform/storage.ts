@@ -234,7 +234,7 @@ export class ConflictStore {
   }
 
   private async save(): Promise<void> {
-    await this.store.writeJson('conflicts/index.json', this.items)
+    await this.store.writeJsonAtomic('conflicts/index.json', this.items)
   }
 
   async add(
@@ -308,18 +308,19 @@ export class ConflictStore {
    * 自动清理已解决冲突：只摘掉超过保留期（maxAgeMs）的 resolved 条目，
    * open 条目与新产生冲突一律不动。返回本次清理条数。
    */
-  pruneResolved(maxAgeMs: number, now: number = Date.now()): number {
+  async pruneResolved(maxAgeMs: number, now: number = Date.now()): Promise<number> {
     const cutoff = now - Math.max(0, Math.floor(maxAgeMs))
     const doomed = this.items.filter((item) => item.status === 'resolved' && (item.resolvedAt ?? item.createdAt) <= cutoff)
     if (doomed.length === 0) return 0
+    // 先等全部内容删除落盘，再保存索引：避免索引先于删除写盘导致残留副本悬空。
     for (const sibling of doomed) {
-      void this.store.remove(`conflicts/${sibling.id}/base`)
-      void this.store.remove(`conflicts/${sibling.id}/local`)
-      void this.store.remove(`conflicts/${sibling.id}/remote`)
+      await this.store.remove(`conflicts/${sibling.id}/base`)
+      await this.store.remove(`conflicts/${sibling.id}/local`)
+      await this.store.remove(`conflicts/${sibling.id}/remote`)
     }
     const doomedIds = new Set(doomed.map((sibling) => sibling.id))
     this.items = this.items.filter((sibling) => !doomedIds.has(sibling.id))
-    void this.save()
+    await this.save()
     return doomed.length
   }
 }
@@ -369,7 +370,7 @@ export class ConflictIgnoreStore {
     if (this.items.some((entry) => this.signature(entry) === key)) return
     this.items.push({ ...record, at: Date.now() })
     if (this.items.length > IGNORE_MAX_ENTRIES) this.items = this.items.slice(-IGNORE_MAX_ENTRIES)
-    await this.store.writeJson(IGNORE_STORE_KEY, this.items)
+    await this.store.writeJsonAtomic(IGNORE_STORE_KEY, this.items)
   }
 
   /** 是否存在匹配的忽略签名（不看 peerId）。 */
@@ -385,7 +386,7 @@ export class ConflictIgnoreStore {
     const next = this.items.filter((entry) => this.signature(entry) !== key)
     if (next.length === this.items.length) return
     this.items = next
-    await this.store.writeJson(IGNORE_STORE_KEY, this.items)
+    await this.store.writeJsonAtomic(IGNORE_STORE_KEY, this.items)
   }
 }
 
