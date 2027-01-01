@@ -26,7 +26,43 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/intro.png" alt="bz sync：多设备同步概览">
+  <img src="docs/images/promo/zh/overview.webp" alt="bz sync 总览：一切已同步，3 台设备在线，存储与远端、通道健康一屏看完">
+</p>
+
+<p align="center"><b>块级冲突处理 · 本地 / 远端双选 · 相同块自动合并</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/conflicts.webp" alt="块级冲突处理：同一个文件被两端同时修改，逐块选择保留本地还是远端，相同的行自动合并">
+</p>
+
+<p align="center"><b>设备与配对 · 配对码 · 局域网直连 · 跨网 P2P</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/devices.webp" alt="设备与配对：本机配对码与直连地址、已配对设备的在线状态、直连存储空间成员">
+</p>
+
+<p align="center"><b>历史版本 · 快照列表 · 即时预览 · 一键恢复</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/versions.webp" alt="历史版本：16 份快照按时间列出，右侧预览 2027-01-01 的日记全文，可一键恢复此版本">
+</p>
+
+<p align="center"><b>同步台账 · 自动合并 · 冲突 · 错误追踪</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/ledger.webp" alt="同步台账：最近 24 小时的同步事件列表，选中自动合并记录后右侧显示动作、结果、来源设备与详情摘要">
+</p>
+
+<p align="center"><b>同步范围 · bz 全家桶数据 · 逐插件开关</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/bz-suite.webp" alt="同步范围：bz、bz Reader、bz Review、bz Bill、bz Home 的数据同步各有一个开关">
+</p>
+
+<p align="center"><b>存储与远端 · WebDAV · S3 · 空间配对</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/zh/storages.webp" alt="存储与远端：坚果云 WebDAV 与 Cloudflare R2 S3 均已连接，可添加更多存储并查看空间占用">
 </p>
 
 ## 安装
@@ -185,7 +221,43 @@ bz-sync/
 </div>
 
 <p align="center">
-  <img src="docs/images/intro.png" alt="bz sync: multi-device sync overview">
+  <img src="docs/images/promo/en/overview.webp" alt="bz sync overview: all synced up, 3 devices online, storage remotes and channel health at a glance">
+</p>
+
+<p align="center"><b>Block-level conflicts · Local or remote · Auto-merge identical lines</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/conflicts.webp" alt="Block-level conflict resolution: a file changed on both sides, pick local or remote block by block, identical lines merged automatically">
+</p>
+
+<p align="center"><b>Devices &amp; pairing · Pair code · LAN direct · P2P across networks</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/devices.webp" alt="Devices and pairing: this device's pair code and LAN address, paired devices online, direct-storage space members">
+</p>
+
+<p align="center"><b>Version history · Snapshots · Live preview · One-click restore</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/versions.webp" alt="Version history: 16 snapshots listed by time, the preview shows the 2027-01-01 daily note with a restore button">
+</p>
+
+<p align="center"><b>Sync ledger · Auto merge · Conflicts · Error tracking</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/ledger.webp" alt="Sync ledger: the last 24 hours of sync events; selecting an auto-merge entry shows action, result, origin device and detail summary">
+</p>
+
+<p align="center"><b>Sync scope · bz suite data · Per-plugin switches</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/bz-suite.webp" alt="Sync scope: data sync switches for bz, bz Reader, bz Review, bz Bill and bz Home">
+</p>
+
+<p align="center"><b>Storage &amp; remotes · WebDAV · S3 · Space pairing</b></p>
+
+<p align="center">
+  <img src="docs/images/promo/en/storages.webp" alt="Storage and remotes: Nextcloud WebDAV and Amazon S3 both connected; add more storages and check space usage">
 </p>
 
 ### Installation
