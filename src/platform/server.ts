@@ -18,6 +18,7 @@ import type {
 } from '../core/protocol'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
 import { beginPair, finishPair } from './pair-server'
+import { tlsReadiness, type TlsConfig } from '../core/transport-security'
 import { LanPairingStore } from './lan-pairing'
 import { PairRateLimiter } from './pair-rate-limit'
 import { PairSessionStore } from './pair-session'
@@ -52,8 +53,19 @@ interface HttpModuleLike {
   createServer(handler: (req: HttpRequestLike, res: HttpResponseLike) => void): HttpServerLike
 }
 
+interface HttpsModuleLike {
+  createServer(
+    options: { cert: string; key: string; passphrase?: string },
+    handler: (req: HttpRequestLike, res: HttpResponseLike) => void,
+  ): HttpServerLike
+}
+
 export interface ServerDeps extends ApiDeps {
   http: unknown
+  /** 可选 Node https 模块（审计项 7）：配齐证书/私钥时用 wss/https 起服务。 */
+  httpsModule?: unknown
+  /** 可选 TLS 证书与私钥；配齐才启用 https，缺一侧回落明文 http。 */
+  tls?: TlsConfig
   /** HTTP / WS 共用同一份配对会话、限速和重放缓存 */
   pairSessions?: PairSessionStore
   pairRateLimit?: PairRateLimiter
@@ -115,6 +127,12 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   if (!httpModule || typeof httpModule.createServer !== 'function') {
     return Promise.reject(new Error('node-http-unavailable'))
   }
+  const tls = tlsReadiness(deps.tls)
+  const httpsModule: HttpsModuleLike | undefined =
+    deps.httpsModule && typeof (deps.httpsModule as HttpsModuleLike).createServer === 'function'
+      ? (deps.httpsModule as HttpsModuleLike)
+      : undefined
+  const useTls = tls.ready && httpsModule !== undefined
   const pending = new Map<string, PendingUpload>()
   const locks = new Map<string, number>()
   const pairSessions = deps.pairSessions ?? new PairSessionStore()
@@ -136,7 +154,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
       ? deps.checkReplay(peerId, nonce, timestamp)
       : replayCache.accept(peerId, nonce, timestamp)
 
-  const server = httpModule.createServer((req: HttpRequestLike, res: HttpResponseLike) => {
+  const handler = (req: HttpRequestLike, res: HttpResponseLike): void => {
     void (async () => {
       try {
         if (req.method === 'OPTIONS') {
@@ -350,7 +368,14 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
         }
       }
     })()
-  })
+  }
+
+  const server = useTls
+    ? httpsModule!.createServer(
+        { cert: deps.tls!.cert!, key: deps.tls!.key!, ...(deps.tls!.passphrase ? { passphrase: deps.tls!.passphrase } : {}) },
+        handler,
+      )
+    : httpModule.createServer(handler)
 
   return listenWithFallback(server, port).then((actual) => {
     // 清理超时未完成的半截上传与过期锁

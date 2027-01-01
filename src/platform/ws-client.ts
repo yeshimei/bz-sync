@@ -20,6 +20,7 @@ import { type Manifest, type Platform } from '../core/types'
 import { encodeWsFrame, parseWsFrame, WS_PATH, type WsFrame, type WsNotifyKind, type WsPair } from '../core/ws-protocol'
 import { InFlightRegistry } from '../core/ws-framing'
 import { LockHeartbeat } from '../core/lock-heartbeat'
+import { assertCredentialTransport } from '../core/transport-security'
 import {
   BasePeerClient,
   SyncHttpError,
@@ -103,6 +104,10 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
     this.closedByUser = false
     this.opts.onStatus?.('connecting')
 
+    const endpoint = wsEndpoint(this.opts.address, this.opts.path ?? WS_PATH)
+    // 审计项 14：明文非回环 WS 携带配对令牌直接阻断；回环/wss 放行
+    assertCredentialTransport(endpoint)
+
     this.connectPromise = new Promise<void>((resolve, reject) => {
       this.connectResolve = resolve
       this.connectReject = reject
@@ -111,7 +116,7 @@ export class WsPeerClient extends BasePeerClient<WsClientOptions> {
 
       let socket: WebSocket
       try {
-        socket = new WebSocket(wsEndpoint(this.opts.address, this.opts.path ?? WS_PATH))
+        socket = new WebSocket(endpoint)
       } catch {
         this.failConnect('network')
         return

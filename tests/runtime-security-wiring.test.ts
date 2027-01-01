@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import BzSyncPlugin from '../src/main'
+import { defaultSettings, normalizeSettings } from '../src/core/settings'
+import { emptyState } from '../src/core/state'
+import { createT } from '../src/i18n/strings'
+import type { PeerConfig } from '../src/core/types'
+import type { JoinRoomFn } from '../src/platform/p2p-link'
+import { TransportSecurityError } from '../src/core/transport-security'
+import { isMdnsHost } from '../src/platform/discovery-memory'
+
+const PEER: PeerConfig = {
+  id: 'peer-1',
+  name: 'phone',
+  address: '192.168.1.20:8747',
+  token: 'peer-secret-token',
+  platform: 'mobile',
+  hasServer: false,
+  autoSync: true,
+}
+
+function makePlugin(): BzSyncPlugin {
+  const plugin = new BzSyncPlugin({} as never, { id: 'bz-sync', version: '0.1.0' } as never)
+  plugin.settings = normalizeSettings({ ...defaultSettings(), peers: [{ ...PEER }] })
+  plugin.state = emptyState('local-a')
+  plugin.t = createT('zh')
+  return plugin
+}
+
+interface PrivatePlugin {
+  guardOutboundCredential: (url: string, headers: Record<string, string | undefined>, label: string) => void
+  getCredentialStore: () => { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<void> }
+  buildP2pLink: (roomId: string, password: string) => Promise<{ start(): void; close(): void }>
+  discoveryMemory: { priorityHosts(input: string[]): string[]; preferredSegments(custom: string[]): string[]; remember(addr: string): void } | null
+  transportSecurityWarnings: () => string[]
+  onDiscovered: (peer: { deviceId: string; address: string; lastSeenAt: number }) => void
+  startDiscovery: () => void
+}
+
+function priv(plugin: BzSyncPlugin): PrivatePlugin {
+  return plugin as unknown as PrivatePlugin
+}
+
+describe('runtime credential transport guard (audit 14)', () => {
+  it('blocks plaintext non-loopback http carrying a credential header and records a warning', () => {
+    const plugin = makePlugin()
+    const p = priv(plugin)
+
+    expect(() =>
+      p.guardOutboundCredential('http://192.168.1.20:8747/api', { authorization: 'Bearer token' }, 'hub'),
+    ).toThrow(TransportSecurityError)
+    expect(p.transportSecurityWarnings()).toContain('security.plaintextNonLoopback')
+  })
+
+  it('allows loopback plaintext carrying the peer token (existing test harness)', () => {
+    const plugin = makePlugin()
+    const p = priv(plugin)
+    expect(() =>
+      p.guardOutboundCredential('http://127.0.0.1:8747/api', { 'x-bz-key': 'peer-secret-token' }, 'http-post'),
+    ).not.toThrow()
+    expect(() => p.guardOutboundCredential('ws://127.0.0.1:8747/ws', { 'x-bz-key': 't' }, 'ws')).not.toThrow()
+  })
+
+  it('allows secure TLS transports', () => {
+    const plugin = makePlugin()
+    const p = priv(plugin)
+    expect(() =>
+      p.guardOutboundCredential('https://hub.example.com/api', { authorization: 'Bearer t' }, 'hub'),
+    ).not.toThrow()
+    expect(() =>
+      p.guardOutboundCredential('wss://relay.example.com/mqtt', { authorization: 'Bearer t' }, 'p2p'),
+    ).not.toThrow()
+  })
+
+  it('does not guard plaintext requests without credential headers', () => {
+    const plugin = makePlugin()
+    const p = priv(plugin)
+    expect(() => p.guardOutboundCredential('http://192.168.1.20:8747/hello', {}, 'http-post')).not.toThrow()
+  })
+})
+
+describe('runtime secret persistence (audit 14)', () => {
+  it('saveSettings writes secrets to the credential store and strips plaintext from the persisted snapshot', async () => {
+    const plugin = makePlugin()
+    plugin.settings.hub = {
+      hubUrl: 'https://hub.example.com',
+      vaultId: 'vault',
+      token: 'hub-token',
+      vk: 'hub-vk',
+      deviceId: 'dev-1',
+      autoSync: true,
+    }
+    plugin.settings.turn = { urls: ['turns:turn.example.com:3478'], username: 'turn-u', credential: 'turn-c' }
+
+    const snapshots: unknown[] = []
+    const saveData = vi.spyOn(plugin, 'saveData').mockImplementation(async (data) => {
+      snapshots.push(JSON.parse(JSON.stringify(data)))
+    })
+
+    await plugin.saveSettings()
+
+    const snapshot = snapshots.at(-1) as { settings?: { peers?: Array<{ token?: string }>; hub?: { token?: string; vk?: string }; turn?: { username?: string; credential?: string } } }
+    expect(snapshot.settings?.peers?.[0]?.token).toBe('')
+    expect(snapshot.settings?.hub?.token).toBe('')
+    expect(snapshot.settings?.hub?.vk).toBe('')
+    expect(snapshot.settings?.turn?.username).toBe('')
+    expect(snapshot.settings?.turn?.credential).toBe('')
+
+    const store = priv(plugin).getCredentialStore()
+    expect(await store.get('bz-sync:peer:peer-1:token')).toBe('peer-secret-token')
+    expect(await store.get('bz-sync:hub:token')).toBe('hub-token')
+    expect(await store.get('bz-sync:turn:credential')).toBe('turn-c')
+
+    saveData.mockRestore()
+  })
+})
+
+describe('runtime P2P relay + TURN wiring (audit 6)', () => {
+  it('passes configured relay URLs and TURN credentials into the trystero room config', async () => {
+    const plugin = makePlugin()
+    plugin.settings.p2pRelayUrls = ['wss://relay1.example/mqtt', 'wss://relay2.example/mqtt']
+    plugin.settings.turn = {
+      urls: ['turns://turn.example.com:3478'],
+      username: 'turn-user',
+      credential: 'turn-secret',
+    }
+
+    const joins: Array<{ config: Record<string, unknown>; roomId: string }> = []
+    const join: JoinRoomFn = (config, roomId) => {
+      joins.push({ config, roomId })
+      return {
+        makeAction: () => ({ onRequest: () => () => undefined, request: async () => ({}) }),
+        onPeerJoin: () => () => undefined,
+        onPeerLeave: () => () => undefined,
+        onError: () => () => undefined,
+        getPeers: () => ({}),
+        leave: () => undefined,
+      } as never
+    }
+    ;(plugin as unknown as { loadTrystero: () => Promise<JoinRoomFn> }).loadTrystero = async () => join
+
+    const link = await priv(plugin).buildP2pLink('room-id', 'room-password')
+    link.start()
+
+    expect(joins).toHaveLength(1)
+    const relay = joins[0]?.config.relayConfig as { urls?: string[] }
+    expect(relay?.urls).toEqual(['wss://relay1.example/mqtt', 'wss://relay2.example/mqtt'])
+    const ice = joins[0]?.config.iceServers as Array<{ urls: string | string[]; username?: string; credential?: string }>
+    expect(ice.length).toBeGreaterThan(0)
+    const turn = ice.find((server) => String(server.urls).includes('turn.example.com'))
+    expect(turn?.username).toBe('turn-user')
+    expect(turn?.credential).toBe('turn-secret')
+  })
+})
+
+describe('runtime discovery memory + custom segments (audit 5)', () => {
+  it('remembers a discovered LAN address and prefers it on the next probe', () => {
+    const plugin = makePlugin()
+    const p = priv(plugin)
+    plugin.settings.discoverySegments = ['10.0.0']
+
+    p.onDiscovered({ deviceId: 'peer-1', address: '192.168.1.30:8747', lastSeenAt: Date.now() })
+
+    const memory = p.discoveryMemory
+    expect(memory).not.toBeNull()
+    expect(memory?.priorityHosts(['192.168.1.20:8747'])[0]).toBe('192.168.1.30')
+    expect(memory?.preferredSegments(['10.0.0'])).toContain('10.0.0')
+  })
+
+  it('degrades gracefully when dgram is unavailable (no throw, no discovery handle)', () => {
+    const plugin = makePlugin()
+    ;(plugin as unknown as { server: unknown }).server = { port: 8747 }
+    expect(() => priv(plugin).startDiscovery()).not.toThrow()
+    expect((plugin as unknown as { discovery: unknown | null }).discovery).toBeNull()
+  })
+
+  it('recognizes .local mDNS names but treats LAN IPs as non-mDNS', () => {
+    expect(isMdnsHost('bz-sync.local')).toBe(true)
+    expect(isMdnsHost('bz-sync.local.')).toBe(true)
+    expect(isMdnsHost('192.168.1.20')).toBe(false)
+  })
+})

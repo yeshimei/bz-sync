@@ -15,6 +15,7 @@ import { DEFAULT_PORT } from '../core/settings'
 import { isPrivateLanIPv4 } from './lan-address'
 import { helloPeer, type HttpFn } from './client'
 import type { DiscoveredPeer } from '../core/discovery-registry'
+import { parseCustomSegment } from './discovery-memory'
 
 /** 常见家用路由器 / 手机热点网段（参考社区插件候选表；排在前面的更常见）。 */
 export const COMMON_LAN_PREFIXES: readonly string[] = [
@@ -239,6 +240,8 @@ export interface ScanHttpDiscoveryOptions {
   selfDeviceId?: string
   extraLocalIps?: readonly string[]
   priorityHosts?: readonly string[]
+  /** 自定义探测网段（审计项 5）：私有 IPv4 /24 前缀，归一后并入提示网段。 */
+  extraSegments?: readonly string[]
   timeoutMs?: number
   concurrency?: number
   /** 整轮扫描总时长上限（默认 20s，到点停止领取新任务） */
@@ -269,6 +272,10 @@ export async function scanHttpDiscovery(opts: ScanHttpDiscoveryOptions): Promise
     if (!isPrivateLanIPv4(ip)) continue
     const prefix = prefixOf(ip)
     if (!hintPrefixes.includes(prefix)) hintPrefixes.push(prefix)
+  }
+  for (const rawSegment of opts.extraSegments ?? []) {
+    const segment = parseCustomSegment(rawSegment)
+    if (segment && !hintPrefixes.includes(segment)) hintPrefixes.push(segment)
   }
   const commonPrefixes = COMMON_LAN_PREFIXES.filter((p) => !hintPrefixes.includes(p))
   const quick = lanProbeOctets(true)

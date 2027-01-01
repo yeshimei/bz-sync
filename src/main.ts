@@ -99,6 +99,23 @@ import { createRemoteStore } from './platform/storage-store'
 import { createSpace, parseSpaceCode } from './platform/storage-crypto'
 import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
 
+// 审计项 7/14：安全凭据分层存储、传输安全评估、发现记忆、中继回退
+import { LayeredCredentialStore, MemoryCredentialStore, ObsidianSecretStore, type CredentialStore, type SecretStorageLike } from './core/secret-store'
+import {
+  migrateSettingsSecrets,
+  persistSecretsToStore,
+  readSecretsIntoSettings,
+  stripSecretsForPersistence,
+} from './core/credential-wiring'
+import {
+  assessTransport,
+  assertCredentialTransport,
+  tlsReadiness,
+  TransportSecurityError,
+  type TransportSecurityOptions,
+} from './core/transport-security'
+import { DiscoveryMemory } from './platform/discovery-memory'
+
 // ── 232 业务层接线：授权引擎 / 数据根 / 门面 / 上岛 ──
 import {
   setEntitlementBackend,
@@ -208,6 +225,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private discovery: { close(): void } | null = null
   private httpDiscoveryRunning: Promise<void> | null = null
   private discovered = new DiscoveryRegistry()
+  /** 分层凭据存储（SecretStorage 优先，内存兜底）；懒创建，旧测试无 secretStorage 也能降级 */
+  private credentialStore: CredentialStore | null = null
+  /** 发现记忆：上次可用地址/网段优先复用；持久化在 dataJson 适配层 */
+  private discoveryMemory: DiscoveryMemory | null = null
+  /** 传输安全强告警（稳定码/文案 key，不含凭据/地址）；可被状态与测试读取 */
+  private readonly transportWarnings: string[] = []
   private readonly lanPairing = new LanPairingStore({
     ownerDeviceId: () => this.state?.deviceId ?? '',
     hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
@@ -414,10 +437,54 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const candidate = raw && typeof raw === 'object' && 'settings' in raw ? (raw as { settings: unknown }).settings : raw
     const fallbackName = this.isMobile ? '我的手机' : '我的电脑'
     this.settings = normalizeSettings(candidate, fallbackName)
+    // 审计项 14：凭据优先进 SecretStorage，旧明文迁移进来；内存态仍保留供运行时使用
+    await this.initCredentialStore()
+    await readSecretsIntoSettings(this.settings, this.credentialStore!)
+    await migrateSettingsSecrets(this.settings, this.credentialStore!)
+    this.initDiscoveryMemory()
+  }
+
+  /** 懒创建分层凭据存储：有 app.secretStorage 就接 Obsidian 适配 + 内存兜底；缺失时直接内存降级。 */
+  private initCredentialStore(): void {
+    if (this.credentialStore) return
+    const app = this.app as unknown as { secretStorage?: SecretStorageLike }
+    const primary = new ObsidianSecretStore(app?.secretStorage ?? null)
+    this.credentialStore = primary.available
+      ? new LayeredCredentialStore(primary, new MemoryCredentialStore())
+      : new MemoryCredentialStore()
+  }
+
+  /** 取凭据存储（兼容未走 onload 的测试场景：缺省降级内存）。 */
+  private getCredentialStore(): CredentialStore {
+    this.initCredentialStore()
+    return this.credentialStore!
+  }
+
+  /** 发现记忆持久化适配：读写 dataJson 里的一段快照（不进库内数据根）。 */
+  private initDiscoveryMemory(): void {
+    if (this.discoveryMemory) return
+    const snapshot = (this.dataJson.discoveryMemory ?? {}) as Record<string, unknown>
+    const store = {
+      get: (key: string): string | undefined => {
+        const value = snapshot[key]
+        return typeof value === 'string' && value ? value : undefined
+      },
+      set: (key: string, value: string): void => {
+        snapshot[key] = value
+        this.dataJson.discoveryMemory = snapshot
+      },
+      delete: (key: string): void => {
+        delete snapshot[key]
+        this.dataJson.discoveryMemory = snapshot
+      },
+    }
+    this.discoveryMemory = new DiscoveryMemory(store)
   }
 
   async saveSettings(opts: { internal?: boolean } = {}): Promise<void> {
-    await this.saveData({ version: 1, ...this.dataJson, settings: this.settings })
+    // 审计项 14：先把内存凭据写入安全存储，落盘快照剥离明文，不写回 data.json
+    await persistSecretsToStore(this.settings, this.getCredentialStore())
+    await this.saveData({ version: 1, ...this.dataJson, settings: stripSecretsForPersistence(this.settings) })
 
     const key = connectionSignature(this.settings)
     if (key !== this.lastConnectionKey) {
@@ -430,7 +497,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   /** 授权等后端直接写 data.json 顶层补丁：合并后随 settings 一起落盘 */
   private async persistDataJson(): Promise<void> {
-    await this.saveData({ version: 1, ...this.dataJson, settings: this.settings })
+    await persistSecretsToStore(this.settings, this.getCredentialStore())
+    await this.saveData({ version: 1, ...this.dataJson, settings: stripSecretsForPersistence(this.settings) })
     this.updateStatus()
   }
 
@@ -1765,7 +1833,47 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     return usableLanAddresses(this.networkInterfaces()).map((entry) => `${entry.address}:${port}`)
   }
 
+  /** 凭据头名（不区分大小写）：携带这些头才按凭据传输做强校验。 */
+  private static readonly CREDENTIAL_HEADERS = new Set(['x-bz-key', 'authorization', 'cookie', 'x-amz-security-token'])
+
+  private transportGuardOptions(): TransportSecurityOptions {
+    const ts = this.settings.transportSecurity
+    return {
+      allowLoopbackHttp: ts?.allowLoopbackHttp === true,
+      requireTls: ts?.requireTls === true,
+    }
+  }
+
+  /**
+   * 出站凭据强校验（审计项 14）：明文非回环地址携带凭据 → 强告警并阻断；
+   * 回环明文 / 显式开发例外放行；TLS 直接放行。告警只记稳定码，不含凭据与地址。
+   */
+  private guardOutboundCredential(url: string, headers: Record<string, string | undefined>, label: string): void {
+    const hasCredential = Object.keys(headers).some((name) => BzSyncPlugin.CREDENTIAL_HEADERS.has(name.toLowerCase()))
+    if (!hasCredential) return
+    const opts = this.transportGuardOptions()
+    const assessment = assessTransport(url, opts)
+    if (assessment.secure) return
+    try {
+      assertCredentialTransport(url, opts)
+    } catch (error) {
+      this.recordTransportWarning(assessment.warningKey || 'security.plaintextNonLoopback')
+      throw error instanceof TransportSecurityError ? error : new TransportSecurityError('insecure-credential-transport', label)
+    }
+  }
+
+  /** 记录一条可测试的传输安全强告警（去重、不堆积）。 */
+  private recordTransportWarning(code: string): void {
+    if (!this.transportWarnings.includes(code)) this.transportWarnings.push(code)
+  }
+
+  /** 当前传输安全告警清单（供状态/诊断/测试读取；只含稳定码）。 */
+  transportSecurityWarnings(): string[] {
+    return [...this.transportWarnings]
+  }
+
   private async httpPost(req: { url: string; method: 'POST'; headers: Record<string, string>; body: string }): Promise<{ status: number; text: string }> {
+    this.guardOutboundCredential(req.url, req.headers, 'http-post')
     const res = await requestUrl({
       url: req.url,
       method: 'POST',
@@ -1781,6 +1889,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
    * 不自动重试；重试/超时/错误分类由 WebdavStore + RemoteStore 负责。body 复制成独立 ArrayBuffer（不共享视图）。
    */
   private async rawHttp(req: RawHttpRequest): Promise<RawHttpResponse> {
+    this.guardOutboundCredential(req.url, req.headers ?? {}, 'raw-http')
     const headers: Record<string, string> = { ...(req.headers ?? {}) }
     if (req.contentType && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-type')) {
       headers['Content-Type'] = req.contentType
@@ -1814,6 +1923,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private hubHttp(): HubBlobHttpFn {
     return async (req) => {
+      this.guardOutboundCredential(req.url, req.headers, 'hub')
       let body: ArrayBuffer | undefined
       if (req.body) {
         const buf = new ArrayBuffer(req.body.byteLength)
@@ -2598,10 +2708,18 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.updateStatus()
       return
     }
+    const httpsModule = this.nodeBuiltin('https')
+    const tls = tlsReadiness(this.settings.tls)
+    // 审计项 7：TLS 半配（缺证书或缺私钥）给强告警；明文非回环不得携带凭据（出站闸门另拦）
+    if (this.settings.tls && !tls.ready) {
+      this.recordTransportWarning(tls.reason === 'missing-tls-cert' ? 'security.missingTlsCert' : 'security.missingTlsKey')
+    }
     this.starting = true
     try {
       const deps: ServerDeps = {
         http,
+        httpsModule: httpsModule ?? undefined,
+        tls: this.settings.tls,
         ...this.syncApiDeps(),
         lanPairing: this.lanPairing,
 
@@ -2635,6 +2753,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         result: 'ok',
         detail: `port ${server.port}`,
       })
+      if (this.settings.tls && !tls.ready) {
+        // 审计项 7：TLS 半配（缺证书或缺私钥）→ 台账记一条强告警；非回环明文凭据由出站闸门阻断
+        await this.engine.ledger.append({
+          at: Date.now(),
+          peerId: '',
+          peerName: '',
+          action: 'server-start',
+          result: 'info',
+          detail: tls.reason === 'missing-tls-cert' ? 'tls-missing-cert' : 'tls-missing-key',
+        })
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.serverError = message
@@ -2670,11 +2799,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private onDiscovered(peer: DiscoveredPeer): void {
     this.discovered.add(peer)
+    const host = hostOfAddress(peer.address)
+    if (isPrivateLanIPv4(host)) this.rememberDiscoveredAddress(peer.address)
     const known = this.settings.peers.find((item) => item.id === peer.deviceId)
     if (!known) return
     // UDP 未鉴权：只把私有 IPv4 的合法候选记为候补（lastDiscoveredAddress），绝不直接写当前 address
     const changed =
-      isPrivateLanIPv4(hostOfAddress(peer.address)) && recordPeerDiscovery(known, peer.address)
+      isPrivateLanIPv4(host) && recordPeerDiscovery(known, peer.address)
     known.lastSeenAt = peer.lastSeenAt
     if (changed) void this.saveSettings().then(() => this.updateStatus())
   }
@@ -2695,12 +2826,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   private async refreshHttpDiscovery(): Promise<void> {
+    this.initDiscoveryMemory()
     const extraLocalIps: string[] = []
     for (const view of this.addressViews()) {
       if (view.usable && isPrivateLanIPv4(view.address) && !extraLocalIps.includes(view.address)) extraLocalIps.push(view.address)
     }
     const delivered = new Set<string>()
-    const priorityHosts = this.settings.peers.map((p) => hostOfAddress(p.address)).filter(Boolean)
+    const peerHosts = this.settings.peers.map((p) => hostOfAddress(p.address)).filter(Boolean)
+    // 审计项 5：优先复用上次可用地址/网段，再合并本机网段
+    const priorityHosts = this.discoveryMemory!.priorityHosts(peerHosts)
+    const extraSegments = this.settings.discoverySegments ?? []
     const fetchImpl =
       typeof window !== 'undefined' && typeof window.fetch === 'function'
         ? (window.fetch.bind(window) as unknown as FetchLike)
@@ -2712,6 +2847,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       preferredPort: this.settings.port || DEFAULT_PORT,
       extraLocalIps,
       priorityHosts,
+      extraSegments,
       onFound: (peer) => {
         delivered.add(peer.deviceId)
         this.onDiscovered(peer)
@@ -2720,6 +2856,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     for (const peer of peers) {
       if (!delivered.has(peer.deviceId)) this.onDiscovered(peer)
     }
+  }
+
+  /** 一次连接成功后把地址/网段记进发现记忆（审计项 5）。 */
+  private rememberDiscoveredAddress(address: string): void {
+    this.initDiscoveryMemory()
+    this.discoveryMemory!.remember(address)
   }
 
   /** 最近 30 秒内还在广播、且不是自己的设备（按 deviceId 去重）。 */
