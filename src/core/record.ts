@@ -72,7 +72,7 @@ function joinFieldPath(path: string[]): string {
 }
 
 /** 数组条目在路径里的编码段：身份键 `[id:<field>:<value>]`，缺身份字段退索引 `[<index>]`。 */
-function arrayIdentitySegment(item: unknown, index: number): string {
+export function arrayItemSegment(item: unknown, index: number): string {
   if (isPlainObject(item)) {
     for (const field of ARRAY_IDENTITY_FIELDS) {
       const v = item[field]
@@ -249,7 +249,7 @@ function mergeFieldArray(base: unknown, local: unknown, remote: unknown, path: s
   const rArr: unknown[] = Array.isArray(remote) ? remote : []
   const toMap = (arr: unknown[]): Map<string, unknown> => {
     const map = new Map<string, unknown>()
-    arr.forEach((item, i) => map.set(arrayIdentitySegment(item, i), item))
+    arr.forEach((item, i) => map.set(arrayItemSegment(item, i), item))
     return map
   }
   const bMap = toMap(bArr)
@@ -305,7 +305,7 @@ export function fieldDiff(
       const bArr: unknown[] = Array.isArray(b) ? b : []
       const toMap = (arr: unknown[]): Map<string, unknown> => {
         const map = new Map<string, unknown>()
-        arr.forEach((item, i) => map.set(arrayIdentitySegment(item, i), item))
+        arr.forEach((item, i) => map.set(arrayItemSegment(item, i), item))
         return map
       }
       const bMap = toMap(bArr)

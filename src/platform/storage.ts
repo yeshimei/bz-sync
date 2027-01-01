@@ -53,10 +53,21 @@ export class PluginStore {
     await this.port.write(path, utf8Encode(text))
   }
 
+  /** 区分「文件不存在」（null）与真实 IO 错误：缺文件静默返回 null；其它故障记告警后返回 null。 */
   async readBinary(name: string): Promise<Uint8Array | null> {
+    const path = this.pathOf(name)
     try {
-      return await this.port.read(this.pathOf(name))
-    } catch {
+      return await this.port.read(path)
+    } catch (error) {
+      let exists = true
+      try {
+        exists = await this.port.exists(path)
+      } catch {
+        exists = true
+      }
+      if (!exists) return null
+      const code = error instanceof Error ? error.name || error.message : 'unknown'
+      console.warn(`read binary failed (${code})`)
       return null
     }
   }

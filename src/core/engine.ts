@@ -774,6 +774,19 @@ export class SyncEngine {
     const nextPaths = new Set(nextSets.map((set) => set.path))
     this.dataSets = new Map(nextSets.map((set) => [set.key, set]))
     this.dataPaths = nextPaths
+    // §22：解析问题入台账并按 i18n key 映射提示；坏行存在时集合保守只读，不原位重写
+    for (const set of nextSets) {
+      if (set.valid && (!set.issues || set.issues.length === 0)) continue
+      await this.ledger.append({
+        at: Date.now(),
+        peerId: '',
+        peerName: '',
+        action: 'error',
+        path: set.path,
+        result: 'info',
+        detail: this.describeDataIssue(set),
+      })
+    }
     let changed = false
     const nextKeys = new Set(nextSets.map((set) => set.key))
     // 整份账本文件被删掉时，集合不会出现在 detect 结果里；这里补记删除，
@@ -2728,6 +2741,34 @@ export class SyncEngine {
     return undefined
   }
 
+  /** §22：把解析问题码映射到 i18n 文案；无 translate 上下文时回退 key 本身。 */
+  private describeDataIssue(set: DataRecordSet): string {
+    const issues = set.issues ?? []
+    const translate = this.deps.translate
+    const vars: Record<string, string | number> = { count: issues.length, path: set.path }
+    let key = 'sync.data.parseIssues'
+    const first = issues[0]
+    if (first) {
+      vars.line = first.line
+      switch (first.code) {
+        case 'bad-json-doc':
+        case 'bad-json':
+        case 'not-array':
+          key = 'sync.data.badJson'
+          break
+        case 'not-object':
+          key = 'sync.data.notObjectLine'
+          break
+        case 'missing-id':
+          key = 'sync.data.missingIdLine'
+          break
+        default:
+          key = 'sync.data.badJsonlLine'
+      }
+    }
+    return translate ? translate(key, vars) : key
+  }
+
   private entry(
     peer: PeerConfig,
     action: LedgerEntry['action'],
@@ -3126,7 +3167,25 @@ export class SyncEngine {
       if (changed.size > 0) {
         touched.add(key)
         const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
-        if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+        if (adapter) {
+          try {
+            await adapter.write(this.deps.port, set, set.records, set.order)
+          } catch (error) {
+            const code = error instanceof Error ? error.message : String(error)
+            if (code === 'doc-concurrent-modified') {
+              await this.ledger.append({
+                at: Date.now(),
+                peerId: peer.id,
+                peerName: peer.name,
+                action: 'error',
+                path: set.path,
+                result: 'info',
+                detail: this.deps.translate?.('sync.data.concurrentModified', {}) ?? code,
+              })
+            }
+            throw error
+          }
+        }
         // 重扫一遍，保证状态与磁盘一致（顺序 / 删除都会变）
         await this.rescanCollection(key)
       }

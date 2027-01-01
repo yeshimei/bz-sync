@@ -28,6 +28,8 @@ export interface DataRecordSet {
   preservedLines?: string[]
   /** 解析问题明细（行号 / 错误码 / 原文），供计数与明细展示 */
   issues?: Array<{ line: number; code: string; raw: string }>
+  /** 数组解析时未能归位的原始元素（含原下标），写回时按原位顺序附回（§22） */
+  preservedItems?: Array<{ index: number; raw: string }>
   /** 自定义记录合并（bz reader 的笔记数组要按条并集，不能整字段覆盖） */
   mergeRecord?: (
     base: JsonRecord | undefined,

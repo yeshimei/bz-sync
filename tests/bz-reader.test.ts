@@ -112,12 +112,12 @@ describe('bz reader 字段级合并与删除传播（§20/§21）', () => {
     expect(highlights).toEqual([])
   })
 
-  it('一边删笔记、另一边改过：删除-修改冲突上报到 notes', () => {
+  it('一边删笔记、另一边改过：删除-修改冲突定位到条目叶子子路径', () => {
     const base = book({ notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
     const local = book({ notes: { highlights: [], excerpts: [], bookmarks: [] } })
     const remote = book({ notes: { highlights: [h('h1', '对面改', 2)], excerpts: [], bookmarks: [] } })
     const merged = mergeReaderBookDetailed(base, local, remote)
-    expect(merged.conflicts).toContain('notes')
+    expect(merged.conflicts).toEqual(['notes.highlights[id:id:h1]'])
   })
 
   it('无稳定 id 的笔记按内容指纹对齐：同内容去重，不产生重复项', () => {
