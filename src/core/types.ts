@@ -113,6 +113,12 @@ export interface StorageConfig {
   spaceCode?: string
   /** 显式允许非 localhost 的 http:// 端点（凭据会明文传输；仅可信局域网） */
   allowInsecureHttp?: boolean
+  /** 该存储的单文件上限（MB，1–64）；缺省 64。仅约束推送到这个存储的文件 */
+  maxFileMB?: number
+  /** 该存储的容量预算（MB，选填）；达到预算（90% 保护线）后停止上传并提示，缺省不设限 */
+  quotaMB?: number
+  /** 首次同步前「体积预检」确认时间戳；未确认前自动同步不向该存储上传 */
+  preflightAt?: number
   lastSyncAt?: number
   /** 最近一次同步失败分类码（安全摘要，不含凭据/内容） */
   lastError?: string
@@ -136,6 +142,25 @@ export interface StorageStatus {
   devices: StorageDeviceStatus[]
   /** 被回滚检测拒收的设备（remote-rollback）：需用户确认后接受回退 */
   blocked: Array<{ deviceId: string; deviceName: string; rev: number; observedRev: number }>
+  /** 最近一次同步时估算的云端已用字节（对象清单大小之和）；未知时缺省 */
+  usageBytes?: number
+  /** 容量到线被拦下时的明细（quota-guard）：已用 / 预算上限 / 尚待上传 */
+  quotaBlocked?: { usedBytes: number; limitBytes: number; pendingBytes: number; pendingFiles: number }
+}
+
+/** 上传体积预检摘要（只读估算，不传任何东西） */
+export interface UploadPreview {
+  /** 将上传的文件数（不含被单文件上限跳过的） */
+  files: number
+  /** 将上传的总字节数（不含被单文件上限跳过的） */
+  bytes: number
+  /** 超过单文件上限、会被跳过的文件数与字节数 */
+  skippedLargeCount: number
+  skippedLargeBytes: number
+  /** 最大的待上传文件（没有则为 null） */
+  largest: { path: string; size: number } | null
+  /** 占用最大的前 5 个顶层目录 */
+  topFolders: Array<{ path: string; bytes: number; files: number }>
 }
 
 
@@ -238,7 +263,10 @@ export interface Settings {
   autoSync: boolean
   syncIntervalSec: number
   excludeFolders: string[]
+  /** 旧版全局单文件上限（已废弃）：只作为 hubMaxFileMB / 各存储 maxFileMB 的迁移来源，不再直接生效 */
   maxFileMB: number
+  /** Hub 通道单文件上限（MB，1–64）；局域网不设上限；各直连存储另有独立上限 */
+  hubMaxFileMB: number
   showStatusBar: boolean
   syncBillData: boolean
   /** 各插件数据同步开关：bz / bz Reader / bz Review / bz Bill / bz Home，默认全部打开（缺省视为全开） */

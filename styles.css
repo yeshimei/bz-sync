@@ -6549,3 +6549,44 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
 }
 .bz-sync-tabs { scrollbar-width: none; -ms-overflow-style: none; }
 .bz-sync-tabs::-webkit-scrollbar { display: none; }
+
+/* ============================================================
+ * 数据根目录 / 排除目录选择器 · 分通道上限 · 首次同步体积预检
+ * ============================================================ */
+.bz-sync-vfolders { display: flex; flex-direction: column; gap: var(--bz-sync-space-sm); }
+.bz-sync-vfolderlist { display: flex; flex-direction: column; gap: 4px; }
+.bz-sync-vfolderrow { display: flex; align-items: center; justify-content: space-between; gap: var(--bz-sync-space-sm); padding: 6px 10px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); }
+.bz-sync-vfolderpath { font-family: var(--bz-sync-font-mono); font-size: var(--bz-sync-font-caption); overflow-wrap: anywhere; }
+.bz-sync-vfolderempty { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }
+.bz-sync-vpathrow { display: flex; align-items: center; justify-content: space-between; gap: var(--bz-sync-space-sm); padding: 6px 10px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); }
+.bz-sync-vpath { font-family: var(--bz-sync-font-mono); font-size: var(--bz-sync-font-caption); overflow-wrap: anywhere; }
+
+.bz-sync-folderpick-note { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); margin-bottom: var(--bz-sync-space-sm); }
+.bz-sync-folderpick-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; padding: 4px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); }
+.bz-sync-folderpick-row { display: flex; align-items: center; gap: var(--bz-sync-space-sm); width: 100%; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--bz-sync-radius-xs); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.bz-sync-folderpick-row:hover { background: var(--bz-sync-surface-hover); }
+.bz-sync-folderpick-row.is-selected { border-color: var(--bz-sync-accent-line); background: var(--bz-sync-accent-soft); }
+.bz-sync-folderpick-mark { flex: 0 0 auto; width: 16px; color: var(--bz-sync-accent); font-size: var(--bz-sync-font-caption); }
+.bz-sync-folderpick-path { flex: 1 1 auto; font-family: var(--bz-sync-font-mono); font-size: var(--bz-sync-font-caption); overflow-wrap: anywhere; }
+.bz-sync-folderpick-missing { flex: 0 0 auto; color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }
+.bz-sync-folderpick-empty { padding: var(--bz-sync-space-md); color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); text-align: center; }
+.bz-sync-folderpick-new { margin-top: var(--bz-sync-space-md); display: flex; flex-direction: column; gap: 6px; }
+.bz-sync-folderpick-newhint { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }
+.bz-sync-folderpick-newrow { display: flex; align-items: center; gap: var(--bz-sync-space-sm); }
+.bz-sync-folderpick-input { flex: 1 1 auto; min-width: 0; height: var(--bz-sync-control-h); padding: 0 10px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); color: inherit; font: inherit; }
+.bz-sync-folderpick-error { color: var(--bz-sync-danger); font-size: var(--bz-sync-font-caption); }
+
+.bz-sync-preflight-modal .bz-sync-modal-b { display: flex; flex-direction: column; gap: var(--bz-sync-space-sm); }
+.bz-sync-preflight-status { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-body); }
+.bz-sync-preflight-error { color: var(--bz-sync-danger); }
+.bz-sync-preflight-summary { font-size: var(--bz-sync-font-emphasis); font-weight: var(--bz-sync-weight-medium); }
+.bz-sync-preflight-line { font-size: var(--bz-sync-font-caption); overflow-wrap: anywhere; }
+.bz-sync-preflight-muted { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }
+.bz-sync-preflight-warn { padding: 6px 10px; border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-warning-soft); color: var(--bz-sync-warning); font-size: var(--bz-sync-font-caption); }
+.bz-sync-preflight-section { display: flex; flex-direction: column; gap: 6px; margin-top: var(--bz-sync-space-sm); }
+.bz-sync-preflight-label { font-size: var(--bz-sync-font-label); color: var(--bz-sync-muted); }
+.bz-sync-preflight-folder { display: flex; align-items: center; gap: var(--bz-sync-space-sm); padding: 4px 8px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); }
+.bz-sync-preflight-folder-path { flex: 1 1 auto; font-family: var(--bz-sync-font-mono); font-size: var(--bz-sync-font-caption); overflow-wrap: anywhere; }
+.bz-sync-preflight-folder-size { flex: 0 0 auto; color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }
+.bz-sync-preflight-input { width: 100%; height: var(--bz-sync-control-h); padding: 0 10px; border: 1px solid var(--bz-sync-border); border-radius: var(--bz-sync-radius-sm); background: var(--bz-sync-surface); color: inherit; font: inherit; }
+.bz-sync-preflight-note { color: var(--bz-sync-muted); font-size: var(--bz-sync-font-caption); }

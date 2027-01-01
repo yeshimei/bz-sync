@@ -26,7 +26,17 @@ import {
 } from 'obsidian'
 
 import { planStateLoad, readInstallId, sidecarStateFile, STATE_FILE_OWN, type InstallStorage } from './core/device-install'
-import { newDeviceId, normalizeSettings, normalizeStorages, defaultSettings, connectionSignature, DEFAULT_PORT } from './core/settings'
+import {
+  newDeviceId,
+  normalizeSettings,
+  normalizeStorages,
+  defaultSettings,
+  connectionSignature,
+  DEFAULT_MAX_FILE_MB,
+  DEFAULT_PORT,
+  MAX_FILE_LIMIT_MB,
+  normalizeQuotaMB,
+} from './core/settings'
 
 import { randomHex, randomBytes, sixDigitCode, timingSafeEqual } from './core/crypto'
 import { toBase64, utf8Encode, utf8Decode } from './core/bytes'
@@ -45,7 +55,7 @@ import type { ApiDeps } from './platform/api'
 
 import { CANDIDATE_PROBE_TIMEOUT_MS, testPeerCandidates, testPeerConnection } from './platform/diagnose'
 import { changePeerAddress as runChangePeerAddress } from './platform/peer-address-actions'
-import { diagnosisText, syncErrorReason } from './ui/common'
+import { diagnosisText, formatBytes, syncErrorReason } from './ui/common'
 import { allLanAddresses, hostOfAddress, isPrivateLanIPv4, lanAddresses as usableLanAddresses, type LanAddressView, type NetworkInterfaceMap } from './platform/lan-address'
 import { PairSessionStore } from './platform/pair-session'
 import { PairRateLimiter } from './platform/pair-rate-limit'
@@ -78,8 +88,9 @@ import { SupportModal } from './ui/modals/support'
 import { openChangelogModal } from './ui/modals/changelog'
 import { openAnnouncementModal } from './ui/modals/announcement'
 import type { SyncHost } from './ui/host'
-import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult } from './ui/host'
+import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult, StorageUploadPreview } from './ui/host'
 import { StorageSpaceModal } from './ui/modals/storage'
+import { StoragePreflightModal } from './ui/modals/storage-preflight'
 import { HubModal } from './ui/modals/hub'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
 import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
@@ -762,8 +773,17 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.setPaused(false)
   }
 
-  progress(): { done: number; total: number } | null {
-    return null
+  progress(): { done: number; total: number; bytesDone?: number; bytesTotal?: number } | null {
+    return this.engine.progress()
+  }
+
+  /** 停止本轮同步（在文件/对象边界生效；正在传的那一个文件会传完） */
+  stopSync(): void {
+    this.engine.requestStop()
+  }
+
+  isStopping(): boolean {
+    return this.engine.isStopping()
   }
 
   storageUsage(): { bytes: number; versions: number; backups: number } {
@@ -876,7 +896,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       unpairDevice: async (id) => this.removePeer(id),
 
       listConflicts: (): ConflictView[] =>
-        this.engine.conflicts.list().map((conflict) => ({
+        this.engine.conflicts
+          .list()
+          .filter((conflict) => (conflict.status ?? 'open') === 'open')
+          .map((conflict) => ({
           id: conflict.id,
           path: conflict.path,
           kind: conflict.kind,
@@ -1079,7 +1102,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         return { ok: true }
       case 'resolve-local':
       case 'resolve-remote': {
-        const first = this.engine.conflicts.list()[0]
+        const first = this.engine.conflicts.list().find((c) => (c.status ?? 'open') === 'open')
         if (!first) return { ok: false, message: '没有待处理冲突' }
         void this.syncApiHost().resolveConflict(first.id, action === 'resolve-local' ? 'local' : 'remote')
         return { ok: true }
@@ -1305,11 +1328,18 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   // ───────────────────────────── 同步调度 ─────────────────────────────
 
   async syncAll(): Promise<void> {
+    if (!(await this.ensureStoragePreflight())) {
+      this.updateStatus()
+      return
+    }
     const reports = await this.engine.syncAll(true)
+    const stopped = this.engine.lastRunStopped()
     let hubResult: { ok: boolean; code?: string } | null = null
-    if (this.settings.hub?.token) hubResult = await this.runHubSync(true)
+    if (!stopped && this.settings.hub?.token) hubResult = await this.runHubSync(true)
     const failed = reports.find((report) => report.error)
-    if (failed?.error) {
+    if (stopped) {
+      this.notifyStopToast()
+    } else if (failed?.error) {
       this.notify(this.syncErrorText(failed.error), 7000)
     } else if (hubResult && !hubResult.ok) {
       this.notify(uiT(hubErrorI18nKey(hubResult.code ?? 'network')), 7000)
@@ -1320,9 +1350,70 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.emitDomain()
   }
 
+  /** 停止后的收尾提示：本轮完成 n 个，剩余 m 个下次继续 */
+  private notifyStopToast(): void {
+    const p = this.engine.stoppedProgress()
+    const done = p?.done ?? 0
+    const remain = Math.max(0, (p?.total ?? 0) - done)
+    this.notify(this.t('toast.syncStopped', { n: done, m: remain }), 6000)
+  }
+
+  /**
+   * 首次同步前体积预检：有存储已加入空间但还没确认过预检时，逐个弹窗让用户看清将上传多少、可设容量上限 / 排除大目录。
+   * 返回 false 表示用户取消（本轮不开始同步）。
+   */
+  private async ensureStoragePreflight(list?: StorageConfig[]): Promise<boolean> {
+    const pending = (list ?? this.settings.storages ?? []).filter(
+      (item) => Boolean(item.spaceCode) && item.preflightAt === undefined,
+    )
+    for (const cfg of pending) {
+      const proceed = await new Promise<boolean>((resolve) => {
+        new StoragePreflightModal(this.app, this.makeCtx(), cfg, (ok) => resolve(ok)).open()
+      })
+      if (!proceed) return false
+    }
+    return true
+  }
+
+  /** 只读预检数据：先重扫本地，再按该存储的单文件上限估算上传量 / 最大文件 / 前 5 大目录 */
+  async previewStorageUpload(id: string): Promise<StorageUploadPreview | null> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return null
+    try {
+      await this.engine.rescan()
+    } catch {
+      /* 扫描失败用现有快照估算 */
+    }
+    const limitMB = Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Math.floor(cfg.maxFileMB ?? DEFAULT_MAX_FILE_MB)))
+    const preview = this.engine.uploadPreview(limitMB * 1024 * 1024)
+    const status = this.engine.status().storages?.find((item) => item.storage.id === id)
+    const quotaMB = typeof cfg.quotaMB === 'number' && Number.isFinite(cfg.quotaMB) && cfg.quotaMB > 0 ? cfg.quotaMB : undefined
+    return {
+      ...preview,
+      ...(status?.usageBytes !== undefined ? { usedBytes: status.usageBytes } : {}),
+      ...(quotaMB !== undefined ? { quotaBytes: Math.floor(quotaMB * 1024 * 1024) } : {}),
+    }
+  }
+
+  /** 预检确认：保存容量预算（空/0 = 不设限）并记录确认时间，此后自动同步才会向该存储上传 */
+  async confirmStoragePreflight(id: string, quotaMB?: number): Promise<boolean> {
+    const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
+    if (!cfg) return false
+    const normalized = normalizeQuotaMB(quotaMB)
+    if (normalized === undefined) delete cfg.quotaMB
+    else cfg.quotaMB = normalized
+    cfg.preflightAt = Date.now()
+    delete cfg.lastError
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    this.updateStatus()
+    return true
+  }
+
   async syncPeer(id: string): Promise<void> {
     const report = await this.engine.syncPeer(id, true)
-    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
+    if (report.error === 'stopped') this.notifyStopToast()
+    else if (report.error) this.notify(this.syncErrorText(report.error), 7000)
     else this.notify(this.t('toast.syncDone'))
     this.updateStatus()
     this.emitDomain()
@@ -1332,10 +1423,25 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (code === 'delete-guard') return this.t('toast.deleteGuardShort')
     const raw = code.trim()
     if (raw === 'busy' || raw === 'peer-busy') return this.t('center.busy')
+    if (raw === 'quota-guard') return this.notifyQuotaGuardText()
     const key = storageErrorKey(raw)
     if (key) return this.t('toast.syncFailed', { e: this.t(key) })
 
     return this.t('toast.syncFailed', { e: syncErrorReason(this.t, raw) })
+  }
+
+  /** quota-guard 的提示：带上具体数字（已用 / 上限 / 待上传） */
+  private notifyQuotaGuardText(): string {
+    const blocked = this.engine.status().storages?.find((item) => item.quotaBlocked)?.quotaBlocked
+    if (blocked) {
+      return this.t('toast.quotaGuard', {
+        used: formatBytes(blocked.usedBytes),
+        limit: formatBytes(blocked.limitBytes),
+        n: blocked.pendingFiles,
+        size: formatBytes(blocked.pendingBytes),
+      })
+    }
+    return this.t('toast.syncFailed', { e: this.t('storage.err.quotaGuard') })
   }
 
   /** 每设备「测试连接」：按 当前→上次可用→发现候补 顺序短超时预检；成功才把命中地址写为当前+lastGood。 */
@@ -1441,6 +1547,16 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (existing) raw.id = existing.id
     const normalized = normalizeStorages([raw], previous)[0]
     if (!normalized) return null
+    // 换了落点（端点/前缀/类型/空间）：之前的首次预检确认作废，重新走一次体积预检
+    if (
+      existing &&
+      (existing.endpoint !== normalized.endpoint ||
+        (existing.prefix ?? '') !== (normalized.prefix ?? '') ||
+        existing.kind !== normalized.kind ||
+        (existing.spaceCode ?? '') !== (normalized.spaceCode ?? ''))
+    ) {
+      delete normalized.preflightAt
+    }
     this.settings.storages = previous.some((item) => item.id === normalized.id)
       ? previous.map((item) => (item.id === normalized.id ? normalized : item))
       : [...previous, normalized]
@@ -1483,8 +1599,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.notify(this.t('storage.err.storageMissing'), 6000)
       return
     }
+    if (!(await this.ensureStoragePreflight([cfg]))) {
+      this.updateStatus()
+      return
+    }
     const report = await this.engine.syncStorage(cfg, true)
-    if (report.error) this.notify(this.syncErrorText(report.error), 7000)
+    if (report.error === 'stopped') this.notifyStopToast()
+    else if (report.error) this.notify(this.syncErrorText(report.error), 7000)
     else this.notify(this.t('toast.syncDone'))
     this.updateStatus()
     this.notifyPeersChanged()
@@ -1500,10 +1621,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const space = createSpace()
     cfg.spaceCode = space.spaceCode
     delete cfg.lastError
+    delete cfg.preflightAt
     cfg.lastSyncAt = undefined
     await this.saveSettings()
     this.notifyPeersChanged()
-    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    window.setTimeout(() => void this.syncStorage(id).then(() => this.updateStatus()), 200)
     return { spaceCode: space.spaceCode, fingerprint: spaceFingerprint(space.spaceCode) }
   }
 
@@ -1550,11 +1672,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       if (!current) return false
       current.spaceCode = code
       delete current.lastError
+      delete current.preflightAt
       current.lastSyncAt = undefined
       await this.saveSettings()
     }
     this.notifyPeersChanged()
-    window.setTimeout(() => void this.engine.syncStorage(cfg, true).then(() => this.updateStatus()), 200)
+    window.setTimeout(() => void this.syncStorage(id).then(() => this.updateStatus()), 200)
     return true
   }
 
@@ -1729,7 +1852,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
           if (report.ok) {
             current.lastSyncAt = Date.now()
             delete current.lastError
-          } else {
+          } else if (report.error !== 'stopped') {
             current.lastError = report.error ?? 'network'
           }
           await this.saveSettings()
@@ -2433,7 +2556,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       },
       checkReplay: (peerId, nonce, timestamp) => this.replayCache.accept(peerId, nonce, timestamp),
       syncLock: this.syncLock,
-      maxUploadBytes: () => this.settings.maxFileMB * 1024 * 1024,
+      // 局域网通道不设单文件上限（大文件直接收，不再按 maxFileMB 拒收）
+      maxUploadBytes: () => Number.POSITIVE_INFINITY,
       log: (message) => console.debug(`[bz sync] ${message}`),
     }
   }

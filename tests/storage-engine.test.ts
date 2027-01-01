@@ -53,6 +53,7 @@ class Device {
           accessKeyId: s3.accessKeyId,
           secretAccessKey: s3.secretAccessKey,
           spaceCode,
+          preflightAt: 1700000000000,
         }
       : {
           id: 'webdav1',
@@ -63,6 +64,7 @@ class Device {
           username: 'alice',
           password: 'app-password',
           spaceCode,
+          preflightAt: 1700000000000,
         }
     if (opts.prefix !== undefined) cfg.prefix = opts.prefix
     this.settings.storages = [cfg]
@@ -1130,5 +1132,121 @@ describe('直连存储 S3（MemoryS3 合同，与 WebDAV 同一套引擎路径�
     expect(readIds(A)).toEqual(['h1', 'h2', 'h3'])
     A.dispose()
     B.dispose()
+  })
+})
+
+describe('分通道上限 / 容量预算 / 预检闸 / 可中断同步', () => {
+  it('每存储独立单文件上限：超过上限的文件不推送到这个存储，其余照常；预检报出跳过数量', async () => {
+    const big = 'x'.repeat(2 * 1024 * 1024)
+    const { devices } = await makeDevices(['A', 'B'], { A: { 'notes/small.md': 'hello', 'big.bin': big }, B: {} })
+    const A = devices['A']!
+    const B = devices['B']!
+    A.storage.maxFileMB = 1
+    await A.init()
+    await B.init()
+    const ra = await A.sync()
+    expect(ra.ok).toBe(true)
+    expect(A.engine.status().storages?.[0]?.storage.maxFileMB).toBe(1)
+    const rb = await B.sync()
+    expect(rb.ok).toBe(true)
+    expect(B.has('notes/small.md')).toBe(true)
+    expect(B.has('big.bin')).toBe(false)
+
+    const preview = A.engine.uploadPreview(1 * 1024 * 1024)
+    expect(preview.skippedLargeCount).toBe(1)
+    expect(preview.skippedLargeBytes).toBe(big.length)
+    expect(preview.files).toBe(1)
+    expect(preview.largest?.path).toBe('notes/small.md')
+    expect(preview.topFolders[0]?.path).toBe('notes')
+    // 局域网通道不传上限 → 不限时不跳过
+    expect(A.engine.uploadPreview(Number.POSITIVE_INFINITY).skippedLargeCount).toBe(0)
+
+    // 把上限调回 64 后能推上去
+    A.storage.maxFileMB = 64
+    expect((await A.sync()).ok).toBe(true)
+    expect((await B.sync()).ok).toBe(true)
+    expect(B.has('big.bin')).toBe(true)
+    A.dispose()
+    B.dispose()
+  })
+
+  it('容量预算闸：待上传超过 90% 保护线 → quota-guard 停住不传；调高预算后继续成功', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'hello' } })
+    const A = devices['A']!
+    A.storage.quotaMB = 0.5
+    await A.init()
+    const first = await A.sync()
+    expect(first.ok).toBe(true)
+    const used = A.engine.status().storages?.[0]?.usageBytes ?? 0
+    expect(used).toBeGreaterThan(0)
+
+    const payload = 500 * 1024
+    await A.write('big.bin', 'y'.repeat(payload))
+    const blocked = await A.sync()
+    expect(blocked.ok).toBe(false)
+    expect(blocked.error).toBe('quota-guard')
+    expect(A.storage.lastError).toBe('quota-guard')
+    const st = A.engine.status().storages?.[0]
+    expect(st?.quotaBlocked?.pendingFiles).toBe(1)
+    expect(st?.quotaBlocked?.pendingBytes).toBe(payload)
+    expect(st?.quotaBlocked?.limitBytes).toBe(512 * 1024)
+    expect(st?.lastError).toBe('quota-guard')
+
+    A.storage.quotaMB = 10
+    const ok = await A.sync()
+    expect(ok.ok).toBe(true)
+    expect(A.engine.status().storages?.[0]?.quotaBlocked).toBeUndefined()
+    expect(A.engine.status().storages?.[0]?.lastSyncAt).toBeGreaterThan(0)
+    A.dispose()
+  })
+
+  it('首次预检闸：未确认 preflightAt 的存储在自动轮跳过不上传；手动可执行；确认后自动轮纳入', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'A' } })
+    const A = devices['A']!
+    delete A.storage.preflightAt
+    await A.init()
+    expect(await A.engine.syncAll(false)).toEqual([])
+    expect(A.storage.lastSyncAt).toBeUndefined()
+    expect(A.engine.status().storages?.[0]?.lastError).toBeUndefined()
+    expect((await A.engine.ledger.tail(50)).filter((entry) => entry.result === 'fail')).toEqual([])
+
+    const manual = await A.engine.syncAll(true)
+    expect(manual[0]?.ok).toBe(true)
+
+    A.storage.preflightAt = Date.now()
+    await A.write('b.md', 'B')
+    const auto = await A.engine.syncAll(false)
+    expect(auto.map((report) => report.peerId)).toEqual(['st:webdav1'])
+    expect(auto[0]?.ok).toBe(true)
+    A.dispose()
+  })
+
+  it('立即同步可中断：文件/对象边界停下，不算失败、不写 lastError 与失败台账；下一轮正常完成', async () => {
+    const { devices } = await makeDevices(['A'], { A: { 'a.md': 'A', 'b.md': 'B', 'c.md': 'C' } })
+    const A = devices['A']!
+    await A.init()
+    const run = A.engine.syncAll(true)
+    expect(A.engine.isStopping()).toBe(false)
+    A.engine.requestStop()
+    const reports = await run
+    expect(reports).toHaveLength(1)
+    expect(reports[0]?.error).toBe('stopped')
+    expect(reports[0]?.ok).toBe(false)
+    expect(A.engine.lastRunStopped()).toBe(true)
+    expect(A.engine.isStopping()).toBe(false)
+    expect(A.engine.progress()).toBeNull()
+    expect(A.storage.lastError).toBeUndefined()
+    expect((await A.engine.ledger.tail(50)).filter((entry) => entry.result === 'fail')).toEqual([])
+    const prog = A.engine.stoppedProgress()
+    expect(prog).not.toBeNull()
+
+    const next = await A.sync()
+    expect(next.ok).toBe(true)
+    expect(A.engine.status().storages?.[0]?.lastSyncAt).toBeGreaterThan(0)
+    expect((A.engine.status().storages?.[0]?.usageBytes ?? 0)).toBeGreaterThan(0)
+    // 空闲时点停止不产生副作用
+    A.engine.requestStop()
+    expect(A.engine.isStopping()).toBe(false)
+    A.dispose()
   })
 })

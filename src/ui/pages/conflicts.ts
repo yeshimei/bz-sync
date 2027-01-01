@@ -28,8 +28,13 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement, options?: { 
   let alive = true
   let rescanning = false
 
+  const refreshAfterChange = (): void => {
+    if (ctx.refreshShell) ctx.refreshShell()
+    else render()
+  }
+
   const openResolve = (c: ConflictRecord): void => {
-    ctx.openModal(new ConflictResolveModal(ctx, c, { onDone: () => render() }))
+    ctx.openModal(new ConflictResolveModal(ctx, c, { onDone: refreshAfterChange }))
   }
 
   const doRescan = (): void => {
@@ -41,13 +46,14 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement, options?: { 
       .catch(() => undefined)
       .finally(() => {
         rescanning = false
-        if (alive) render()
+        if (alive) refreshAfterChange()
       })
   }
 
   const render = (): void => {
     if (!alive) return
-    const list = host.engine.listConflicts()
+    // 已解决的冲突留在 index 里只供「清理已解决冲突」等维护功能使用，待处理列表/数量只算 open
+    const list = host.engine.listConflicts().filter((c) => (c.status ?? 'open') === 'open')
     const s = host.settings
 
     const nodes: HTMLElement[] = []
@@ -60,7 +66,7 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement, options?: { 
           sub: t('ui2.conflictBannerSub'),
         }),
       )
-      const batchBar = conflictBatchBar(ctx, list, () => render())
+      const batchBar = conflictBatchBar(ctx, list, () => refreshAfterChange())
       if (batchBar) nodes.push(batchBar)
     }
 

@@ -53,11 +53,12 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
   const { host, t } = ctx
   const s = host.settings
   const eng = host.engine.status()
-  const openConflicts = host.engine.listConflicts()
+  const openConflicts = host.engine.listConflicts().filter((c) => (c.status ?? 'open') === 'open')
   const hub = host.hubStatus?.()
   const usage = host.versionUsage()
   const paused = host.isPaused?.() ?? false
   const prog = host.progress?.()
+  const stopping = host.isStopping?.() ?? false
   const onlineNet = typeof navigator === 'undefined' || navigator.onLine !== false
   const storageErrors = (eng.storages ?? []).map((st) => st.lastError).filter((x): x is string => Boolean(x))
   const health = deriveSyncHealth({
@@ -80,9 +81,23 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
             : t('ui2.allSync')
   const peers = s.peers ?? []
   const onlinePeers = peers.filter((p) => isPeerOnline(p)).length
+  const progressText =
+    prog && prog.total > 0
+      ? t('ui2.syncProgress', {
+          done: prog.done,
+          total: prog.total,
+          doneSize: formatBytes(prog.bytesDone ?? 0),
+          totalSize: formatBytes(prog.bytesTotal ?? 0),
+        })
+      : ''
   const subText =
     kind === 'syncing'
-      ? (prog && (prog as { currentPath?: string }).currentPath ? `${t('ui2.syncBusySub')} · ${(prog as { currentPath?: string }).currentPath}` : t('ui2.syncBusySub'))
+      ? stopping
+        ? t('ui2.stoppingSub')
+        : progressText ||
+          (prog && (prog as { currentPath?: string }).currentPath
+            ? `${t('ui2.syncBusySub')} · ${(prog as { currentPath?: string }).currentPath}`
+            : t('ui2.syncBusySub'))
       : health === 'paused'
         ? t('ui2.syncPausedSub')
         : health === 'offline'
@@ -141,7 +156,17 @@ export function renderWideOverview(ctx: PageCtx, deps: WideOverviewDeps): HTMLEl
       h('div', {
         cls: 'bz-sync-ostatus-acts',
         children: [
-          vBtn(t('action.syncNow'), { kind: 'pri', icon: 'refresh-cw', disabled: kind === 'syncing', onClick: () => deps.doSync() }),
+          kind === 'syncing'
+            ? vBtn(stopping ? t('ui2.stoppingSync') : t('ui2.stopSync'), {
+                kind: 'default',
+                icon: 'square',
+                disabled: stopping,
+                onClick: () => {
+                  host.stopSync?.()
+                  deps.onStateToggled?.()
+                },
+              })
+            : vBtn(t('action.syncNow'), { kind: 'pri', icon: 'refresh-cw', onClick: () => deps.doSync() }),
           togglePauseBtn,
         ],
       }),

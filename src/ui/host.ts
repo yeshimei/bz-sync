@@ -6,7 +6,7 @@ import type { BackupFile } from '../platform/backup-archive'
 import type { Patron } from '../data/patrons'
 import type { Diagnosis } from '../core/diagnosis'
 import type { SyncEngine } from '../core/engine'
-import type { ConflictRecord, PeerConfig, Settings, StorageConfig, VersionEntry } from '../core/types'
+import type { ConflictRecord, PeerConfig, Settings, StorageConfig, UploadPreview, VersionEntry } from '../core/types'
 import type { VersionPreview } from '../core/version-preview'
 import type { ActivateResult, EntitlementSnapshot } from '../license/entitlement'
 
@@ -49,6 +49,13 @@ export interface StorageJoinPreview {
   files?: number
   /** 失败时的安全短码 */
   code?: string
+}
+
+export interface StorageUploadPreview extends UploadPreview {
+  /** 最近一次估算的云端已用字节 */
+  usedBytes?: number
+  /** 已保存的容量预算（字节） */
+  quotaBytes?: number
 }
 
 export interface SyncHost {
@@ -173,7 +180,11 @@ export interface SyncHost {
   pause?(): void
   resume?(): void
   /** 可选：同步进度；无进度源返回 null */
-  progress?(): { done: number; total: number } | null
+  progress?(): { done: number; total: number; bytesDone?: number; bytesTotal?: number } | null
+  /** 可选：停止本轮同步（在文件/对象边界生效） */
+  stopSync?(): void
+  /** 可选：是否已请求停止（显示「正在停止…」） */
+  isStopping?(): boolean
   /** 可选：数据占用汇总（版本 + 备份等） */
   storageUsage?(): { bytes: number; versions: number; backups: number }
   /** 可选：备份清单（备份与恢复弹窗） */
@@ -197,6 +208,10 @@ export interface SyncHost {
   previewStorageJoin?(id: string, rawCode: string): Promise<StorageJoinPreview>
   joinStorageSpace?(id: string, rawCode: string): Promise<boolean>
   acceptStorageRollback?(storageId: string, deviceId: string): Promise<boolean>
+  /** 可选：首次同步前只读体积预检（文件数 / 字节 / 最大文件 / 前 5 大目录） */
+  previewStorageUpload?(id: string): Promise<StorageUploadPreview | null>
+  /** 可选：确认首次同步前预检并保存容量预算（MB，缺省/0 = 不设限） */
+  confirmStoragePreflight?(id: string, quotaMB?: number): Promise<boolean>
 
   // ── Hub 中继（配置与凭据仅存 data.json）──
   openHubModal?(prefillLink?: string): void

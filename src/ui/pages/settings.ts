@@ -12,7 +12,7 @@
 
 import { ConfirmDangerModal, h, iconEl } from '../kit'
 import type { Settings, PluginDataId, PluginDataSyncMap } from '../../core/types'
-import { defaultPluginDataSync } from '../../core/settings'
+import { defaultPluginDataSync, MAX_FILE_LIMIT_MB } from '../../core/settings'
 import type { PageCtx, PageHandle } from '../contract'
 import type { FailReason } from '../../license/entitlement'
 import { formatBytes } from '../common'
@@ -27,6 +27,7 @@ import { buildLicGroup } from '../lic-group'
 import { buildAboutBar } from '../about-bar'
 import { vBanner, vBtn, vBtnRow, vInput, vNote, vPill, vSelect, vSetRow, vStackField, vSubhead, vSwitch } from '../v2-widgets'
 import { StorageEditModal, StorageSpaceModal } from '../modals/storage'
+import { FolderPickModal, normalizeFolderPath } from '../modals/folder-pick'
 import { HubModal } from '../modals/hub'
 import { SupportModal } from '../modals/support'
 import { PatronsModal } from '../modals/patrons'
@@ -62,18 +63,6 @@ export interface SettingsViewOptions {
 /** 根据摘要模型覆盖真实授权档位摘要（licGrp 组头 foldsum 与行数一致）。 */
 export function overrideLicSummary(items: GroupSummaryItem[], tierText: string, licCount: number): GroupSummaryItem[] {
   return items.map((it) => (it.id === 'licGrp' ? { ...it, summary: tierText, count: licCount } : it))
-}
-
-function makeTextarea(initial: string, mono: boolean, onCommit: (value: string) => void): HTMLTextAreaElement {
-  return h('textarea', {
-    cls: ['bz-sync-vtextarea', mono ? 'is-mono' : ''].filter(Boolean),
-    attr: { rows: '4', spellcheck: 'false' },
-    events: {
-      change: (event) => {
-        if (event.currentTarget instanceof HTMLTextAreaElement) onCommit(event.currentTarget.value)
-      },
-    },
-  })
 }
 
 function numOptions(values: readonly number[], current: number, labelFn: (n: number) => string): Array<{ value: string; label: string }> {
@@ -355,39 +344,95 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       ]),
     )
 
-    // 3. 同步范围 scopeGrp
-    const exArea = makeTextarea(s.excludeFolders.join('\n'), true, (val) => {
-      const parts = val.split(/[\n,]/).map((x) => x.trim()).filter(Boolean)
-      void persist((st) => { st.excludeFolders = parts })
+    // 3. 同步范围 scopeGrp —— 数据根目录 / 排除目录都只能从库内文件夹选择器里选，不能手动输入路径
+    const effectiveRoot = s.dataRoot || 'bz-sync'
+    const excludeFolders = (s.excludeFolders ?? []).map(normalizeFolderPath).filter(Boolean)
+    const excludedList = h(
+      'div',
+      { cls: 'bz-sync-vfolderlist' },
+      excludeFolders.length > 0
+        ? excludeFolders.map((path) =>
+            h('div', { cls: 'bz-sync-vfolderrow' }, [
+              h('span', { cls: 'bz-sync-vfolderpath', text: path }),
+              vBtn(t('action.remove'), {
+                kind: 'default',
+                sm: true,
+                onClick: () =>
+                  void persist((st) => {
+                    st.excludeFolders = (st.excludeFolders ?? []).filter((item) => normalizeFolderPath(item) !== path)
+                  }),
+              }),
+            ]),
+          )
+        : [h('div', { cls: 'bz-sync-vfolderempty', text: t('ui2.excludeEmpty') })],
+    )
+    const addExcludeBtn = vBtn(t('ui2.addExcludeFolder'), {
+      kind: 'default',
+      sm: true,
+      icon: 'plus',
+      onClick: () =>
+        new FolderPickModal(app, {
+          heading: t('folderPick.headingExclude'),
+          mode: 'multi',
+          initial: excludeFolders,
+          confirmLabel: t('action.confirm'),
+          createFolder: async (path) => {
+            await app.vault.createFolder(path)
+          },
+          onConfirm: (paths) => {
+            void persist((st) => {
+              st.excludeFolders = paths
+            })
+          },
+        }).open(),
     })
-    const dataRootInput = vInput({ value: s.dataRoot, mono: true, onCommit: (val) => {
-      const next = val.trim()
-      if (next === s.dataRoot) return
-      new ConfirmDangerModal(app, {
-        heading: t('settings.dataRoot'),
-        description: t('settings.dataRootConfirm', { path: next || t('settings.dataRootDefault') }),
-        confirmLabel: t('action.confirm'),
-        cancelLabel: t('action.cancel'),
-        onConfirm: () => {
-          void persist((st) => { st.dataRoot = next }, true).then(() => host.toast(t('settings.dataRootSaved')))
-        },
-      }).open()
-    } })
+    const excludeStack = vStackField(t('ui2.excludeRulesLabel'), h('div', { cls: 'bz-sync-vfolders' }, [excludedList, addExcludeBtn]), t('ui2.excludeNote'))
+
+    const dataRootDisplay = h('div', { cls: 'bz-sync-vpathrow' }, [
+      h('span', {
+        cls: 'bz-sync-vpath',
+        text: s.dataRoot ? s.dataRoot : `${t('settings.dataRootDefault')} · ${effectiveRoot}`,
+      }),
+      vBtn(t('ui2.chooseFolderBtn'), {
+        kind: 'default',
+        sm: true,
+        onClick: () =>
+          new FolderPickModal(app, {
+            heading: t('folderPick.headingSingle'),
+            mode: 'single',
+            initial: [effectiveRoot],
+            confirmLabel: t('ui2.useFolderBtn'),
+            createFolder: async (path) => {
+              await app.vault.createFolder(path)
+            },
+            onConfirm: ([picked]) => {
+              if (!picked || picked === s.dataRoot) return
+              new ConfirmDangerModal(app, {
+                heading: t('settings.dataRoot'),
+                description: t('settings.dataRootConfirm', { path: picked }),
+                confirmLabel: t('action.confirm'),
+                cancelLabel: t('action.cancel'),
+                onConfirm: () => {
+                  void persist((st) => {
+                    st.dataRoot = picked
+                  }, true).then(() => host.toast(t('settings.dataRootSaved')))
+                },
+              }).open()
+            },
+          }).open(),
+      }),
+    ])
 
     wrap.append(
       foldFor('scopeGrp', [
-        vStackField(t('ui2.excludeRulesLabel'), exArea, t('ui2.excludeNote')),
-        vSetRow({
-          title: t('ui2.maxFileLabel'),
-          control: vSelect({ value: String(s.maxFileMB), options: numOptions([20, 50, 100, 200], s.maxFileMB, (n) => `${n} MB`), onChange: (v) => void persist((st) => { st.maxFileMB = Number(v) || 50 }) }),
-        }),
+        excludeStack,
         ...pluginDataSyncRows(s),
         vSetRow({
           title: t('ui2.billReloadLabel'),
           meta: t('ui2.billReloadMeta'),
           control: vSwitch(s.autoReloadBill, t('ui2.billReloadLabel'), (next) => void persist((st) => { st.autoReloadBill = next })),
         }),
-        vStackField(t('settings.dataRoot'), dataRootInput, t('ui2.dataRootMeta')),
+        vStackField(t('settings.dataRoot'), dataRootDisplay, t('ui2.dataRootMeta')),
       ]),
     )
 
@@ -395,6 +440,23 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const storages = s.storages ?? []
     const storageRows: HTMLElement[] = storages.map((cfg) => {
       const stStatus = host.engine.status().storages?.find((x) => x.storage.id === cfg.id)
+      const limitMB = Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Math.floor(cfg.maxFileMB ?? MAX_FILE_LIMIT_MB)))
+      // 单测替身 engine 可能没有 uploadPreview：缺省时跳过「已跳过 N 个大文件」这行
+      const preview = typeof host.engine.uploadPreview === 'function' ? host.engine.uploadPreview(limitMB * 1024 * 1024) : null
+      const metaLines = [`${cfg.kind === 's3' ? 'S3' : 'WebDAV'} · ${cfg.endpoint}`]
+      if (typeof cfg.quotaMB === 'number' && cfg.quotaMB > 0) {
+        metaLines.push(t('ui2.storageQuotaMeta', { used: formatBytes(stStatus?.usageBytes ?? 0), limit: formatBytes(cfg.quotaMB * 1024 * 1024), mb: String(limitMB) }))
+      } else if (typeof stStatus?.usageBytes === 'number') {
+        metaLines.push(t('ui2.storageUsedMeta', { used: formatBytes(stStatus.usageBytes), mb: String(limitMB) }))
+      } else {
+        metaLines.push(t('ui2.storageLimitMeta', { mb: String(limitMB) }))
+      }
+      if (preview && preview.skippedLargeCount > 0) {
+        metaLines.push(t('ui2.storageSkippedMeta', { n: preview.skippedLargeCount, size: formatBytes(preview.skippedLargeBytes) }))
+      }
+      if (stStatus?.quotaBlocked) {
+        metaLines.push(t('ui2.storageQuotaBlockedMeta'))
+      }
       const right = h('div', { cls: 'bz-sync-vinline-btns' }, [
         vPill(stStatus?.lastError ? t('ui2.offlineShort') : t('ui2.connectedBadge'), stStatus?.lastError ? 'base' : 'ok'),
         vBtn(t('ui2.testConnection'), {
@@ -422,7 +484,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
             cls: 'bz-sync-vlist-main',
             children: [
               h('div', { cls: 'bz-sync-vlist-title', text: cfg.name || cfg.endpoint }),
-              h('div', { cls: 'bz-sync-vlist-meta', text: `${cfg.kind === 's3' ? 'S3' : 'WebDAV'} · ${cfg.endpoint}` }),
+              ...metaLines.map((line) => h('div', { cls: 'bz-sync-vlist-meta', text: line })),
             ],
           }),
           right,
@@ -538,6 +600,15 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
               autoSync: next,
             }
           })
+        }),
+      }),
+      vSetRow({
+        title: t('ui2.hubMaxFileLabel'),
+        meta: t('ui2.hubMaxFileMeta'),
+        control: vSelect({
+          value: String(Math.min(MAX_FILE_LIMIT_MB, Math.max(1, s.hubMaxFileMB ?? 64))),
+          options: numOptions([5, 10, 20, 50, MAX_FILE_LIMIT_MB], Math.min(MAX_FILE_LIMIT_MB, Math.max(1, s.hubMaxFileMB ?? 64)), (n) => `${n} MB`),
+          onChange: (v) => void persist((st) => { st.hubMaxFileMB = Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Number(v) || 64)) }),
         }),
       }),
       vSetRow({

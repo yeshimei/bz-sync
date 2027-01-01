@@ -44,6 +44,8 @@ export interface PageCtx {
   openDevice?(peerId: string): void
   /** SyncApi 传入的预选文件路径（冲突或记录主从页优先选中它）。 */
   selectedPath?: string | null
+  /** 重绘外壳（顶栏/侧栏徽标 + 当前页）；冲突数量变化后调用，避免徽标停留在旧数字。 */
+  refreshShell?(): void
 }
 
 /** 页面生命周期句柄；refresh 可选（宿主数据变化时主动刷新）。 */

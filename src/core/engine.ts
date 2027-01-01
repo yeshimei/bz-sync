@@ -44,6 +44,7 @@ import {
   type SyncReport,
   type SyncState,
   type TransportKind,
+  type UploadPreview,
   type VersionEntry,
 } from './types'
 import type { JsonRecord } from './types'
@@ -52,7 +53,7 @@ import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
 import { ReaderAdapter } from './adapters/bz-reader'
 import { createBzAdapter, createHomeAdapter, createReviewAdapter, resolveSafeVaultDir } from './adapters/plugins'
-import { collectionPluginId, isPluginDataSyncEnabled } from './settings'
+import { collectionPluginId, DEFAULT_MAX_FILE_MB, isPluginDataSyncEnabled, MAX_FILE_LIMIT_MB } from './settings'
 import type { PluginDataId } from './types'
 import { BlobStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore, type UndoEntry } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
@@ -74,9 +75,13 @@ import {
   StorageSpaceError,
   StorageStateStore,
   type PublishResult,
+  type StorageDeviceListing,
   type StoragesLocalFile,
 } from '../platform/storage-space'
 
+
+/** 直连存储容量预算的保护线：用到配额的这个比例就不再上传（给后续编辑留余量） */
+export const STORAGE_QUOTA_GUARD_RATIO = 0.9
 
 /** 可注入时钟：退避定时与随机抖动走这里，测试不依赖真实 sleep。 */
 export interface EngineClock {
@@ -209,6 +214,15 @@ export class SyncEngine {
   private pendingForegroundSync = false
   private settingsEpoch = 0
   private readonly downloadStores = new Map<string, DownloadResumeStore>()
+  /** 本轮「停止同步」请求：只在文件/对象边界生效，不打断正在传的那一个文件 */
+  private stopRequested = false
+  private stoppedRun = false
+  /** 本轮进度（文件数 + 字节数）；未在同步时为 null */
+  private progressState: { done: number; total: number; bytesDone: number; bytesTotal: number } | null = null
+  /** 直连存储最近一次估算的云端占用字节（对象清单大小之和） */
+  private storageUsageBytes = new Map<string, number>()
+  /** 直连存储容量到线被拦下的明细（quota-guard） */
+  private storageQuotaBlocked = new Map<string, { usedBytes: number; limitBytes: number; pendingBytes: number; pendingFiles: number }>()
 
   constructor(deps: EngineDeps) {
     this.deps = deps
@@ -321,9 +335,108 @@ export class SyncEngine {
         lastError: storage.lastError,
         devices: this.storageDevices.get(storage.id) ?? [],
         blocked: this.storageBlocked.get(storage.id) ?? [],
-
+        ...(this.storageUsageBytes.has(storage.id) ? { usageBytes: this.storageUsageBytes.get(storage.id) } : {}),
+        ...(this.storageQuotaBlocked.has(storage.id) ? { quotaBlocked: this.storageQuotaBlocked.get(storage.id) } : {}),
       })),
     }
+  }
+
+  // ───────────────────────── 停止 / 进度 / 体积预检 ─────────────────────────
+
+  /** 请求停止本轮同步：只在文件/对象边界生效（正在传的那一个文件会传完）；未在同步时无效果。 */
+  requestStop(): void {
+    if (!(this.syncingAll || this.syncingPeers.size > 0 || this.syncingStorages.size > 0)) return
+    if (this.stopRequested) return
+    this.stopRequested = true
+    this.deps.onStatus()
+  }
+
+  /** 本轮是否已收到停止请求（UI 显示「正在停止…」用） */
+  isStopping(): boolean {
+    return this.stopRequested
+  }
+
+  /** 最近一轮被停止时的进度快照（用于「已停止：本轮完成 n 个，剩余 m 个」提示） */
+  private lastStoppedProgress: { done: number; total: number; bytesDone: number; bytesTotal: number } | null = null
+
+  /** 最近一轮是否被用户停止（收尾提示用） */
+  lastRunStopped(): boolean {
+    return this.stoppedRun
+  }
+
+  /** 最近一轮被停止时的进度快照；未被停止时为 null */
+  stoppedProgress(): { done: number; total: number; bytesDone: number; bytesTotal: number } | null {
+    return this.lastStoppedProgress ? { ...this.lastStoppedProgress } : null
+  }
+
+  /** 当前同步进度（done/total 文件数 + 字节数）；空闲时为 null */
+  progress(): { done: number; total: number; bytesDone: number; bytesTotal: number } | null {
+    return this.progressState ? { ...this.progressState } : null
+  }
+
+  private throwIfStopped(): void {
+    if (this.stopRequested) throw new Error('stopped')
+  }
+
+  private progressBegin(): void {
+    this.progressState = { done: 0, total: 0, bytesDone: 0, bytesTotal: 0 }
+  }
+
+  private progressAdd(totalFiles: number, totalBytes: number): void {
+    if (!this.progressState) this.progressState = { done: 0, total: 0, bytesDone: 0, bytesTotal: 0 }
+    this.progressState.total += Math.max(0, totalFiles)
+    this.progressState.bytesTotal += Math.max(0, totalBytes)
+    this.deps.onStatus()
+  }
+
+  private progressBump(bytes: number): void {
+    if (!this.progressState) this.progressState = { done: 0, total: 0, bytesDone: 0, bytesTotal: 0 }
+    this.progressState.done += 1
+    this.progressState.bytesDone += Math.max(0, bytes)
+    this.deps.onStatus()
+  }
+
+  /** 单文件上限过滤：超过上限的本地文件不参与该通道的出站（push / merge / conflict 都跳过） */
+  private filterPlansByLimit(plans: PlanItem[], maxFileBytes: number): PlanItem[] {
+    if (!Number.isFinite(maxFileBytes)) return plans
+    return plans.filter((item) => {
+      if (item.action !== 'push' && item.action !== 'merge' && item.action !== 'conflict') return true
+      const meta = this.deps.state.files[item.path]
+      return !(meta && !meta.deleted && meta.size > maxFileBytes)
+    })
+  }
+
+  /** 只读体积预检：按当前扫描到的本地文件估算上传量、被单文件上限跳过的量、最大文件与前 5 大目录 */
+  uploadPreview(maxFileBytes: number): UploadPreview {
+    const folders = new Map<string, { bytes: number; files: number }>()
+    let files = 0
+    let bytes = 0
+    let skippedLargeCount = 0
+    let skippedLargeBytes = 0
+    let largest: { path: string; size: number } | null = null
+    for (const [path, meta] of Object.entries(this.deps.state.files)) {
+      if (meta.deleted) continue
+      const size = typeof meta.size === 'number' && meta.size > 0 ? meta.size : 0
+      if (Number.isFinite(maxFileBytes) && size > maxFileBytes) {
+        skippedLargeCount += 1
+        skippedLargeBytes += size
+        continue
+      }
+      files += 1
+      bytes += size
+      if (size > 0 && (!largest || size > largest.size)) largest = { path, size }
+      const slash = path.indexOf('/')
+      const dir = slash > 0 ? path.slice(0, slash) : '/'
+      const entry = folders.get(dir) ?? { bytes: 0, files: 0 }
+      entry.bytes += size
+      entry.files += 1
+      folders.set(dir, entry)
+    }
+    const topFolders = [...folders.entries()]
+      .map(([path, info]) => ({ path, bytes: info.bytes, files: info.files }))
+      .sort((a, b) => b.bytes - a.bytes)
+      .slice(0, 5)
+    return { files, bytes, skippedLargeCount, skippedLargeBytes, largest, topFolders }
   }
 
   listConflicts(): ConflictRecord[] {
@@ -658,8 +771,14 @@ export class SyncEngine {
       let changed = false
       let dataChanged = false
       const ignore = this.ignoreOptions()
+      // 数据根/配置目录/排除目录/临时文件不参与文件同步：这些路径的事件（尤其是本插件自己写
+      // ledger/state/storages 触发的 vault modify）不能去 scheduleSync，否则会形成
+      // 「同步 → 写 ledger → vault 事件 → flushRefresh → 再调度同步」的死循环。
+      // dataPaths（记录级适配器文件）被 shouldIgnore 拦下，但仍需走 scanData，故保留。
+      const relevant = paths.filter((path) => Boolean(path) && (this.dataPaths.has(path) || !shouldIgnore(path, ignore)))
+      if (relevant.length === 0) return
       // 任一已知文件消失都走全量 scanAll：统一做改名配对与本机批量删除拦截，绝不逐条直接写墓碑
-      for (const path of paths) {
+      for (const path of relevant) {
         if (!path) continue
         if (shouldIgnore(path, ignore)) continue
 
@@ -671,7 +790,7 @@ export class SyncEngine {
           return
         }
       }
-      for (const path of paths) {
+      for (const path of relevant) {
         if (!path) continue
         if (this.dataPaths.has(path)) dataChanged = true
         if (shouldIgnore(path, ignore)) continue
@@ -952,12 +1071,20 @@ export class SyncEngine {
     if (this.syncingAll) return []
     this.pendingForegroundSync = false
     this.syncingAll = true
+    this.stopRequested = false
+    this.stoppedRun = false
+    this.lastStoppedProgress = null
+    this.progressBegin()
     if (manual) this.clearRetryTriggers()
     this.deps.onStatus()
     const reports: SyncReport[] = []
     try {
       const settings = this.deps.settings()
       for (const peer of settings.peers) {
+        if (this.stopRequested) {
+          this.stoppedRun = true
+          break
+        }
         if (!peer.autoSync && !manual) continue
         if (!manual && skipPeerIds?.has(peer.id)) continue
         if (!this.shouldInitiate(peer)) continue
@@ -965,15 +1092,27 @@ export class SyncEngine {
         reports.push(await this.syncPeer(peer.id, manual))
       }
       for (const storage of settings.storages ?? []) {
+        if (this.stopRequested) {
+          this.stoppedRun = true
+          break
+        }
         if (!storage.autoSync && !manual) continue
         // 尚未创建/加入空间（没有 spaceCode）的存储不算"已配置"：自动轮跳过，避免无意义的 space-not-configured 失败；
         // 手动同步仍会执行并给出明确提示（storage.err.space）。
         if (!manual && !storage.spaceCode) continue
+        // 首次同步前未完成体积预检确认：自动轮不向该存储上传，等用户在预检弹窗里确认
+        if (!manual && storage.spaceCode && storage.preflightAt === undefined) continue
         reports.push(await this.syncStorage(storage, manual))
 
       }
     } finally {
       this.syncingAll = false
+      if (this.stopRequested || this.stoppedRun) {
+        this.stoppedRun = true
+        if (this.progressState) this.lastStoppedProgress = { ...this.progressState }
+      }
+      this.stopRequested = false
+      this.progressState = null
       this.deps.onStatus()
       void this.drainRetryQueue()
       // R5：若在跑本轮期间又来了被吞的自动同步需求（pending 仍为 true），此时补一次；pending 已清则防递归
@@ -1034,6 +1173,12 @@ export class SyncEngine {
       return report
     }
     if (manual) this.beginManualSync(peerId)
+    const standalone = !this.syncingAll
+    if (standalone) {
+      this.stopRequested = false
+      this.stoppedRun = false
+      this.progressBegin()
+    }
     const epoch = this.settingsEpoch
     this.syncingPeers.add(peerId)
     this.deps.onStatus()
@@ -1129,30 +1274,41 @@ export class SyncEngine {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
-      this.lastError = message
-      const failureKind = syncFailureKind(error)
-      // 重试档位只把真实连接/认证类失败按诊断码判断不可恢复；busy/data（含 5xx 数据面文本）一律不 stopped
-      retryFailureCode = failureKind === 'connection' ? classifyFailure(error) : 'unknown'
-      // N1：只有连接/认证类失败写设备 lastFailure；busy/数据面/写盘错误只留 report/台账/摘要
-      if (failureKind === 'connection') {
-        recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
-        await this.deps.saveSettings()
+      if (message === 'stopped') {
+        // 用户主动停止：不算失败，不写设备诊断、不记失败台账、不清退避
+        this.stoppedRun = true
+      } else {
+        this.lastError = message
+        const failureKind = syncFailureKind(error)
+        // 重试档位只把真实连接/认证类失败按诊断码判断不可恢复；busy/data（含 5xx 数据面文本）一律不 stopped
+        retryFailureCode = failureKind === 'connection' ? classifyFailure(error) : 'unknown'
+        // N1：只有连接/认证类失败写设备 lastFailure；busy/数据面/写盘错误只留 report/台账/摘要
+        if (failureKind === 'connection') {
+          recordPeerDiagnosis(peer, { ok: false, code: classifyFailure(error), at: Date.now() })
+          await this.deps.saveSettings()
+        }
+        await this.ledger.append({
+          at,
+          peerId,
+          peerName: peer.name,
+          action: 'error',
+          result: 'fail',
+          detail: message,
+        })
       }
-      await this.ledger.append({
-        at,
-        peerId,
-        peerName: peer.name,
-        action: 'error',
-        result: 'fail',
-        detail: message,
-      })
     } finally {
       if (holdingLocalWrite) this.localWrite.leave('outbound')
       this.syncingPeers.delete(peerId)
+      if (standalone) {
+        if (this.stopRequested) this.stoppedRun = true
+        this.stopRequested = false
+        this.progressState = null
+      }
       this.deps.onStatus()
     }
     // dispose 时排队者被唤醒退出：不再调度重试/写回旧结果
     if (this.disposed) return report
+    if (report.error === 'stopped') return report
     // 在飞期间用户改了设置/重新配对：旧结果仍写 S1 诊断，但不得用旧 epoch 的失败/成功去重建或停止新的重试状态
     if (this.settingsEpoch === epoch) {
       if (report.ok || report.error === 'delete-guard') {
@@ -1196,6 +1352,12 @@ export class SyncEngine {
       return report
     }
     if (manual) this.beginManualSync(peer.id)
+    const standalone = !this.syncingAll
+    if (standalone) {
+      this.stopRequested = false
+      this.stoppedRun = false
+      this.progressBegin()
+    }
     this.syncingPeers.add(peer.id)
     this.deps.onStatus()
     let holdingLocalWrite = false
@@ -1207,22 +1369,42 @@ export class SyncEngine {
       }
       holdingLocalWrite = true
       await this.scanAll({ recover: true })
-      await this.runPeerSync(peer, transport, report, settings, at, manual)
+      // Hub 通道使用独立的单文件上限（默认 64 MB，硬顶同平台 64 MiB）
+      const hubLimitMB = Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Math.floor(settings.hubMaxFileMB ?? DEFAULT_MAX_FILE_MB)))
+      await this.runPeerSync(
+        peer,
+        transport,
+        report,
+        settings,
+        at,
+        manual,
+        peer.id,
+        hubLimitMB * 1024 * 1024,
+      )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       report.error = message
-      this.lastError = message
-      await this.ledger.append({
-        at,
-        peerId: peer.id,
-        peerName: peer.name,
-        action: 'error',
-        result: 'fail',
-        detail: message,
-      })
+      if (message === 'stopped') {
+        this.stoppedRun = true
+      } else {
+        this.lastError = message
+        await this.ledger.append({
+          at,
+          peerId: peer.id,
+          peerName: peer.name,
+          action: 'error',
+          result: 'fail',
+          detail: message,
+        })
+      }
     } finally {
       if (holdingLocalWrite) this.localWrite.leave('outbound')
       this.syncingPeers.delete(peer.id)
+      if (standalone) {
+        if (this.stopRequested) this.stoppedRun = true
+        this.stopRequested = false
+        this.progressState = null
+      }
       this.deps.onStatus()
     }
     return report
@@ -1376,6 +1558,17 @@ export class SyncEngine {
       report.error = 'busy'
       return report
     }
+    // 自动同步轮：尚未完成首次体积预检确认（未加入空间也算未就绪）的存储不上传，避免一口气把配额吃满
+    if (!manual && cfg.spaceCode && cfg.preflightAt === undefined) {
+      report.error = 'preflight-required'
+      return report
+    }
+    const standalone = !this.syncingAll
+    if (standalone) {
+      this.stopRequested = false
+      this.stoppedRun = false
+      this.progressBegin()
+    }
     this.syncingStorages.add(cfg.id)
     this.deps.onStatus()
     let holdingLocalWrite = false
@@ -1405,8 +1598,38 @@ export class SyncEngine {
       )
       this.storageBlocked.set(cfg.id, listing.blocked)
       const settings = this.deps.settings()
+      // 该存储独立的单文件上限（默认 64 MB，硬顶 64 MiB；只约束推送到这个存储的文件）
+      const maxFileBytes =
+        Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Math.floor(cfg.maxFileMB ?? DEFAULT_MAX_FILE_MB))) * 1024 * 1024
+
+      // 云端占用估算（对象清单大小之和；失败不影响本轮同步，只是不显示占用 / 不做配额闸）
+      try {
+        const used = await space.usageBytes()
+        this.storageUsageBytes.set(cfg.id, used)
+      } catch {
+        /* 占用估算失败：不阻塞同步 */
+      }
+      // 容量预算闸：已用 + 本轮待上传 > 配额（90% 保护线）→ 到线停住，不传任何东西，等用户排除大目录/换存储
+      const quotaBlocked = this.evaluateStorageQuota(cfg, space, listing, maxFileBytes)
+      if (quotaBlocked) {
+        report.error = 'quota-guard'
+        cfg.lastError = 'quota-guard'
+        this.lastError = 'quota-guard'
+        await this.deps.saveSettings()
+        await this.ledger.append({
+          at,
+          peerId: report.peerId,
+          peerName: cfg.name,
+          action: 'error',
+          result: 'fail',
+          detail: 'quota-guard',
+        })
+        return report
+      }
+
       const targets = listing.devices.filter((device) => device.deviceId !== space.selfDeviceId)
       for (const target of targets) {
+        this.throwIfStopped()
         const peer: PeerConfig = {
           id: this.storagePeerId(cfg.id, target.deviceId),
           name: target.deviceName || target.deviceId.slice(0, 8),
@@ -1428,7 +1651,16 @@ export class SyncEngine {
           at,
         }
         try {
-          await this.runPeerSync(peer, new StorageDeviceTransport(space, target), deviceReport, settings, at, manual, target.deviceId)
+          await this.runPeerSync(
+            peer,
+            new StorageDeviceTransport(space, target),
+            deviceReport,
+            settings,
+            at,
+            manual,
+            target.deviceId,
+            maxFileBytes,
+          )
           report.pulled += deviceReport.pulled
           report.pushed += deviceReport.pushed
           report.deletedLocal += deviceReport.deletedLocal
@@ -1437,6 +1669,7 @@ export class SyncEngine {
           report.conflicts += deviceReport.conflicts
           if (deviceReport.error && !firstError) firstError = deviceReport.error
         } catch (error) {
+          if (error instanceof Error && error.message === 'stopped') throw error
           const code = storageErrorCode(error)
           if (!firstError) firstError = code
           await this.ledger.append({
@@ -1449,6 +1682,7 @@ export class SyncEngine {
           })
         }
       }
+      this.throwIfStopped()
       if (listing.blocked.length > 0 && !firstError) firstError = 'remote-rollback'
       if (listing.warnings.length > 0) {
         const codes = [...new Set(listing.warnings.map((warning) => warning.code))].sort()
@@ -1462,7 +1696,27 @@ export class SyncEngine {
         })
       }
       try {
-        published = await space.publishOwn(this.manifest(), (hash) => this.readLocalBlob(hash))
+        // 推给该存储的清单也要摘掉超过本存储单文件上限的文件：否则对端会按清单来拉、blob 也会被上传
+        let ownManifest = this.manifest()
+        if (Number.isFinite(maxFileBytes)) {
+          const files: typeof ownManifest.files = {}
+          for (const [path, meta] of Object.entries(ownManifest.files)) {
+            if (meta && !meta.deleted && meta.size > maxFileBytes) continue
+            files[path] = meta
+          }
+          ownManifest = { ...ownManifest, files }
+        }
+        let uploadedBytes = 0
+        published = await space.publishOwn(ownManifest, (hash) => this.readLocalBlob(hash), {
+          shouldStop: () => this.stopRequested,
+          onUpload: (bytes) => {
+            uploadedBytes += bytes
+            this.progressUpload(bytes)
+          },
+        })
+        if (uploadedBytes > 0) {
+          this.storageUsageBytes.set(cfg.id, (this.storageUsageBytes.get(cfg.id) ?? 0) + uploadedBytes)
+        }
         if (published.published) {
           // 本轮开头列出的设备不含刚发布的自己（首次同步/换身份后）：把 self 补进状态，供 UI 显示设备数/rev
           const manifest = this.manifest()
@@ -1524,27 +1778,107 @@ export class SyncEngine {
       const code = storageErrorCode(error)
       report.ok = false
       report.error = code
-      cfg.lastError = code
-      this.lastError = code
-      try {
-        await this.deps.saveSettings()
-      } catch {
-        /* 保存设置失败不影响返回分类码 */
+      if (code === 'stopped') {
+        // 用户主动停止：不算失败，不写 lastError、不记失败台账、不动基线（下轮幂等续上）
+        this.stoppedRun = true
+      } else {
+        cfg.lastError = code
+        this.lastError = code
+        try {
+          await this.deps.saveSettings()
+        } catch {
+          /* 保存设置失败不影响返回分类码 */
+        }
+        await this.ledger.append({
+          at,
+          peerId: report.peerId,
+          peerName: cfg.name,
+          action: 'error',
+          result: 'fail',
+          detail: code,
+        })
       }
-      await this.ledger.append({
-        at,
-        peerId: report.peerId,
-        peerName: cfg.name,
-        action: 'error',
-        result: 'fail',
-        detail: code,
-      })
     } finally {
       if (holdingLocalWrite) this.localWrite.leave('outbound')
       this.syncingStorages.delete(cfg.id)
+      if (standalone) {
+        if (this.stopRequested) this.stoppedRun = true
+        this.stopRequested = false
+        this.progressState = null
+      }
       this.deps.onStatus()
     }
     return report
+  }
+
+  /** 发布/上传阶段的字节进度（blob 粒度）：已传一个对象后 total/done 各 +1、字节按密文长度累加 */
+  private progressUpload(bytes: number): void {
+    if (!this.progressState) this.progressState = { done: 0, total: 0, bytesDone: 0, bytesTotal: 0 }
+    this.progressState.total += 1
+    this.progressState.done += 1
+    this.progressState.bytesTotal += Math.max(0, bytes)
+    this.progressState.bytesDone += Math.max(0, bytes)
+    this.deps.onStatus()
+  }
+
+  /**
+   * 直连存储容量预算闸：达到「配额 × 90% 保护线」就拦下本轮（含已用已达线的情况）。
+   * 返回非空表示被拦下；未配置配额或未到线时返回 null 并清掉旧的拦截记录。
+   * 注意：云端 blob 只增不减（共享 blob 不回收），所以按对象清单实际大小估算占用，给后续编辑留 10% 余量。
+   */
+  private evaluateStorageQuota(
+    cfg: StorageConfig,
+    space: StorageSpace,
+    listing: StorageDeviceListing,
+    maxFileBytes: number = Number.POSITIVE_INFINITY,
+  ): { usedBytes: number; limitBytes: number; pendingBytes: number; pendingFiles: number } | null {
+    const quotaMB = cfg.quotaMB
+    if (typeof quotaMB !== 'number' || !Number.isFinite(quotaMB) || quotaMB <= 0) {
+      this.storageQuotaBlocked.delete(cfg.id)
+      return null
+    }
+    const limitBytes = Math.floor(quotaMB * 1024 * 1024)
+    const budget = Math.floor(limitBytes * STORAGE_QUOTA_GUARD_RATIO)
+    let usedBytes = this.storageUsageBytes.get(cfg.id)
+    if (usedBytes === undefined) return null
+    const pending = this.estimatePendingUploadBytes(space, listing, maxFileBytes)
+    if (usedBytes + pending.bytes <= budget) {
+      this.storageQuotaBlocked.delete(cfg.id)
+      return null
+    }
+    const info = { usedBytes, limitBytes, pendingBytes: pending.bytes, pendingFiles: pending.files }
+    this.storageQuotaBlocked.set(cfg.id, info)
+    return info
+  }
+
+  /** 估算本轮还要新上传多少字节：本地存在、但云端所有设备清单里都没有同 hash 文件（且本地也没传过）的部分 */
+  private estimatePendingUploadBytes(
+    space: StorageSpace,
+    listing: StorageDeviceListing,
+    maxFileBytes: number = Number.POSITIVE_INFINITY,
+  ): { files: number; bytes: number } {
+    const present = new Set<string>()
+    for (const device of listing.devices) {
+      for (const meta of Object.values(device.manifest.files)) {
+        if (meta && !meta.deleted && meta.hash) present.add(meta.hash)
+      }
+      for (const bucket of Object.values(device.manifest.data ?? {})) {
+        for (const hash of Object.values(bucket)) if (hash) present.add(hash)
+      }
+    }
+    let files = 0
+    let bytes = 0
+    for (const meta of Object.values(this.deps.state.files)) {
+      if (meta.deleted || !meta.hash) continue
+      // 超过本存储单文件上限的文件本来就不推，不计入待上传预算
+      if (typeof meta.size === 'number' && meta.size > maxFileBytes) continue
+      if (present.has(meta.hash)) continue
+      const blobId = space.local.blobIds[meta.hash]
+      if (blobId && space.local.blobsSeen.includes(blobId)) continue
+      files += 1
+      bytes += typeof meta.size === 'number' && meta.size > 0 ? meta.size : 0
+    }
+    return { files, bytes }
   }
 
   /** 删除某个直连存储配置时清理本机同步状态（state.peers 的 st: 基线、pendingPush、远端删除批次、storages.json 条目）；不动本地文件与远端对象 */
@@ -1565,6 +1899,8 @@ export class SyncEngine {
     }
     this.storageDevices.delete(storageId)
     this.storageBlocked.delete(storageId)
+    this.storageUsageBytes.delete(storageId)
+    this.storageQuotaBlocked.delete(storageId)
     await this.deps.saveState()
     this.deps.onStatus()
   }
@@ -1609,6 +1945,8 @@ export class SyncEngine {
     manual: boolean,
     /** 远端 manifest.deviceId 的期望值；LAN peer 缺省 = peer.id，直连存储传 storageDeviceId */
     expectedRemoteDeviceId: string = peer.id,
+    /** 该通道的单文件上限（字节）；超过上限的本地文件不向这个通道推送；Infinity = 不限制（局域网） */
+    maxFileBytes: number = Number.POSITIVE_INFINITY,
   ): Promise<void> {
     const locked = await client.lock()
     if (!locked) throw new Error('peer-busy')
@@ -1677,6 +2015,12 @@ export class SyncEngine {
 
       const base = this.deps.state.peers[peer.id]?.files ?? {}
       const plans = planFiles(this.deps.state.files, remote.files, base)
+      // 通道单文件上限：超限的本地文件不参与本通道的出站（局域网传 Infinity，不过滤）
+      const sendable = this.filterPlansByLimit(plans, maxFileBytes)
+      this.progressAdd(
+        sendable.length,
+        sendable.reduce((sum, item) => sum + (this.deps.state.files[item.path]?.size ?? remote.files[item.path]?.size ?? 0), 0),
+      )
       await this.deletionBatches.load()
       const deletePlans = plans.filter((item) => item.action === 'delete-local')
       // 改名（同轮旧路径删除 + 新路径同 hash 的远端新增）不计入删除阈值；旧路径仍按普通计划删除
@@ -1774,7 +2118,8 @@ export class SyncEngine {
       // 同一轮同步（含多文件 pull/merge/delete）共享 batchId，便于恢复中心按批全部恢复
       const syncBatchId = this.newVersionBatch('sync')
 
-      for (const item of plans) {
+      for (const item of sendable) {
+        this.throwIfStopped()
         const outcome = await this.applyFilePlan(client, peer, item, remote, syncBatchId)
         if (outcome.conflict) newConflicts += 1
         if (outcome.hash !== undefined) agreed[item.path] = outcome.hash
@@ -1785,7 +2130,10 @@ export class SyncEngine {
           else if (outcome.counted === 'delete-remote') report.deletedRemote += 1
           else if (outcome.counted === 'merge') report.merged += 1
         }
+        this.progressBump(this.deps.state.files[item.path]?.size ?? 0)
       }
+      // 用户点了停止：在文件边界停下，不进入提交/基线更新（已完成的本地写入/已上传 blob 保留，下轮幂等续上）
+      this.throwIfStopped()
 
       // 两边本来就一样、但基线落后的，也顺手记上，避免下次误判。
       // H3 复核修复：conflict（含 delete-modify）的本地 tombstone 不能记为 agreed[path]=''，否则 commit payload
@@ -1806,6 +2154,7 @@ export class SyncEngine {
       newConflicts += dataAgreed.conflicts
       report.conflicts = newConflicts
 
+      this.throwIfStopped()
       await client.commit({
         peerId: this.deps.state.deviceId,
         files: agreed,
@@ -1834,6 +2183,7 @@ export class SyncEngine {
         const nextDataDeleted: Record<string, Record<string, number>> = {}
         for (const [collection, bucket] of Object.entries(remote.dataDeleted)) nextDataDeleted[collection] = { ...bucket }
         for (const conflict of this.conflicts.list()) {
+          if ((conflict.status ?? 'open') !== 'open') continue
           if (conflict.kind !== 'record' || conflict.peerId !== peer.id || !conflict.recordId) continue
           const collection = conflict.path
           const id = conflict.recordId

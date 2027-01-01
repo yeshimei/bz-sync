@@ -7,6 +7,23 @@ import type { HubSettings, PeerConfig, Platform, PluginDataId, PluginDataSyncMap
 
 
 export const DEFAULT_PORT = 8747
+/** 单文件上限默认值（MB）与硬上限（与平台 MAX_FILE_BYTES=64MiB 对齐） */
+export const DEFAULT_MAX_FILE_MB = 64
+export const MAX_FILE_LIMIT_MB = 64
+/** 存储容量预算允许的最大值（MB，1 TiB） */
+export const MAX_STORAGE_QUOTA_MB = 1024 * 1024
+
+/** 单文件上限归一：只接受 1..64 的有限数，其余回落默认值（非法输入不炸插件） */
+export function normalizeMaxFileMB(raw: unknown, fallback = DEFAULT_MAX_FILE_MB): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) return fallback
+  return Math.min(MAX_FILE_LIMIT_MB, Math.floor(raw))
+}
+
+/** 容量预算归一：有限正数 → 1..1TiB 的整数 MB；其余（含 0/空）→ undefined（不设限） */
+export function normalizeQuotaMB(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) return undefined
+  return Math.min(MAX_STORAGE_QUOTA_MB, Math.floor(raw))
+}
 
 /** 插件数据同步条目（界面顺序即此顺序：bz 置顶，其后保险库独立一项；本表只列插件数据） */
 export const PLUGIN_DATA_IDS: readonly PluginDataId[] = ['bz', 'bz-reader', 'bz-review', 'bz-bill', 'bz-home']
@@ -40,7 +57,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     autoSync: true,
     syncIntervalSec: 30,
     excludeFolders: [],
-    maxFileMB: 64,
+    maxFileMB: DEFAULT_MAX_FILE_MB,
+    hubMaxFileMB: DEFAULT_MAX_FILE_MB,
     showStatusBar: true,
     syncBillData: true,
     pluginDataSync: defaultPluginDataSync(),
@@ -335,14 +353,23 @@ function normalizeStorage(raw: unknown, previous: StorageConfig | undefined, use
     typeof item.lastError === 'string' && STORAGE_ERROR_RE.test(item.lastError) && item.lastError.length <= STORAGE_LIMITS.error
       ? item.lastError
       : undefined
+  const maxFileMB = normalizeMaxFileMB(item.maxFileMB, DEFAULT_MAX_FILE_MB)
+  const quotaMB = normalizeQuotaMB(item.quotaMB)
+  const preflightAt =
+    typeof item.preflightAt === 'number' && Number.isFinite(item.preflightAt) && item.preflightAt > 0
+      ? Math.floor(item.preflightAt)
+      : undefined
   const result: StorageConfig = {
     id,
     name,
     kind: item.kind,
     autoSync: item.autoSync !== false,
     endpoint,
+    maxFileMB,
   }
   if (prefix !== undefined) result.prefix = prefix
+  if (quotaMB !== undefined) result.quotaMB = quotaMB
+  if (preflightAt !== undefined) result.preflightAt = preflightAt
   if (usernameRaw !== undefined && usernameRaw !== '') result.username = usernameRaw
   if (password !== undefined) result.password = password
   if (bucket !== undefined && bucket !== '') result.bucket = bucket
@@ -436,6 +463,8 @@ export function normalizeSettings(
       typeof value.maxFileMB === 'number' && value.maxFileMB >= 1 && value.maxFileMB <= 512
         ? Math.floor(value.maxFileMB)
         : base.maxFileMB,
+    // Hub 单文件上限：优先读新字段；旧配置只有全局 maxFileMB 时按它迁移（封顶 64）；坏值回落默认
+    hubMaxFileMB: normalizeMaxFileMB(value.hubMaxFileMB, normalizeMaxFileMB(value.maxFileMB, base.hubMaxFileMB)),
     showStatusBar: value.showStatusBar !== false,
     syncBillData: value.syncBillData !== false,
     pluginDataSync: (() => {

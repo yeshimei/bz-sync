@@ -194,6 +194,7 @@ export class BzSyncShellView extends ItemView {
         this.applyTarget('devices')
       },
       selectedPath: this.selectedPath,
+      refreshShell: () => this.refreshCurrent(),
     }
   }
 
@@ -333,7 +334,7 @@ export class BzSyncShellView extends ItemView {
   private renderSidebar(): void {
     if (!this.sidebarEl) return
     const nav = navKeyForRoute(this.route)
-    const conflictsCount = this.host.engine.listConflicts().length
+    const conflictsCount = this.host.engine.listConflicts().filter((c) => (c.status ?? 'open') === 'open').length
     const peersCount = this.host.settings.peers?.length ?? 0
     const onlineCount = (this.host.settings.peers ?? []).filter((p) => isPeerOnline(p)).length
     const totalDevices = peersCount
@@ -430,7 +431,7 @@ export class BzSyncShellView extends ItemView {
   private renderTopbar(): void {
     if (!this.topbarEl) return
     const nav = navKeyForRoute(this.route)
-    const conflictsCount = this.host.engine.listConflicts().length
+    const conflictsCount = this.host.engine.listConflicts().filter((c) => (c.status ?? 'open') === 'open').length
 
     const items: Array<{ id: NavKey; label: string; count?: number }> = [
       { id: 'overview', label: uiT('nav.sync'), count: undefined },

@@ -235,6 +235,12 @@ export interface PublishResult {
   uploaded: number
 }
 
+/** 发布过程的进度 / 取消钩子（可选）：每上传一个 blob 前检查是否停止，成功后回报密文字节数 */
+export interface PublishOwnHooks {
+  shouldStop?: () => boolean
+  onUpload?: (bytes: number) => void
+}
+
 const MANIFEST_TAIL_RE = /^([0-9a-f]{16})\/manifests\/(m-\d{12}-[0-9a-f]{8}\.json)$/
 
 /** 稳定序列化（对象 key 排序）——用于"内容没变不发布"的哈希。 */
@@ -521,9 +527,22 @@ export class StorageSpace {
    * 内容不变不发布；rev 单调（本地 lastRev 与自己前缀现状取大者 + 1）；克隆/前缀对不上 → 换新 storageDeviceId；
    * 成功后按 manifestKeep 删自己的旧 manifest（绝不删 blob）。失败时不改 lastRev/lastHead/lastContentHash。
    */
+  /** 该空间在云端的估算占用：列出空间根下全部对象（blob + 清单），累加对象大小（字节） */
+  async usageBytes(): Promise<number> {
+    const metas = await this.store.list(`${this.root}/`)
+    let total = 0
+    for (const meta of metas) {
+      if (meta.key.startsWith(`${this.root}/`) && typeof meta.size === 'number' && Number.isFinite(meta.size) && meta.size > 0) {
+        total += meta.size
+      }
+    }
+    return total
+  }
+
   async publishOwn(
     manifest: Manifest,
     blobBytes: (sha256: string) => Promise<Uint8Array | null>,
+    hooks?: PublishOwnHooks,
   ): Promise<PublishResult> {
     // 1) 自己前缀现状：克隆检测 + rev/prev
     let ownNames = await this.ownManifestNames()
@@ -597,10 +616,16 @@ export class StorageSpace {
         throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
       }
       if (!this.local.blobsSeen.includes(sealed.blobId)) {
+        if (hooks?.shouldStop?.()) {
+          // 已上传的 blob 记进本地缓存（下次不重传），本轮不写新 manifest
+          if (changedBlobs) await this.saveLocal()
+          throw new Error('stopped')
+        }
         await this.store.put(this.blobKey(sealed.blobId), sealed.bytes, { contentType: 'application/octet-stream' })
         this.local.blobsSeen.push(sealed.blobId)
         uploaded += 1
         changedBlobs = true
+        hooks?.onUpload?.(sealed.bytes.length)
       }
       this.local.blobIds[hash] = sealed.blobId
       blobIds[hash] = sealed.blobId

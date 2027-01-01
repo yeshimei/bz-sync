@@ -519,6 +519,18 @@ describe('Overview / Devices / Conflicts / Records wide and compact full interac
     }
   }, 20000)
 
+  it('resolved conflicts are no longer listed or counted as pending', async () => {
+    const resolved: ConflictRecord = { ...FILE_CONF, id: 'c-resolved', status: 'resolved', resolution: 'remote', resolvedAt: NOW }
+    const host = makeHost()
+    ;(host.engine as unknown as { listConflicts: () => ConflictRecord[] }).listConflicts = () => [resolved]
+    for (const wide of [true, false]) {
+      const root = mountPageFresh((el) => (wide ? mountWideConflictsPage(makeCtx(host, true), el) : mountConflictsPage(makeCtx(host, false), el)))
+      await flush(5)
+      expect(root.textContent).not.toContain('笔记/方案.md')
+      expect(root.textContent).toContain(uiT('ui2.noConflictsTitle'))
+    }
+  })
+
   it('sweeps records versions/trash/ledger tabs wide and compact with initialPath and callbacks', async () => {
     const subs: RecordsSub[] = ['versions', 'trash', 'ledger']
     for (const sub of subs) {

@@ -21,7 +21,7 @@ import {
   switchControl,
 } from '../kit'
 import { BzsModal } from '../kit/modal'
-import { vSeg } from '../v2-widgets'
+import { vSeg, vSelect } from '../v2-widgets'
 import {
   isInsecureHttpEndpoint,
   maskSpaceCode,
@@ -48,6 +48,10 @@ interface StorageDraft {
   prefix: string
   autoSync: boolean
   allowInsecureHttp: boolean
+  /** 该存储的单文件上限（MB，1–64） */
+  maxFileMB: number
+  /** 该存储的容量预算草稿（GB，空 = 不设限） */
+  quotaGB: string
 }
 
 function secretField(opts: {
@@ -126,6 +130,11 @@ export class StorageEditModal extends BzsModal {
       prefix: existing?.prefix ?? '',
       autoSync: existing?.autoSync !== false,
       allowInsecureHttp: existing?.allowInsecureHttp === true,
+      maxFileMB: Math.min(64, Math.max(1, Math.floor(existing?.maxFileMB ?? 64))),
+      quotaGB:
+        typeof existing?.quotaMB === 'number' && Number.isFinite(existing.quotaMB) && existing.quotaMB > 0
+          ? String(Math.round((existing.quotaMB / 1024) * 100) / 100)
+          : '',
     }
     this.refreshHeading()
   }
@@ -153,6 +162,13 @@ export class StorageEditModal extends BzsModal {
       prefix: this.draft.prefix,
       autoSync: this.draft.autoSync,
       allowInsecureHttp: this.draft.allowInsecureHttp,
+      maxFileMB: this.draft.maxFileMB,
+    }
+    const quotaGB = this.draft.quotaGB.trim().replace(',', '.')
+    if (quotaGB !== '' && Number.isFinite(Number(quotaGB)) && Number(quotaGB) > 0) {
+      raw.quotaMB = Math.max(1, Math.round(Number(quotaGB) * 1024))
+    } else {
+      delete raw.quotaMB
     }
     if (this.draft.kind === 'webdav') {
       raw.username = this.draft.username
@@ -360,6 +376,31 @@ export class StorageEditModal extends BzsModal {
 
     rows.push(
       textField(t(copy.prefixLabel), this.draft.prefix, (v) => (this.draft.prefix = v)),
+      settingRow({
+        title: t('storage.field.maxFile'),
+        desc: t('storage.field.maxFileDesc'),
+        control: vSelect({
+          value: String(this.draft.maxFileMB),
+          options: (() => {
+            const base = [5, 10, 20, 50, 64]
+            const cur = Math.min(64, Math.max(1, Math.floor(this.draft.maxFileMB || 64)))
+            const list = base.includes(cur) ? base : [...base, cur].sort((a, b) => a - b)
+            return list.map((n) => ({ value: String(n), label: `${n} MB` }))
+          })(),
+          onChange: (v) => {
+            this.draft.maxFileMB = Math.min(64, Math.max(1, Math.floor(Number(v) || 64)))
+            this.rerender()
+          },
+        }),
+      }),
+      field({
+        label: t('storage.field.quotaGB'),
+        value: this.draft.quotaGB,
+        placeholder: t('storage.field.quotaGBPlaceholder'),
+        mono: true,
+        onChange: (v) => (this.draft.quotaGB = v),
+      }).root,
+      h('div', { cls: 'bz-sync-row-meta', text: t('storage.field.quotaGBDesc') }),
       settingRow({
         title: t('storage.field.autoSync'),
         desc: t('storage.field.autoSyncDesc'),

@@ -122,6 +122,7 @@ const STORAGE_ERROR_KEYS: Record<string, I18nKey> = {
   'unsupported-kind': 'storage.err.unsupported',
   'remote-rollback': 'storage.err.rollback',
   'delete-guard': 'storage.err.deleteGuard',
+  'quota-guard': 'storage.err.quotaGuard',
   busy: 'storage.err.busy',
   'peer-busy': 'storage.err.busy',
   'storage-missing': 'storage.err.storageMissing',

@@ -86,8 +86,33 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
   const { host, t } = ctx
   let alive = true
   let syncingLocal = false
+  let pollTimer: number | null = null
   let entries: LedgerEntry[] = []
   let ledgerLoaded = false
+
+  const stopPoll = (): void => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+  /** 同步中每 500ms 重绘一次（显示逐文件进度 / 「正在停止…」）；空闲自动停表 */
+  const ensurePoll = (active: boolean): void => {
+    if (!active) {
+      stopPoll()
+      return
+    }
+    if (pollTimer !== null) return
+    pollTimer = window.setInterval(() => {
+      if (!alive) {
+        stopPoll()
+        return
+      }
+      const status = host.engine.status()
+      if (status.syncing || host.progress?.() || syncingLocal || host.isStopping?.()) render()
+      else stopPoll()
+    }, 500)
+  }
 
   const openStorage = (cfgId?: string): void => {
     const s = host.settings
@@ -113,11 +138,12 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
     if (!alive) return
     const s = host.settings
     const eng = host.engine.status()
-    const conflicts = host.engine.listConflicts().length
+    const conflicts = host.engine.listConflicts().filter((c) => (c.status ?? 'open') === 'open').length
     const hub = host.hubStatus?.()
     const usage = host.versionUsage()
     const paused = host.isPaused?.() ?? false
     const prog = host.progress?.()
+    const stopping = host.isStopping?.() ?? false
     const onlineNet = typeof navigator === 'undefined' || navigator.onLine !== false
 
     const kind: OverviewStateKind = syncingLocal || prog || (eng.syncing && !paused) ? 'syncing' : paused ? 'paused' : !onlineNet ? 'offline' : 'idle'
@@ -126,10 +152,21 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
 
     const peers = s.peers ?? []
     const onlinePeers = peers.filter((p) => isPeerOnline(p)).length
+    const progressText =
+      prog && prog.total > 0
+        ? t('ui2.syncProgress', {
+            done: prog.done,
+            total: prog.total,
+            doneSize: formatBytes(prog.bytesDone ?? 0),
+            totalSize: formatBytes(prog.bytesTotal ?? 0),
+          })
+        : ''
 
     const subText =
       kind === 'syncing'
-        ? t('ui2.syncBusySub')
+        ? stopping
+          ? t('ui2.stoppingSub')
+          : progressText || t('ui2.syncBusySub')
         : kind === 'paused'
           ? t('ui2.syncPausedSub')
           : kind === 'offline'
@@ -160,6 +197,7 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
           onStateToggled: () => render(),
         }),
       )
+      ensurePoll(kind === 'syncing')
       return
     }
 
@@ -177,7 +215,18 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
         h('div', {
           cls: 'bz-sync-vhero-actions',
           children: [
-            vBtn(t('action.syncNow'), {
+            kind === 'syncing'
+              ? vBtn(stopping ? t('ui2.stoppingSync') : t('ui2.stopSync'), {
+                  kind: 'ghost',
+                  icon: 'square',
+                  grow: true,
+                  disabled: stopping,
+                  onClick: () => {
+                    host.stopSync?.()
+                    render()
+                  },
+                })
+              : vBtn(t('action.syncNow'), {
               kind: 'pri',
               icon: 'refresh-cw',
               grow: true,
@@ -338,6 +387,7 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
     )
 
     root.replaceChildren(h('div', { cls: 'bz-sync-vpage bz-sync-v2', children: nodes }))
+    ensurePoll(kind === 'syncing')
   }
 
   render()
@@ -346,6 +396,7 @@ export function mountOverviewPage(ctx: PageCtx, root: HTMLElement): PageHandle {
   return {
     destroy(): void {
       alive = false
+      stopPoll()
     },
     refresh: render,
   }

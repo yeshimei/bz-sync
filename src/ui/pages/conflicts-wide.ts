@@ -18,6 +18,8 @@ import { dcard, dcodeBox, ddiffPair, dpageHead, drow, dseg } from '../desktop-ki
 import { ConflictResolveModal } from '../modals/conflict-resolve'
 import { conflictBatchBar } from '../conflict-batch'
 const conflictReasonText = (c: ConflictRecord, tf: PageCtx['t']): string => tf(`ui2.reason.${c.reason}`)
+/** 只把待处理（open）冲突当待办展示；已解决的记录保留在 index 里，不再出现在列表/数量里 */
+const openConflictsOnly = (list: ConflictRecord[]): ConflictRecord[] => list.filter((c) => (c.status ?? 'open') === 'open')
 
 type ViewMode = 'side' | 'merge' | 'stack'
 interface LoadedTexts { base: string | null; local: string | null; remote: string | null }
@@ -29,7 +31,7 @@ export function mountWideConflictsPage(
 ): PageHandle {
   const { host, t } = ctx
   let alive = true
-  let list: ConflictRecord[] = host.engine.listConflicts()
+  let list: ConflictRecord[] = openConflictsOnly(host.engine.listConflicts())
   let selectedId = ''
   if (options?.selectedPath) {
     const hit = list.find((c) => c.path === options.selectedPath || c.id === options.selectedPath)
@@ -94,7 +96,7 @@ export function mountWideConflictsPage(
   }
 
   const refreshList = (preferPath?: string): void => {
-    list = host.engine.listConflicts()
+    list = openConflictsOnly(host.engine.listConflicts())
     const want = preferPath || selectedId
     const found = list.find((c) => c.id === want || c.path === want)
     selectedId = found ? found.id : list[0]?.id || ''
@@ -111,23 +113,32 @@ export function mountWideConflictsPage(
     else render()
   }
 
+  const refreshAfterChange = (preferPath?: string): void => {
+    if (ctx.refreshShell) ctx.refreshShell()
+    else refreshList(preferPath)
+  }
+
   const afterResolved = (): void => {
-    const rest = host.engine.listConflicts().filter((x) => x.id !== selectedId)
-    const next = rest[0]
-    list = host.engine.listConflicts()
-    if (next && !list.some((x) => x.id === selectedId && (x.status ?? 'open') === 'open')) {
-      selectedId = next.id
-      void loadTexts(next)
-    } else {
-      selectedId = list[0]?.id || ''
-      texts = null
-      if (list[0]) void loadTexts(list[0])
-      else render()
+    if (ctx.refreshShell) {
+      ctx.refreshShell()
+      return
     }
+    list = openConflictsOnly(host.engine.listConflicts())
+    if (list.some((x) => x.id === selectedId)) {
+      // 当前冲突仍待处理（如测试桩或并发新建）：留在原地重载文本
+      texts = null
+      void loadTexts(list.find((x) => x.id === selectedId)!)
+      return
+    }
+    const next = list.find((x) => x.id !== selectedId) ?? list[0]
+    selectedId = next?.id ?? ''
+    texts = null
+    if (next) void loadTexts(next)
+    else render()
   }
 
   const openWideModal = (c: ConflictRecord): void => {
-    ctx.openModal(new ConflictResolveModal(ctx, c, { onDone: () => refreshList() }))
+    ctx.openModal(new ConflictResolveModal(ctx, c, { onDone: () => refreshAfterChange() }))
   }
 
   const render = (): void => {
@@ -142,7 +153,7 @@ export function mountWideConflictsPage(
           render()
           void host.rescan().catch(() => undefined).finally(() => {
             rescanning = false
-            if (alive) refreshList()
+            if (alive) refreshAfterChange()
           })
         },
       }),
@@ -185,7 +196,7 @@ export function mountWideConflictsPage(
       ],
     })
     const rulesCard = dcard(t('ui2.mergeRules'), [rulesBody], { icon: 'shield', cls: 'bz-sync-drules', pad: false })
-    const batchBar = conflictBatchBar(ctx, list, () => refreshList())
+    const batchBar = conflictBatchBar(ctx, list, () => refreshAfterChange())
     const left = h('div', { cls: 'bz-sync-dmd-left', children: [...(batchBar ? [batchBar] : []), listCard, rulesCard] })
 
     const c = selectedConflict()
