@@ -329,6 +329,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       onStatus: () => this.updateStatus(),
       log: (message) => console.debug(`[bz sync] ${message}`),
       dataRoot: () => this.currentRoot,
+      pluginDir: (id) => this.pluginDirOf(id),
       isPaused: () => this.paused,
     })
     this.lastConnectionKey = connectionSignature(this.settings)
@@ -652,6 +653,21 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   getDataRoot(): string {
     return this.settings.dataRoot || ''
+  }
+
+  /** 插件实际安装目录（库内相对）：插件目录被改名时以 Obsidian 的 manifests.dir 为准 */
+  private pluginDirOf(id: string): string {
+    const configDir = this.app.vault.configDir
+    const plugins = (this.app as unknown as { plugins?: { manifests?: Record<string, { dir?: string }> } }).plugins
+    const dir = plugins?.manifests?.[id]?.dir
+    if (dir) return dir.includes('/') ? dir : `${configDir}/${dir}`
+    return `${configDir}/plugins/${id}`
+  }
+
+  /** 对应插件是否已安装（看 Obsidian 插件清单；未安装时设置里的开关不可操作） */
+  isPluginInstalled(id: string): boolean {
+    const plugins = (this.app as unknown as { plugins?: { manifests?: Record<string, unknown> } }).plugins
+    return Boolean(plugins?.manifests && id in plugins.manifests)
   }
 
   async setDataRoot(root: string): Promise<void> {

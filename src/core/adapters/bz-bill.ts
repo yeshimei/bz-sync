@@ -33,6 +33,16 @@ export interface DataRecordSet {
   ) => { record: JsonRecord; conflicts: string[] }
   /** 自定义记录标题（书的标题在 meta.title 里） */
   labelOf?: (record: JsonRecord | undefined, id: string) => string
+  /** 自定义冲突解决（保留自动合并结果，只按 choices 覆盖用户点选的顶层字段） */
+  resolveRecord?: (
+    base: JsonRecord | undefined,
+    local: JsonRecord,
+    remote: JsonRecord,
+    timestampField: string | undefined,
+    choices: Record<string, 'local' | 'remote'>,
+  ) => JsonRecord
+  /** JSON 文档集合的记录 id（文档适配器一个文件一条记录；缺省按 key 冒号后段推断） */
+  docId?: string
 }
 
 export interface DataAdapter {

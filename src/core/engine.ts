@@ -5,7 +5,7 @@
 import { sha256 } from './hash'
 import { mergeTexts } from './merge3'
 import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from './record'
-import { normalizeVaultPath, shouldIgnore } from './path'
+import { normalizeVaultPath, shouldIgnore, type IgnoreOptions } from './path'
 import { planFiles, type PlanItem } from './planner'
 import {
   checkDeleteGuard,
@@ -51,6 +51,9 @@ import { utf8Decode, utf8Encode } from './bytes'
 import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
 import { ReaderAdapter } from './adapters/bz-reader'
+import { createBzAdapter, createHomeAdapter, createReviewAdapter, resolveSafeVaultDir } from './adapters/plugins'
+import { collectionPluginId, isPluginDataSyncEnabled } from './settings'
+import type { PluginDataId } from './types'
 import { BlobStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore, type UndoEntry } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
@@ -133,6 +136,8 @@ export interface EngineDeps {
   isForeground?: () => boolean
   /** 当前数据根（库相对）；扫描与路径判定时排除，避免把自己的状态目录同步出去 */
   dataRoot?: () => string
+  /** 插件实际安装目录解析（缺省 `<configDir>/plugins/<id>`；插件目录被改名时由 main 注入） */
+  pluginDir?: (id: string) => string
   /** 手动暂停同步：定时与自动同步轮询在暂停时跳过（手动命令不受影响） */
   isPaused?: () => boolean
 
@@ -171,9 +176,13 @@ export class SyncEngine {
   readonly undo: UndoStore
   readonly ledger: LedgerStore
   readonly versions: VersionStore
-  private adapters: DataAdapter[] = [new BillAdapter(), new ReaderAdapter()]
+  private adapters: DataAdapter[]
   private dataSets = new Map<string, DataRecordSet>()
   private dataPaths = new Set<string>()
+  /** bz 保险库密文目录（库内相对，`.ENCRYPT`）；未解析到为 null */
+  private safeVaultDir: string | null = null
+  /** 保险库数据同步开关（默认关）；关时该目录下的已同步基线保持不动，不向对端传播删除 */
+  private safeVaultEnabled = false
   private syncingPeers = new Set<string>()
   private syncingStorages = new Set<string>()
   private storageDevices = new Map<string, StorageDeviceStatus[]>()
@@ -203,6 +212,14 @@ export class SyncEngine {
 
   constructor(deps: EngineDeps) {
     this.deps = deps
+    const pluginDir = deps.pluginDir ?? ((id: string) => `${deps.configDir}/plugins/${id}`)
+    this.adapters = [
+      createBzAdapter(pluginDir),
+      createReviewAdapter(pluginDir),
+      new BillAdapter(),
+      new ReaderAdapter(),
+      createHomeAdapter(pluginDir),
+    ]
     this.clock = deps.clock ?? {
       now: () => Date.now(),
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
@@ -367,21 +384,32 @@ export class SyncEngine {
     let entries
     try {
       entries = await this.deps.port.list()
+      // 保险库密文常在配置目录（.obsidian）里，而 port.list() 默认跳过配置目录：显式补扫放行前缀
+      if (this.safeVaultEnabled && this.safeVaultDir && this.deps.port.listDir) {
+        try {
+          const extra = await this.deps.port.listDir(this.safeVaultDir)
+          if (extra.length) entries = entries.concat(extra)
+        } catch {
+          /* 目录不存在或不可读 */
+        }
+      }
     } catch (error) {
       this.deps.log(`scan list failed: ${String(error)}`)
       return
     }
+    const ignore = this.ignoreOptions()
     const seen = new Set<string>()
     // 数据集合文件与忽略项从文件清单里摘掉：不产生墓碑，也不参与文件同步
     for (const path of Object.keys(this.deps.state.files)) {
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
+      if (this.isPausedVaultPath(path)) continue
+      if (shouldIgnore(path, ignore)) {
         delete this.deps.state.files[path]
         changed = true
       }
     }
     const addedForMove: PathHash[] = []
     for (const entry of entries) {
-      if (shouldIgnore(entry.path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
+      if (shouldIgnore(entry.path, ignore)) {
         continue
       }
       seen.add(entry.path)
@@ -442,7 +470,9 @@ export class SyncEngine {
     for (const [path, meta] of Object.entries(this.deps.state.files)) {
       if (meta.deleted) continue
       if (seen.has(path)) continue
-      if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
+      // 保险库同步关闭期间：基线保持原样，不产生本机删除
+      if (this.isPausedVaultPath(path)) continue
+      if (shouldIgnore(path, ignore)) continue
 
       if (pendingLocalPaths.has(path)) continue
       missing.push({ path, hash: meta.hash })
@@ -507,8 +537,41 @@ export class SyncEngine {
     if (changed) await this.deps.saveState()
   }
 
+  /** 当前扫描的忽略口径（含保险库显式放行前缀） */
+  private ignoreOptions(): IgnoreOptions {
+    const settings = this.deps.settings()
+    return {
+      excludeFolders: settings.excludeFolders,
+      dataPaths: this.dataPaths,
+      configDir: this.deps.configDir,
+      dataRoot: this.deps.dataRoot?.(),
+      allowPaths: this.safeVaultEnabled && this.safeVaultDir ? [this.safeVaultDir] : [],
+    }
+  }
+
+  /** 保险库目录是否处于「关闭同步但保留基线」的暂停态（不建墓碑、不从清单抹掉） */
+  private isPausedVaultPath(path: string): boolean {
+    if (this.safeVaultEnabled || !this.safeVaultDir) return false
+    const p = normalizeVaultPath(path)
+    const prefix = normalizeVaultPath(this.safeVaultDir)
+    return Boolean(p && prefix && (p === prefix || p.startsWith(`${prefix}/`)))
+  }
+
+  /** 解析 bz 保险库目录并更新开关状态（每次扫描前刷新，目录随 bz 设置变化） */
+  private async refreshSafeVault(settings: Settings): Promise<void> {
+    this.safeVaultEnabled = settings.syncSafeVault === true && settings.syncBillData !== false
+    const pluginDir = this.deps.pluginDir ?? ((id: string) => `${this.deps.configDir}/plugins/${id}`)
+    try {
+      const dir = await resolveSafeVaultDir(this.deps.port, pluginDir('bz'))
+      this.safeVaultDir = normalizeVaultPath(dir) || null
+    } catch {
+      this.safeVaultDir = null
+    }
+  }
+
   private async scanData(): Promise<void> {
     const settings = this.deps.settings()
+    await this.refreshSafeVault(settings)
     if (!settings.syncBillData) {
       this.dataSets.clear()
       this.dataPaths.clear()
@@ -516,6 +579,8 @@ export class SyncEngine {
     }
     const nextSets: DataRecordSet[] = []
     for (const adapter of this.adapters) {
+      // 分插件开关：关掉的插件不扫描、不产生集合（已同步基线保持不动，重新打开后继续）
+      if (!isPluginDataSyncEnabled(settings, adapter.id as PluginDataId)) continue
       try {
         const sets = await adapter.detect(this.deps.port, this.deps.configDir)
         nextSets.push(...sets)
@@ -532,6 +597,9 @@ export class SyncEngine {
     // 否则 manifest 会一直带着已经不存在的记录，对端会推回来并撞上 collection-unknown。
     for (const [key, meta] of Object.entries(this.deps.state.dataFiles)) {
       if (nextKeys.has(key)) continue
+      // 插件开关关着：没检测不代表文件被删，基线原样保留（暂停语义）
+      const pluginId = collectionPluginId(key)
+      if (pluginId && !isPluginDataSyncEnabled(settings, pluginId)) continue
       const oldPath = meta.path ?? (key.startsWith('bz-bill:') ? `bz-bill/${key.slice('bz-bill:'.length)}` : '')
       if (oldPath && (await this.deps.port.exists(oldPath))) continue
       const ids = Object.keys(this.deps.state.data[key] ?? {})
@@ -587,13 +655,13 @@ export class SyncEngine {
       const paths = [...this.pendingPaths]
       this.pendingPaths.clear()
       if (paths.length === 0) return
-      const settings = this.deps.settings()
       let changed = false
       let dataChanged = false
+      const ignore = this.ignoreOptions()
       // 任一已知文件消失都走全量 scanAll：统一做改名配对与本机批量删除拦截，绝不逐条直接写墓碑
       for (const path of paths) {
         if (!path) continue
-        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
+        if (shouldIgnore(path, ignore)) continue
 
         const st = await this.deps.port.stat(path)
         if (!st && this.deps.state.files[path] && !this.deps.state.files[path]!.deleted) {
@@ -606,7 +674,7 @@ export class SyncEngine {
       for (const path of paths) {
         if (!path) continue
         if (this.dataPaths.has(path)) dataChanged = true
-        if (shouldIgnore(path, { excludeFolders: settings.excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) continue
+        if (shouldIgnore(path, ignore)) continue
 
         const st = await this.deps.port.stat(path)
         if (!st) {
@@ -2176,6 +2244,8 @@ export class SyncEngine {
 
   /** 空设备收到远端 data collections 时，让 adapter 按已知 key 规则建立空集合（仍需 adapter 写回本地文件）。 */
   private async discoverDataSet(collection: string): Promise<DataRecordSet | undefined> {
+    const pluginId = collectionPluginId(collection)
+    if (pluginId && !isPluginDataSyncEnabled(this.deps.settings(), pluginId)) return undefined
     for (const adapter of this.adapters) {
       if (!adapter.discover) continue
       try {
@@ -2300,10 +2370,13 @@ export class SyncEngine {
       ...Object.keys(this.deps.state.dataDeleted),
     ])
     for (const key of keys) {
+      // 分插件开关关着：该插件数据不参与本轮合并（本地基线保持，不广告也不拉取）
+      const pluginId = collectionPluginId(key)
+      if (pluginId && !isPluginDataSyncEnabled(settings, pluginId)) continue
       const existing = this.dataSets.get(key)
       if (existing && !existing.valid) continue
       // 本地整份删掉、对面还有记录时，也要为这个集合建一个空壳来接/做冲突
-      const set = existing ?? this.ensureDataSet(key) ?? (await this.discoverDataSet(key))
+      const set = existing ?? (await this.discoverDataSet(key))
       if (!set) continue
       const remoteBucket = remote.data[key] ?? {}
       const remoteDeleted = remote.dataDeleted[key] ?? {}
@@ -2631,7 +2704,7 @@ export class SyncEngine {
     const base = parse(baseBytes)
     const local = parse(localBytes)
     const remote = parse(remoteBytes)
-    const set = this.dataSets.get(item.path) ?? this.ensureDataSet(item.path)
+    const set = this.dataSets.get(item.path) ?? (await this.discoverDataSet(item.path))
     if (!set) return
 
     // 一边删除、一边修改：没有字段可逐项选，只能决定「保留哪一边」
@@ -2672,7 +2745,7 @@ export class SyncEngine {
       return
     }
 
-    const merged = resolveRecord(base, local, remote, set.timestampField, choices)
+    const merged = (set.resolveRecord ?? resolveRecord)(base, local, remote, set.timestampField, choices)
     set.records.set(item.recordId, merged)
     if (!set.order.includes(item.recordId)) set.order.push(item.recordId)
     const adapter = this.adapters.find((a) => set.key.startsWith(`${a.id}:`))
@@ -2700,6 +2773,35 @@ export class SyncEngine {
     this.deps.onStatus()
     void this.syncPeer(item.peerId, false)
     })
+  }
+
+  /**
+   * 批量处理当前全部待处理冲突：统一按「保留本机」或「保留对方」逐条应用，快速清场。
+   * 文件冲突按整份文件取舍；记录冲突把需要决定的字段全部选同一边（自动合并的其它字段保留合并结果）。
+   * 返回成功处理的条数；单条失败不影响其余。
+   */
+  async resolveConflictsBatch(side: 'local' | 'remote'): Promise<number> {
+    const open = this.conflicts.list().filter((item) => (item.status ?? 'open') === 'open')
+    let done = 0
+    for (const item of open) {
+      try {
+        if (item.kind === 'file') {
+          await this.resolveFileConflict(item.id, side)
+        } else {
+          const choices: Record<string, 'local' | 'remote'> = {}
+          for (const field of item.fields ?? []) choices[field] = side
+          await this.resolveRecordConflict(item.id, choices, side)
+        }
+        done += 1
+      } catch {
+        /* 单条失败继续下一条 */
+      }
+    }
+    if (done > 0) {
+      this.deps.onStatus()
+      void this.syncAll(false)
+    }
+    return done
   }
 
   async ignoreConflict(id: string): Promise<void> {
@@ -3046,7 +3148,7 @@ export class SyncEngine {
   private async restoreOne(path: string, hash: string, batchId: string, undoGroupId: string): Promise<string> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
+    if (shouldIgnore(clean, this.ignoreOptions())) {
       throw new Error('path-not-syncable')
     }
     const bytes = await this.blobs.get(hash)
@@ -3188,7 +3290,7 @@ export class SyncEngine {
   private async writeIncomingFile(path: string, bytes: Uint8Array, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
+    if (shouldIgnore(clean, this.ignoreOptions())) {
       throw new Error('path-not-syncable')
     }
     const meta = { ...this.peerVersionMeta(peerId), batchId: this.newVersionBatch('incoming') }
@@ -3214,7 +3316,7 @@ export class SyncEngine {
   private async deleteIncomingFile(path: string, peerId?: string): Promise<void> {
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
-    if (shouldIgnore(clean, { excludeFolders: this.deps.settings().excludeFolders, dataPaths: this.dataPaths, configDir: this.deps.configDir, dataRoot: this.deps.dataRoot?.() })) {
+    if (shouldIgnore(clean, this.ignoreOptions())) {
       throw new Error('path-not-syncable')
     }
     await this.trashFile(clean, this.peerVersionMeta(peerId), this.newVersionBatch('delete'))
@@ -3240,10 +3342,13 @@ export class SyncEngine {
     collection: string,
     entries: Array<{ id: string; record: unknown }>,
   ): Promise<void> {
+    // 插件分开关关着：对端推送的数据安静忽略（不报错打断对端同步，本机也不落盘）
+    const pluginId = collectionPluginId(collection)
+    if (pluginId && !isPluginDataSyncEnabled(this.deps.settings(), pluginId)) return
     let set = this.dataSets.get(collection)
     if (!set) {
       // 对面把整份账本删了，后来又在冲突里选择保留本地记录：按原来的路径重建文件。
-      set = this.ensureDataSet(collection)
+      set = await this.discoverDataSet(collection)
       if (!set) throw new Error('collection-unknown')
     }
     for (const entry of entries) {

@@ -87,13 +87,24 @@ export function vPill(text: string, tone: VBadgeTone = 'base', icon?: string): H
   })
 }
 
-export function vSwitch(checked: boolean, label: string, onChange: (next: boolean) => void): HTMLButtonElement {
-  return h('button', {
-    cls: ['bz-sync-vswitch', checked ? 'is-on' : ''].filter(Boolean),
-    attr: { type: 'button', role: 'switch', 'aria-checked': String(checked) },
+export function vSwitch(
+  checked: boolean,
+  label: string,
+  onChange: (next: boolean) => void,
+  options: { disabled?: boolean } = {},
+): HTMLButtonElement {
+  const btn = h('button', {
+    cls: ['bz-sync-vswitch', checked ? 'is-on' : '', options.disabled ? 'is-disabled' : ''].filter(Boolean),
+    attr: {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': String(checked),
+      ...(options.disabled ? { 'aria-disabled': 'true', disabled: 'true' } : {}),
+    },
     events: {
       click: (event) => {
         event.stopPropagation()
+        if (options.disabled) return
         if (event.currentTarget instanceof HTMLButtonElement) {
           const next = !event.currentTarget.classList.contains('is-on')
           event.currentTarget.classList.toggle('is-on', next)
@@ -104,6 +115,8 @@ export function vSwitch(checked: boolean, label: string, onChange: (next: boolea
     },
     children: [h('span', { cls: 'bz-sync-sr-only', text: label })],
   })
+  if (options.disabled) btn.disabled = true
+  return btn
 }
 
 export interface VRowControlRow {

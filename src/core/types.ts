@@ -225,6 +225,9 @@ export interface HubSettings {
   quota?: number
 }
 
+export type PluginDataId = 'bz' | 'bz-reader' | 'bz-review' | 'bz-bill' | 'bz-home'
+export type PluginDataSyncMap = Record<PluginDataId, boolean>
+
 export interface Settings {
   deviceName: string
   serverEnabled: boolean
@@ -238,6 +241,10 @@ export interface Settings {
   maxFileMB: number
   showStatusBar: boolean
   syncBillData: boolean
+  /** 各插件数据同步开关：bz / bz Reader / bz Review / bz Bill / bz Home，默认全部打开（缺省视为全开） */
+  pluginDataSync?: PluginDataSyncMap
+  /** 保险库数据同步（bz 保险库 `.ENCRYPT` 密文）：默认关闭 */
+  syncSafeVault?: boolean
   autoReloadBill: boolean
   encryption: boolean
   notifyOnConflict: boolean

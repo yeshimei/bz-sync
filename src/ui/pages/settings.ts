@@ -11,7 +11,8 @@
  * ============================================================ */
 
 import { ConfirmDangerModal, h, iconEl } from '../kit'
-import type { Settings } from '../../core/types'
+import type { Settings, PluginDataId, PluginDataSyncMap } from '../../core/types'
+import { defaultPluginDataSync } from '../../core/settings'
 import type { PageCtx, PageHandle } from '../contract'
 import type { FailReason } from '../../license/entitlement'
 import { formatBytes } from '../common'
@@ -111,6 +112,57 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     }
     host.toast(t('ui2.savedSettings'))
     render()
+  }
+
+  /** 插件数据同步行：bz 置顶、保险库紧随其后默认关闭，再 reader / review / bill / home；未安装的插件开关禁用 */
+  const pluginDataSyncRows = (s: Settings): HTMLElement[] => {
+    const installedOf = (id: string): boolean => (host.isPluginInstalled ? host.isPluginInstalled(id) : true)
+    const metaOf = (installed: boolean, meta: string): string => (installed ? meta : `${t('gsum.pluginNotInstalled')} · ${meta}`)
+    const rows: HTMLElement[] = []
+    const addPluginRow = (id: PluginDataId, titleKey: string, metaKey: string): void => {
+      const installed = installedOf(id)
+      const title = t(titleKey)
+      const map: PluginDataSyncMap = { ...defaultPluginDataSync(), ...(s.pluginDataSync ?? {}) }
+      rows.push(
+        vSetRow({
+          title,
+          meta: metaOf(installed, t(metaKey)),
+          control: vSwitch(
+            s.syncBillData !== false && map[id] !== false,
+            title,
+            (next) =>
+              void persist((st) => {
+                const nextMap: PluginDataSyncMap = { ...defaultPluginDataSync(), ...(st.pluginDataSync ?? {}) }
+                nextMap[id] = next
+                st.pluginDataSync = nextMap
+                // 打开任一分插件开关时，确保旧的总开关不再压着它
+                if (next) st.syncBillData = true
+              }),
+            { disabled: !installed },
+          ),
+        }),
+      )
+    }
+    addPluginRow('bz', 'gsum.syncBz', 'gsum.syncBzMeta')
+    // 保险库数据同步：bz 下方单独一项，默认关闭；随 bz 插件是否存在决定可操作性
+    const bzInstalled = installedOf('bz')
+    rows.push(
+      vSetRow({
+        title: t('gsum.syncSafeVault'),
+        meta: metaOf(bzInstalled, t('gsum.syncSafeVaultMeta')),
+        control: vSwitch(
+          s.syncSafeVault === true,
+          t('gsum.syncSafeVault'),
+          (next) => void persist((st) => { st.syncSafeVault = next }),
+          { disabled: !bzInstalled },
+        ),
+      }),
+    )
+    addPluginRow('bz-reader', 'gsum.syncReader', 'gsum.syncReaderMeta')
+    addPluginRow('bz-review', 'gsum.syncReview', 'gsum.syncReviewMeta')
+    addPluginRow('bz-bill', 'gsum.syncBillData', 'gsum.syncBillDataMeta')
+    addPluginRow('bz-home', 'gsum.syncHome', 'gsum.syncHomeMeta')
+    return rows
   }
 
   const toggleGroup = (id: SettingsGroupId): void => {
@@ -329,11 +381,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           title: t('ui2.maxFileLabel'),
           control: vSelect({ value: String(s.maxFileMB), options: numOptions([20, 50, 100, 200], s.maxFileMB, (n) => `${n} MB`), onChange: (v) => void persist((st) => { st.maxFileMB = Number(v) || 50 }) }),
         }),
-        vSetRow({
-          title: t('gsum.syncBill'),
-          meta: t('gsum.billHint'),
-          control: vSwitch(s.syncBillData, t('gsum.syncBill'), (next) => void persist((st) => { st.syncBillData = next })),
-        }),
+        ...pluginDataSyncRows(s),
         vSetRow({
           title: t('ui2.billReloadLabel'),
           meta: t('ui2.billReloadMeta'),

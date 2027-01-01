@@ -15,6 +15,7 @@ import type { PageCtx, PageHandle } from '../contract'
 import { formatDateTime } from '../common'
 import { vBanner, vBtn, vCard, vListRow, vSetRow, vSwitch } from '../v2-widgets'
 import { ConflictResolveModal } from '../modals/conflict-resolve'
+import { conflictBatchBar } from '../conflict-batch'
 import { mountWideConflictsPage } from './conflicts-wide'
 
 export function conflictReasonText(c: ConflictRecord, t: PageCtx['t']): string {
@@ -59,6 +60,8 @@ export function mountConflictsPage(ctx: PageCtx, root: HTMLElement, options?: { 
           sub: t('ui2.conflictBannerSub'),
         }),
       )
+      const batchBar = conflictBatchBar(ctx, list, () => render())
+      if (batchBar) nodes.push(batchBar)
     }
 
     const listRows: HTMLElement[] = list.length

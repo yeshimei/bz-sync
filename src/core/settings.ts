@@ -3,10 +3,31 @@ import { randomHex } from './crypto'
 import { normalizeAddress, normalizeErrorCode } from './diagnosis'
 import { parseSpaceCode } from '../platform/storage-crypto'
 import { fromBase64Url, isHubVaultId, normalizeHubUrl } from './hub-protocol'
-import type { HubSettings, PeerConfig, Platform, Settings, StorageConfig } from './types'
+import type { HubSettings, PeerConfig, Platform, PluginDataId, PluginDataSyncMap, Settings, StorageConfig } from './types'
 
 
 export const DEFAULT_PORT = 8747
+
+/** 插件数据同步条目（界面顺序即此顺序：bz 置顶，其后保险库独立一项；本表只列插件数据） */
+export const PLUGIN_DATA_IDS: readonly PluginDataId[] = ['bz', 'bz-reader', 'bz-review', 'bz-bill', 'bz-home']
+
+export function defaultPluginDataSync(): PluginDataSyncMap {
+  return { bz: true, 'bz-reader': true, 'bz-review': true, 'bz-bill': true, 'bz-home': true }
+}
+
+/** 某插件数据是否参与同步：受总开关 syncBillData 与分插件开关共同控制（缺省都是开） */
+export function isPluginDataSyncEnabled(settings: Pick<Settings, 'syncBillData' | 'pluginDataSync'>, id: PluginDataId): boolean {
+  if (settings.syncBillData === false) return false
+  return settings.pluginDataSync?.[id] !== false
+}
+
+/** 集合 key（`<插件id>:<记录id>`）对应的插件 id */
+export function collectionPluginId(key: string): PluginDataId | null {
+  const idx = key.indexOf(':')
+  if (idx <= 0) return null
+  const prefix = key.slice(0, idx)
+  return (PLUGIN_DATA_IDS as readonly string[]).includes(prefix) ? (prefix as PluginDataId) : null
+}
 
 export function defaultSettings(platformName: string = 'bz sync'): Settings {
   return {
@@ -22,6 +43,8 @@ export function defaultSettings(platformName: string = 'bz sync'): Settings {
     maxFileMB: 64,
     showStatusBar: true,
     syncBillData: true,
+    pluginDataSync: defaultPluginDataSync(),
+    syncSafeVault: false,
     autoReloadBill: true,
     encryption: true,
     notifyOnConflict: true,
@@ -415,6 +438,22 @@ export function normalizeSettings(
         : base.maxFileMB,
     showStatusBar: value.showStatusBar !== false,
     syncBillData: value.syncBillData !== false,
+    pluginDataSync: (() => {
+      const raw = value.pluginDataSync
+      const map = defaultPluginDataSync()
+      if (raw && typeof raw === 'object') {
+        for (const id of PLUGIN_DATA_IDS) {
+          if (typeof (raw as Record<string, unknown>)[id] === 'boolean') map[id] = (raw as Record<string, unknown>)[id] as boolean
+        }
+        return map
+      }
+      // 旧配置没有分插件开关：沿用总开关（syncBillData）的状态
+      if (value.syncBillData === false) {
+        for (const id of PLUGIN_DATA_IDS) map[id] = false
+      }
+      return map
+    })(),
+    syncSafeVault: value.syncSafeVault === true,
     autoReloadBill: value.autoReloadBill !== false,
     encryption: value.encryption !== false,
     notifyOnConflict: value.notifyOnConflict !== false,

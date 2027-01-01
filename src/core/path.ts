@@ -12,6 +12,8 @@ export interface IgnoreOptions {
   configDir?: string
   /** 数据根目录（插件自己的状态/版本/冲突/备份等；同步必须跳过，避免把自己的目录传出去） */
   dataRoot?: string
+  /** 显式放行的前缀目录（如 bz 保险库 `.ENCRYPT` 密文目录）：仅豁免配置目录与点前缀排除 */
+  allowPaths?: readonly string[]
 }
 
 const IGNORE_PREFIXES = [
@@ -52,11 +54,28 @@ function isJunkName(path: string): boolean {
   return false
 }
 
+/** 临时物 / 冲突副本：任何情况下都不参与同步（即使目录被显式放行） */
+function isTempJunk(path: string): boolean {
+  const name = path.slice(path.lastIndexOf('/') + 1)
+  if (IGNORE_EXACT.has(name)) return true
+  if (name.startsWith('~$')) return true
+  if (name.endsWith('.tmp') || name.endsWith('.bz-sync-tmp') || name.endsWith('.bz-sync-bak')) return true
+  return name.includes('.sync-conflict-')
+}
+
 export function shouldIgnore(path: string, opts: IgnoreOptions = {}): boolean {
   const p = normalizeVaultPath(path)
   if (!p) return true
-  if (opts.configDir && underFolder(p, opts.configDir)) return true
-  if (opts.dataRoot && underFolder(p, opts.dataRoot)) return true
+  if (isTempJunk(p)) return true
+  const allowPaths = (opts.allowPaths ?? []).map(normalizeVaultPath).filter(Boolean)
+  const explicitlyAllowed = allowPaths.some((prefix) => underFolder(p, prefix))
+  if (!explicitlyAllowed) {
+    if (opts.configDir && underFolder(p, opts.configDir)) return true
+    if (opts.dataRoot && underFolder(p, opts.dataRoot)) return true
+    if (isJunkName(p)) return true
+  } else if (opts.dataRoot && underFolder(p, opts.dataRoot)) {
+    return true
+  }
   for (const prefix of IGNORE_PREFIXES) {
     if (p === prefix.slice(0, -1) || p.startsWith(prefix)) return true
   }
@@ -64,7 +83,6 @@ export function shouldIgnore(path: string, opts: IgnoreOptions = {}): boolean {
     if (underFolder(p, folder)) return true
   }
   if (opts.dataPaths?.has(p)) return true
-  if (isJunkName(p)) return true
   return false
 }
 

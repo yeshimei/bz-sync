@@ -292,7 +292,11 @@ export class ConflictResolveModal extends BzsModal {
       return
     }
 
-    const diffs = fieldDiff(sides.base, sides.local, sides.remote)
+    const allDiffs = fieldDiff(sides.base, sides.local, sides.remote)
+    // JSON 文档类记录：引擎已自动合并的字段不再让用户二选一，只展示真正需要决定的冲突字段
+    const neededFields = this.conflict.fields ?? []
+    const diffs = neededFields.length > 0 ? allDiffs.filter((diff) => neededFields.includes(diff.field)) : allDiffs
+    const deepMerged = allDiffs.length - diffs.length
     this.fieldChoices = {}
     this.bodyEl.append(
       stack(
@@ -310,7 +314,7 @@ export class ConflictResolveModal extends BzsModal {
       ),
     )
 
-    const autoCount = autoMergedCount(sides)
+    const autoCount = autoMergedCount(sides) + Math.max(0, deepMerged)
     if (autoCount > 0) {
       this.bodyEl.append(
         h('div', { cls: 'bz-sync-row-meta', text: t('resolver.autoFields', { n: autoCount }) }),

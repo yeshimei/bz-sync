@@ -151,6 +151,8 @@ export interface SyncHost {
 
   /** 数据根目录（空串 = 库内默认目录） */
   getDataRoot(): string
+  /** 对应插件是否已安装（bz / bz-reader / bz-review / bz-bill / bz-home）；缺省实现视为已安装 */
+  isPluginInstalled?(id: string): boolean
   /** 写入数据根目录并落盘 */
   setDataRoot(root: string): Promise<void>
   /** 立即整库备份；返回备份文件与字节数 */

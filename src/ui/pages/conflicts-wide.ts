@@ -16,6 +16,7 @@ import { formatBytes, formatDateTime } from '../common'
 import { vBtn, vEmptyCompact, vPill, vSetRow, vSwitch } from '../v2-widgets'
 import { dcard, dcodeBox, ddiffPair, dpageHead, drow, dseg } from '../desktop-kit'
 import { ConflictResolveModal } from '../modals/conflict-resolve'
+import { conflictBatchBar } from '../conflict-batch'
 const conflictReasonText = (c: ConflictRecord, tf: PageCtx['t']): string => tf(`ui2.reason.${c.reason}`)
 
 type ViewMode = 'side' | 'merge' | 'stack'
@@ -80,7 +81,14 @@ export function mountWideConflictsPage(
         if (!s) return undefined
         try { return JSON.parse(s) as JsonRecord } catch { return undefined }
       }
-      const pl = parse(local); const pr = parse(remote); if (pl && pr) { for (const d of fieldDiff(parse(base), pl, pr)) fieldChoices[d.field] = 'local' }
+      const pl = parse(local); const pr = parse(remote); if (pl && pr) {
+        const needed = c.fields ?? []
+        for (const d of fieldDiff(parse(base), pl, pr)) {
+          // 有明确冲突字段清单（JSON 文档类记录会先自动合并其它字段）时只为真正要决定的字段给默认值
+          if (needed.length > 0 && !needed.includes(d.field)) continue
+          fieldChoices[d.field] = 'local'
+        }
+      }
     }
     render()
   }
@@ -177,7 +185,8 @@ export function mountWideConflictsPage(
       ],
     })
     const rulesCard = dcard(t('ui2.mergeRules'), [rulesBody], { icon: 'shield', cls: 'bz-sync-drules', pad: false })
-    const left = h('div', { cls: 'bz-sync-dmd-left', children: [listCard, rulesCard] })
+    const batchBar = conflictBatchBar(ctx, list, () => refreshList())
+    const left = h('div', { cls: 'bz-sync-dmd-left', children: [...(batchBar ? [batchBar] : []), listCard, rulesCard] })
 
     const c = selectedConflict()
     const right = h('div', { cls: 'bz-sync-dmd-right', attr: { 'data-mode': mode }, children: [] })
@@ -214,7 +223,8 @@ export function mountWideConflictsPage(
           viewBody.append(h('div', { cls: 'bz-sync-dnote-plain', text: t('resolver.deleted') }))
         } else if (l && r) {
           canMerge = true
-          const diffs = fieldDiff(b, l, r)
+          const neededFields = c.fields ?? []
+          const diffs = fieldDiff(b, l, r).filter((d) => neededFields.length === 0 || neededFields.includes(d.field))
           const fieldWrap = h('div', { cls: 'bz-sync-dfields' })
           for (const diff of diffs) {
             const mkChoice = (side: 'local' | 'remote', label: string, val: unknown): HTMLElement => {

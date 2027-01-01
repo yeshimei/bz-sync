@@ -6493,3 +6493,19 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
 }
 .bz-sync-add-sumv svg { flex: 0 0 auto; width: 14px; height: 14px; }
 .bz-sync-add-sumv.bz-sync-add-ok { color: var(--bz-sync-ok); }
+
+/* 插件数据同步：未安装插件的开关禁用态 */
+.bz-sync-shell button.bz-sync-vswitch.is-disabled,
+.bz-sync-modal-layer button.bz-sync-vswitch.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 冲突批量处理条（窄页 / 宽页共用） */
+.bz-sync-conf-batch {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; margin-bottom: 10px;
+  border: 1px solid var(--bz-sync-line); border-radius: 12px;
+  background-color: var(--bz-sync-surface);
+}
+.bz-sync-conf-batch-text { font-size: 12.5px; line-height: 1.5; color: var(--bz-sync-muted); }
