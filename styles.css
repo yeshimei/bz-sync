@@ -6287,10 +6287,12 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
 }
 .bz-sync-add-way {
   display: flex; align-items: center; gap: 13px; width: 100%; min-width: 0;
+  height: auto; min-height: 68px; white-space: normal;
   margin: 0; padding: 12px 12px 12px 13px;
   border: 0; border-bottom: 1px solid var(--bz-sync-line); border-radius: 0;
   background-color: transparent; box-shadow: none;
-  color: var(--bz-sync-text-1); font-family: inherit; text-align: left; cursor: pointer;
+  color: var(--bz-sync-text-1); font-family: inherit; font-size: inherit; font-weight: 400;
+  line-height: 1.4; text-align: left; cursor: pointer;
 }
 .bz-sync-add-way:last-child { border-bottom-color: transparent; }
 .bz-sync-add-way:hover { background-color: var(--bz-sync-surface-hover); }
@@ -6325,7 +6327,7 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
 .bz-sync-add-local-text .bz-sync-mono { font-weight: 700; letter-spacing: 0.2px; }
 .bz-sync-add-local-addr { white-space: nowrap; }
 .bz-sync-add-local-link {
-  flex: 0 0 auto; margin: 0; padding: 4px 8px; border: 0; border-radius: 7px;
+  flex: 0 0 auto; height: auto; margin: 0; padding: 4px 8px; border: 0; border-radius: 7px;
   background-color: transparent; color: var(--bz-sync-accent);
   font-family: inherit; font-size: 12.5px; font-weight: 500; line-height: 1.4;
   white-space: nowrap; cursor: pointer;
@@ -6357,7 +6359,7 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .bz-sync-add-method-switch {
-  flex: 0 0 auto; margin: 0; padding: 5px 8px; border: 0; border-radius: 7px;
+  flex: 0 0 auto; height: auto; margin: 0; padding: 5px 8px; border: 0; border-radius: 7px;
   background-color: transparent; color: var(--bz-sync-accent);
   font-family: inherit; font-size: 12.5px; font-weight: 500; line-height: 1.4;
   white-space: nowrap; cursor: pointer;
