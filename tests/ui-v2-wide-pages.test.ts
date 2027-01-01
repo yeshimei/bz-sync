@@ -229,8 +229,10 @@ describe('wide devices master-detail', () => {
     }
 
     expect(root.querySelector('.bz-sync-dmd')).toBeTruthy()
+    expect(root.querySelector('.bz-sync-dmd-left [data-self]')).toBeNull()
     const rows = Array.from(root.querySelectorAll<HTMLElement>('.bz-sync-dmd-left .bz-sync-selrow[data-pid]'))
     expect(rows.length).toBe(2)
+    expect(root.querySelectorAll('.bz-sync-dmd-left .bz-sync-selrow').length).toBe(2)
     expect(rows[1]!.classList.contains('bz-sync-dsel')).toBe(true)
     expect(root.querySelector('.bz-sync-dmd-right')?.textContent).toContain('随身笔记本')
 
@@ -285,13 +287,15 @@ describe('wide devices master-detail', () => {
     handle.destroy()
   })
 
-  it('supports self row and empty peer state without dead buttons', async () => {
+  it('hides the self row, shows an empty list with self details when no peers exist', async () => {
     const host = makeHost()
     host.settings.peers = []
     const root = document.createElement('div')
     const handle = mountDevicesPage(makeCtx(host), root)
     await flush()
     expect(root.querySelector('.bz-sync-dmd')).toBeTruthy()
+    expect(root.querySelector('.bz-sync-dmd-left [data-self]')).toBeNull()
+    expect(root.querySelector('.bz-sync-dmd-left')?.textContent).toContain(uiT('ui2.noDevices'))
     expect(root.querySelector('.bz-sync-dmd-right')?.textContent).toContain(uiT('ui2.dthisDevice'))
     handle.destroy()
   })

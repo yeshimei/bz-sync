@@ -77,7 +77,7 @@ export function mountWideDevicesPage(
     }
     const members = [...memberMap.values()]
 
-    if (!peers.some((p) => p.id === selectedKey) && selectedKey !== 'self') {
+    if (!peers.some((p) => p.id === selectedKey)) {
       selectedKey = peers[0]?.id || 'self'
     }
 
@@ -121,21 +121,8 @@ export function mountWideDevicesPage(
       }),
     ], { icon: 'key-round' })
 
-    // 已配对设备列表（本机 data-self 项 + peer data-pid 项）
-    const listItems: HTMLElement[] = [
-      h('button', {
-        cls: ['bz-sync-selrow', selectedKey === 'self' ? 'bz-sync-dsel' : ''].filter(Boolean),
-        attr: { type: 'button', 'data-self': '1' },
-        events: { click: () => selectKey('self') },
-        children: [
-          h('span', { cls: 'bz-sync-drow-main', children: [
-            h('span', { cls: 'bz-sync-drow-title', text: `${t('ui2.dthisDevice')} · ${s.deviceName || ''}` }),
-            h('span', { cls: 'bz-sync-drow-meta', text: host.addresses().slice(0, 2).join(' / ') || t('ui2.dlanRowLabel') }),
-          ] }),
-          vPill(t('ui2.online'), 'ok'),
-        ],
-      }),
-    ]
+    // 已配对设备列表：只列对端设备，不把本机混进列表
+    const listItems: HTMLElement[] = []
     for (const p of peers) {
       const online = isPeerOnline(p)
       listItems.push(
@@ -151,6 +138,9 @@ export function mountWideDevicesPage(
           onClick: () => selectKey(p.id),
         }),
       )
+    }
+    if (!listItems.length) {
+      listItems.push(vEmptyCompact('smartphone', t('ui2.noDevices'), t('ui2.noDevicesSub')))
     }
     const deviceListCard = dcard(t('ui2.ddeviceListTitle', { n: peers.length }), listItems, { icon: 'monitor', pad: false })
 
