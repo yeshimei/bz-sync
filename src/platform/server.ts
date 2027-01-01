@@ -72,6 +72,8 @@ export interface ServerDeps extends ApiDeps {
   replayCache?: ReplayCache
   /** S7 发现一键配对状态机；不传则本 server 自建一个（仅测试/独立使用） */
   lanPairing?: LanPairingStore
+  /** TLS 已配齐但运行环境缺 https 模块、回落明文 http 时上报原因（可选，向后兼容）。 */
+  onTlsFallback?: (reason: 'missing-tls-module') => void
 }
 
 export interface SyncServer {
@@ -79,17 +81,24 @@ export interface SyncServer {
   /** 底层 http.Server，给 WebSocket 升级复用同一端口 */
   raw: unknown
   close(): void
+  /** 回落明文 http 的原因；正常启用 TLS 或未配置 TLS 时缺省。 */
+  tlsFallbackReason?: 'missing-tls-module'
 }
 
 const MAX_BODY = 12 * 1024 * 1024
 
-function readBody(req: HttpRequestLike): Promise<string> {
+export function readBody(req: HttpRequestLike): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Uint8Array[] = []
     let size = 0
+    let oversized = false
     req.on('data', (chunk: Uint8Array) => {
+      // 已超限：清空残留缓冲并忽略后续 data chunk，避免 destroy 前继续 push 放大内存。
+      if (oversized) return
       size += chunk.length
       if (size > MAX_BODY) {
+        oversized = true
+        chunks.length = 0
         reject(new Error('body-too-large'))
         req.destroy()
         return
@@ -97,6 +106,7 @@ function readBody(req: HttpRequestLike): Promise<string> {
       chunks.push(new Uint8Array(chunk))
     })
     req.on('end', () => {
+      if (oversized) return
       const all = new Uint8Array(size)
       let off = 0
       for (const c of chunks) {
@@ -133,6 +143,10 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
       ? (deps.httpsModule as HttpsModuleLike)
       : undefined
   const useTls = tls.ready && httpsModule !== undefined
+  // TLS 已配齐但环境缺 https 模块 → 回落明文 http；上报原因供主流程记强告警（可选回调，旧调用不受影响）。
+  const tlsFallbackReason: SyncServer['tlsFallbackReason'] =
+    tls.ready && httpsModule === undefined ? 'missing-tls-module' : undefined
+  if (tlsFallbackReason) deps.onTlsFallback?.('missing-tls-module')
   const pending = new Map<string, PendingUpload>()
   const locks = new Map<string, number>()
   const pairSessions = deps.pairSessions ?? new PairSessionStore()
@@ -389,6 +403,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
     return {
       port: actual,
       raw: server,
+      tlsFallbackReason,
       close: () => {
         window.clearInterval(timer)
         try {

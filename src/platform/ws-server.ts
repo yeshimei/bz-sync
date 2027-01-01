@@ -16,7 +16,13 @@ import {
   type WsFrame,
   type WsNotifyKind,
 } from '../core/ws-protocol'
-import { MAX_MESSAGE_BYTES } from '../core/ws-framing'
+import {
+  ChunkReassembler,
+  decodeChunkHeader,
+  MESSAGE_CHUNK_THRESHOLD,
+  splitMessageBytes,
+  MAX_MESSAGE_BYTES,
+} from '../core/ws-framing'
 import { handleApiRequest, sweepApiState, type ApiContext, type ApiDeps, type PendingUpload } from './api'
 import { answerPair, answerPairHello } from './ws-pair'
 import { PairRateLimiter } from './pair-rate-limit'
@@ -60,6 +66,8 @@ export type WsServerDeps = ApiDeps & {
   replayCache?: ReplayCache
   /** WS 连接上限 / 空闲 / ping-pong 策略（审计项 4）；缺省走安全默认。 */
   wsLimits?: Partial<WsLimitPolicy>
+  /** 二进制分片阈值（UTF-8 字节数）；仅测试/定制覆盖，默认 256 KiB。 */
+  chunkThresholdBytes?: number
 }
 
 export interface WsSyncServer {
@@ -255,10 +263,15 @@ class WireSocket {
   private messageHandler: MessageHandler | null = null
   private closeHandler: (() => void) | null = null
   private errorHandler: ((error: Error) => void) | null = null
+  private readonly reassembler: ChunkReassembler
+  private readonly chunkThreshold: number
+  private chunkSeq = 0
 
-  constructor(raw: UpgradeSocketLike, head: Uint8Array) {
+  constructor(raw: UpgradeSocketLike, head: Uint8Array, chunkThreshold: number = MESSAGE_CHUNK_THRESHOLD) {
     this.raw = raw
     this.buffer = head.length > 0 ? new Uint8Array(head) : new Uint8Array(0)
+    this.reassembler = new ChunkReassembler()
+    this.chunkThreshold = chunkThreshold
     raw.on('data', (chunk) => this.feed(chunk))
     raw.on('close', () => this.finish())
     raw.on('error', (error) => {
@@ -278,7 +291,16 @@ class WireSocket {
 
   send(text: string): void {
     if (this.readyState !== 1) return
-    this.raw.write(encodeFrame(0x1, utf8Encode(text)))
+    const bytes = utf8Encode(text)
+    // 小消息仍走 JSON 文本帧（兼容旧端）；大消息切二进制分片帧。
+    if (bytes.length <= this.chunkThreshold) {
+      this.raw.write(encodeFrame(0x1, bytes))
+      return
+    }
+    const messageId = `c${++this.chunkSeq}`
+    for (const chunk of splitMessageBytes(bytes, messageId)) {
+      this.raw.write(encodeFrame(0x2, chunk))
+    }
   }
 
   sendPong(payload: Uint8Array): void {
@@ -286,13 +308,29 @@ class WireSocket {
     this.raw.write(encodeFrame(0xa, payload))
   }
 
-  /** 文本帧直接解码；二进制帧按严格 UTF-8 解码（审计项 2：兼容二进制等价大块分片）。 */
+  /** 二进制帧：先识别我们的分块帧头；识别失败按旧路径严格 UTF-8 解码（兼容等价二进制大块）。 */
   private emitMessage(opcode: number, payload: Uint8Array): void {
     if (opcode === 0x1) {
       this.messageHandler?.(utf8Decode(payload))
       return
     }
-    const text = decodeUtf8Strict(payload)
+    const header = decodeChunkHeader(payload)
+    if (!header) {
+      const text = decodeUtf8Strict(payload)
+      if (text === null) {
+        this.close(1003, 'binary-not-utf8')
+        return
+      }
+      this.messageHandler?.(text)
+      return
+    }
+    const result = this.reassembler.add(header, payload.subarray(header.headerLength))
+    if (result.error) {
+      this.close(result.error === 'message-too-large' || result.error === 'reassembly-overflow' ? 1009 : 1002, 'chunk-reassembly')
+      return
+    }
+    if (!result.complete || result.bytes === undefined) return
+    const text = decodeUtf8Strict(result.bytes)
     if (text === null) {
       this.close(1003, 'binary-not-utf8')
       return
@@ -320,6 +358,7 @@ class WireSocket {
   private finish(): void {
     if (this.readyState === 3) return
     this.readyState = 3
+    this.reassembler.clear()
     this.closeHandler?.()
   }
 
@@ -337,6 +376,12 @@ class WireSocket {
       if (!frame) return
       this.buffer = this.buffer.subarray(frame.consumed)
       if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+        // RFC6455：上一条消息的分片还没收完，又来新的首帧（非 ping/pong/close 控制帧）→ 协议错误，
+        // 不静默覆盖 fragments，直接 1002 关闭。
+        if (this.fragmentOpcode !== 0) {
+          this.close(1002, 'fragment-overlap')
+          return
+        }
         if (frame.fin) {
           this.emitMessage(frame.opcode, frame.payload)
         } else {
@@ -633,7 +678,7 @@ export function attachWsServer(deps: WsServerDeps, httpServer: unknown): WsSyncS
       rejectAfterHandshake(socket, 1013, 'connection-limit')
       return
     }
-    const wire = new WireSocket(socket, head)
+    const wire = new WireSocket(socket, head, deps.chunkThresholdBytes)
     const conn: ConnState = {
       socket: wire,
       remote: socket.remoteAddress ?? 'unknown',
@@ -728,8 +773,8 @@ export function startWsServer(deps: WsServerDeps & { http: unknown }, port: numb
   }))
 }
 
-/** 给设置页显示的 ws 地址。 */
-export function wsAddress(host: string, port: number): string {
+/** 给设置页显示的 ws 地址；secure 时返回 wss://（默认 false 保持旧调用兼容）。 */
+export function wsAddress(host: string, port: number, secure = false): string {
   const clean = host.replace(/^https?:\/\//, '').replace(/\/+$/, '')
-  return `ws://${clean}:${port}${WS_PATH}`
+  return `${secure ? 'wss' : 'ws'}://${clean}:${port}${WS_PATH}`
 }
