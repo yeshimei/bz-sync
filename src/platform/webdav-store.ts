@@ -22,6 +22,7 @@ import {
   type RemoteStore,
   type RetryOptions,
 } from './remote-store'
+import { STORAGE_OBJECT_ROOT } from './storage-manifest'
 
 export interface WebdavStoreOptions {
   /** DAV 根 URL（http/https；不得内嵌用户名密码或 query/hash）；末尾斜杠可有可无 */
@@ -86,6 +87,8 @@ export const DEFAULT_XML_LIMITS: XmlLimits = {
 const PROPFIND_BODY =
   '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>'
 const XML_CONTENT_TYPE = 'application/xml; charset=utf-8'
+/** 写探针所在目录：与正式同步的第一层目录同名（`bz-sync`），不能在 DAV 根直接写文件（坚果云 404 ObjectNotFound） */
+const PROBE_DIR = STORAGE_OBJECT_ROOT.split('/')[0] || 'bz-sync'
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_DEPTH = 16
 const DEFAULT_MAX_OBJECTS = 20_000
@@ -660,11 +663,15 @@ export class WebdavStore implements RemoteStore {
     }
   }
 
-  /** 写探针：建目录（如给 baseKey）→ PUT → GET 校验 → DELETE。失败按分类抛 RemoteError（写权限问题=not-writable） */
+  /**
+   * 写探针：建目录（`<baseKey>/bz-sync`，即正式同步的首层目录）→ PUT → GET 校验 → DELETE。
+   * 探针必须落在目录里：部分网盘（如坚果云）拒绝在 DAV 根直接 PUT 文件（404 ObjectNotFound）。失败按分类抛 RemoteError（写权限问题=not-writable）
+   */
   async testConnection(baseKey = ''): Promise<void> {
     const base = validateListPrefix(baseKey).replace(/\/+$/, '')
-    if (base !== '') await this.ensureCollection(base)
-    const probeKey = base === '' ? `.bz-sync-write-probe-${randomHex(6)}` : `${base}/.bz-sync-write-probe-${randomHex(6)}`
+    const probeDir = base === '' ? PROBE_DIR : `${base}/${PROBE_DIR}`
+    await this.ensureCollection(probeDir)
+    const probeKey = `${probeDir}/.bz-sync-write-probe-${randomHex(6)}`
     const probe = utf8Encode(`bz-sync-write-probe:${this.now()}`)
     let fetched: Uint8Array | null = null
     try {

@@ -507,20 +507,38 @@ describe('WebdavStore 错误分类与重试（注入 sleep，不真睡）', () =
 })
 
 describe('WebdavStore.testConnection', () => {
-  it('成功：PUT 探针 → GET 校验 → DELETE 清理；baseKey 非空时先逐级建目录', async () => {
+  it('成功：MKCOL bz-sync 目录 → PUT 探针 → GET 校验 → DELETE 清理；baseKey 非空时先逐级建目录', async () => {
     const dav = new MemoryDav()
     const store = makeStore(dav)
     await store.testConnection()
-    expect(dav.calls.map((call) => call.method)).toEqual(['PUT', 'GET', 'DELETE'])
-    expect(new URL(dav.calls[0]!.url).pathname).toMatch(/^\/dav\/\.bz-sync-write-probe-[0-9a-f]{12}$/)
+    expect(dav.calls.map((call) => call.method)).toEqual(['MKCOL', 'PUT', 'GET', 'DELETE'])
+    expect(new URL(dav.calls[0]!.url).pathname).toBe('/dav/bz-sync/')
+    expect(new URL(dav.calls[1]!.url).pathname).toMatch(/^\/dav\/bz-sync\/\.bz-sync-write-probe-[0-9a-f]{12}$/)
     expect([...dav.objects.keys()].some((key) => key.includes('.bz-sync-write-probe'))).toBe(false)
 
     const dav2 = new MemoryDav()
     const store2 = makeStore(dav2)
     await store2.testConnection('base/sub')
-    expect(dav2.calls.map((call) => call.method)).toEqual(['MKCOL', 'MKCOL', 'PUT', 'GET', 'DELETE'])
-    expect(new URL(dav2.calls[2]!.url).pathname).toMatch(/^\/dav\/base\/sub\/\.bz-sync-write-probe-[0-9a-f]{12}$/)
+    expect(dav2.calls.map((call) => call.method)).toEqual(['MKCOL', 'MKCOL', 'MKCOL', 'PUT', 'GET', 'DELETE'])
+    expect(dav2.calls.slice(0, 3).map((call) => new URL(call.url).pathname)).toEqual([
+      '/dav/base/',
+      '/dav/base/sub/',
+      '/dav/base/sub/bz-sync/',
+    ])
+    expect(new URL(dav2.calls[3]!.url).pathname).toMatch(/^\/dav\/base\/sub\/bz-sync\/\.bz-sync-write-probe-[0-9a-f]{12}$/)
     expect([...dav2.objects.keys()].some((key) => key.includes('.bz-sync-write-probe'))).toBe(false)
+  })
+
+  it('DAV 根不可写（坚果云：根下 PUT → 404 ObjectNotFound）也能通过：探针落在 bz-sync 目录里', async () => {
+    const dav = new MemoryDav()
+    dav.rejectRootPut = true
+    const store = makeStore(dav)
+    await store.testConnection()
+    const putCall = dav.calls.find((call) => call.method === 'PUT')
+    expect(putCall).toBeDefined()
+    expect(new URL(putCall!.url).pathname).toMatch(/^\/dav\/bz-sync\/\.bz-sync-write-probe-/)
+    expect(dav.dirs.has('bz-sync')).toBe(true)
+    expect([...dav.objects.keys()].some((key) => key.includes('.bz-sync-write-probe'))).toBe(false)
   })
 
   it('PUT 被拒（403）→ not-writable；读回内容不一致 → not-writable 且仍清理探针', async () => {

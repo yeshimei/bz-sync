@@ -53,6 +53,8 @@ export class MemoryDav {
   readonly calls: MemoryDavCall[] = []
   readonly faults: MemoryDavFault[] = []
   rejectPut = false
+  /** 模拟坚果云：DAV 根下不允许直接 PUT 文件（404 ObjectNotFound），只能写进目录里 */
+  rejectRootPut = false
   corruptProbeGet = false
   readonly baseMtime = DAV_BASE_MTIME
   private readonly basePath: string
@@ -164,6 +166,13 @@ export class MemoryDav {
     if (request.method === 'PUT') {
       if (key === '' || this.dirs.has(key)) return { status: 405, headers: {}, bytes: empty }
       if (this.rejectPut) return { status: 403, headers: {}, bytes: empty }
+      if (this.rejectRootPut && !key.includes('/')) {
+        return {
+          status: 404,
+          headers: { 'Content-Type': 'application/xml; charset=utf-8' },
+          bytes: utf8('<d:error xmlns:d="DAV:"><s:exception>ObjectNotFound</s:exception></d:error>'),
+        }
+      }
       if (!this.dirs.has(parentOf(key))) return { status: 409, headers: {}, bytes: empty }
       const existed = this.objects.has(key)
       const contentType = headerOf(request.headers, 'content-type') ?? 'application/octet-stream'
