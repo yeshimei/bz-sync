@@ -61,6 +61,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** 数组条目身份字段候选，与 json-doc 适配器保持一致（缺稳定 id 时退索引段）。 */
+const ARRAY_IDENTITY_FIELDS = ['id', 'key', 'filePath', 'uuid', 'name'] as const
+
+/** 路径拼展示键：方括号条目段前不加点，输出 `items[id:id:x].title`，与 json-doc joinDocPath 一致。 */
+function joinFieldPath(path: string[]): string {
+  return path
+    .map((seg, i) => (seg.startsWith('[') ? seg : i === 0 ? seg : `.${seg}`))
+    .join('')
+}
+
+/** 数组条目在路径里的编码段：身份键 `[id:<field>:<value>]`，缺身份字段退索引 `[<index>]`。 */
+function arrayIdentitySegment(item: unknown, index: number): string {
+  if (isPlainObject(item)) {
+    for (const field of ARRAY_IDENTITY_FIELDS) {
+      const v = item[field]
+      if (typeof v === 'string' && v) return `[id:${field}:${v}]`
+      if (typeof v === 'number' && Number.isFinite(v)) return `[id:${field}:${v}]`
+    }
+  }
+  return `[${index}]`
+}
+
 function valuesOf(record: JsonRecord | undefined, field: string): unknown {
   return record ? record[field] : undefined
 }
@@ -77,33 +99,98 @@ function tsOf(record: JsonRecord | undefined, field: string | undefined): number
   return 0
 }
 
-/** 按路径取值；路径任一段落空返回 undefined。 */
+/** 数组条目身份段匹配：`[id:<field>:<value>]` 对齐身份字段对象。 */
+function matchArrayItem(item: unknown, segment: string): boolean {
+  if (!isPlainObject(item)) return false
+  const key = segment.startsWith('[') && segment.endsWith(']') ? segment.slice(1, -1) : segment
+  if (!key.startsWith('id:')) return false
+  const rest = key.slice(3)
+  const colon = rest.indexOf(':')
+  if (colon < 0) return false
+  const field = rest.slice(0, colon)
+  const expected = rest.slice(colon + 1)
+  return String(item[field]) === expected
+}
+
+/** 按路径取值；路径任一段落空返回 undefined；支持 `[id:...]` 数组条目段。 */
 export function getAtPath(obj: unknown, path: string[]): unknown {
-  let cur = obj
-  for (const key of path) {
-    if (!isPlainObject(cur)) return undefined
-    cur = cur[key]
+  let cur: unknown = obj
+  for (const seg of path) {
+    if (seg.startsWith('[')) {
+      if (!Array.isArray(cur)) return undefined
+      cur = cur.find((item) => matchArrayItem(item, seg))
+    } else {
+      if (!isPlainObject(cur)) return undefined
+      cur = cur[seg]
+    }
   }
   return cur
 }
 
-/** 按路径写值；父链缺失时补对象；value 为 undefined 时删除该键。 */
+/** 按路径写值；父链缺失时补对象；value 为 undefined 时删除该键；支持 `[id:...]` 数组条目段。 */
 export function setAtPath(root: Record<string, unknown>, path: string[], value: unknown): void {
-  let cur = root
+  let cur: unknown = root
   for (let i = 0; i < path.length - 1; i += 1) {
-    const key = path[i]!
-    const next = isPlainObject(cur[key]) ? (cur[key] as Record<string, unknown>) : {}
-    cur[key] = next
-    cur = next
+    const seg = path[i]!
+    if (seg.startsWith('[')) {
+      if (!Array.isArray(cur)) return
+      const next = cur.find((item) => matchArrayItem(item, seg))
+      if (!isPlainObject(next)) return
+      cur = next
+    } else {
+      if (!isPlainObject(cur)) return
+      const existing = cur[seg]
+      const next = isPlainObject(existing) ? existing : Array.isArray(existing) ? existing : {}
+      cur[seg] = next
+      cur = next
+    }
   }
   const last = path[path.length - 1]!
+  if (last.startsWith('[')) {
+    if (!Array.isArray(cur)) return
+    const index = cur.findIndex((item) => matchArrayItem(item, last))
+    if (index < 0) return
+    if (value === undefined) cur.splice(index, 1)
+    else cur[index] = value
+    return
+  }
+  if (!isPlainObject(cur)) return
   if (value === undefined) delete cur[last]
   else cur[last] = value
 }
 
-/** 点分路径拆段；兼容旧的顶层键（不含点）。 */
+/** 点分路径拆段；兼容旧的顶层键（不含点），`[id:...]` 方括号段整体作为一段。 */
 export function splitFieldPath(field: string): string[] {
-  return field.split('.').filter((part) => part.length > 0)
+  const out: string[] = []
+  let i = 0
+  let buf = ''
+  const flush = (): void => {
+    if (buf) {
+      out.push(buf)
+      buf = ''
+    }
+  }
+  while (i < field.length) {
+    const ch = field[i]
+    if (ch === '[') {
+      flush()
+      const end = field.indexOf(']', i)
+      if (end < 0) {
+        out.push(field.slice(i))
+        break
+      }
+      out.push(field.slice(i, end + 1))
+      i = end + 1
+    } else if (ch === '.') {
+      flush()
+      i += 1
+    } else {
+      buf += ch
+      i += 1
+    }
+  }
+  flush()
+  return out
 }
 
 /**
@@ -149,7 +236,53 @@ function mergeFieldAt(base: unknown, local: unknown, remote: unknown, path: stri
     }
     return { value: out, conflictPaths }
   }
+  if (Array.isArray(local) && Array.isArray(remote)) {
+    return mergeFieldArray(base, local, remote, path)
+  }
   return { value: local, conflictPaths: [[...path]] }
+}
+
+/** 数组按身份键对齐递归合并；条目内冲突继续下钻到叶子子路径，不把整组条目冒泡。 */
+function mergeFieldArray(base: unknown, local: unknown, remote: unknown, path: string[]): FieldOutcome {
+  const bArr: unknown[] = Array.isArray(base) ? base : []
+  const lArr: unknown[] = Array.isArray(local) ? local : []
+  const rArr: unknown[] = Array.isArray(remote) ? remote : []
+  const toMap = (arr: unknown[]): Map<string, unknown> => {
+    const map = new Map<string, unknown>()
+    arr.forEach((item, i) => map.set(arrayIdentitySegment(item, i), item))
+    return map
+  }
+  const bMap = toMap(bArr)
+  const lMap = toMap(lArr)
+  const rMap = toMap(rArr)
+  const order: string[] = []
+  for (const map of [bMap, lMap, rMap]) {
+    for (const key of map.keys()) if (!order.includes(key)) order.push(key)
+  }
+  const out: unknown[] = []
+  const conflictPaths: string[][] = []
+  for (const key of order) {
+    const bv = bMap.get(key)
+    const lv = lMap.get(key)
+    const rv = rMap.get(key)
+    const seg = key
+    if (deepEqual(lv, rv)) {
+      out.push(lv)
+      continue
+    }
+    if (deepEqual(lv, bv)) {
+      out.push(rv)
+      continue
+    }
+    if (deepEqual(rv, bv)) {
+      out.push(lv)
+      continue
+    }
+    const res = mergeFieldAt(bv, lv, rv, [...path, seg])
+    conflictPaths.push(...res.conflictPaths)
+    if (res.value !== undefined) out.push(res.value)
+  }
+  return { value: out, conflictPaths }
 }
 
 /** 逐字段列出差异（界面展开「逐字段」时用）；叶子路径点分。 */
@@ -168,7 +301,21 @@ export function fieldDiff(
       for (const key of keys) walk(bObj[key], l[key], r[key], [...path, key])
       return
     }
-    out.push({ field: path.join('.'), base: b, local: l, remote: r, conflict: true })
+    if (Array.isArray(l) && Array.isArray(r)) {
+      const bArr: unknown[] = Array.isArray(b) ? b : []
+      const toMap = (arr: unknown[]): Map<string, unknown> => {
+        const map = new Map<string, unknown>()
+        arr.forEach((item, i) => map.set(arrayIdentitySegment(item, i), item))
+        return map
+      }
+      const bMap = toMap(bArr)
+      const lMap = toMap(l)
+      const rMap = toMap(r)
+      const keys = new Set([...bMap.keys(), ...lMap.keys(), ...rMap.keys()])
+      for (const key of keys) walk(bMap.get(key), lMap.get(key), rMap.get(key), [...path, key])
+      return
+    }
+    out.push({ field: joinFieldPath(path), base: b, local: l, remote: r, conflict: true })
   }
   walk(base, local, remote, [])
   return out
@@ -231,7 +378,7 @@ export function mergeRecord(
         }
         for (const cp of res.conflictPaths) {
           losers.push({
-            field: cp.join('.'),
+            field: joinFieldPath(cp),
             winner,
             base: getAtPath(b, cp.slice(1)) ?? null,
             local: getAtPath(l, cp.slice(1)),
@@ -241,9 +388,9 @@ export function mergeRecord(
         }
       } else {
         for (const cp of res.conflictPaths) {
-          conflicts.push(cp.join('.'))
+          conflicts.push(joinFieldPath(cp))
           losers.push({
-            field: cp.join('.'),
+            field: joinFieldPath(cp),
             winner: 'local',
             base: getAtPath(b, cp.slice(1)) ?? null,
             local: getAtPath(l, cp.slice(1)),

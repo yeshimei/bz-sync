@@ -52,6 +52,7 @@ import type { JsonRecord } from './types'
 import { utf8Decode, utf8Encode } from './bytes'
 import type { DataRecordSet } from './adapters/bz-bill'
 import { BillAdapter, type DataAdapter } from './adapters/bz-bill'
+import { parseDocPath } from './adapters/json-doc'
 import { ReaderAdapter } from './adapters/bz-reader'
 import { createBzAdapter, createHomeAdapter, createReviewAdapter, resolveSafeVaultDir } from './adapters/plugins'
 import { collectionPluginId, DEFAULT_MAX_FILE_MB, isPluginDataSyncEnabled, MAX_FILE_LIMIT_MB } from './settings'
@@ -102,6 +103,19 @@ export class ConflictDriftError extends Error {
     this.name = 'ConflictDriftError'
     this.conflictId = conflictId
   }
+}
+
+/** LWW 落败信封（§19）：restore 链路识别后走记录级字段恢复，不落 `#` 文件。 */
+interface LoserEnvelope {
+  collection: string
+  recordId: string
+  field: string
+  winner: 'local' | 'remote'
+  base: unknown
+  local: unknown
+  remote: unknown
+  reason: string
+  at: number
 }
 
 /** 已解决冲突在存储里保留的宽限期；超过后自动清理（台账已留存审计引用） */
@@ -291,13 +305,13 @@ export class SyncEngine {
     await this.versions.load()
     await this.scanAll({ recover: true })
     await this.gcBlobs()
-    this.pruneResolvedConflicts()
+    await this.pruneResolvedConflicts()
     await this.pruneTombstonesBatched()
     this.startInterval()
   }
 
   /** 自动清理超宽限期的已解决冲突；open 与新产生冲突一律不动。返回本次清理条数。 */
-  pruneResolvedConflicts(maxAgeMs: number = RESOLVED_CONFLICT_GRACE_MS): number {
+  async pruneResolvedConflicts(maxAgeMs: number = RESOLVED_CONFLICT_GRACE_MS): Promise<number> {
     return this.conflicts.pruneResolved(maxAgeMs, this.clock.now())
   }
 
@@ -2871,9 +2885,10 @@ export class SyncEngine {
     const now = this.clock.now()
     const last = this.storageGcLastAt.get(cfg.id) ?? 0
     if (now - last < SyncEngine.STORAGE_GC_INTERVAL_MS) return
-    this.storageGcLastAt.set(cfg.id, now)
     try {
       const result = await space.gcOrphanBlobs()
+      // 节流时间戳只在 GC 成功后记录；失败不占节流窗口，下轮可重试。
+      this.storageGcLastAt.set(cfg.id, now)
       await this.ledger.append({
         at: now,
         peerId: cfg.id,
@@ -3276,7 +3291,7 @@ export class SyncEngine {
     }
     this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path, resolved: true })
     await this.conflicts.markResolved(id, choice)
-    this.pruneResolvedConflicts()
+    await this.pruneResolvedConflicts()
     await this.deps.saveState()
     await this.ledger.append({
       at: Date.now(),
@@ -3346,7 +3361,7 @@ export class SyncEngine {
         resolved: true,
       })
       await this.conflicts.markResolved(id, keep)
-      this.pruneResolvedConflicts()
+      await this.pruneResolvedConflicts()
       await this.deps.saveState()
       if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
         try {
@@ -3377,7 +3392,7 @@ export class SyncEngine {
       resolved: true,
     })
     await this.conflicts.markResolved(id, 'custom')
-    this.pruneResolvedConflicts()
+    await this.pruneResolvedConflicts()
     await this.deps.saveState()
     if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
       try {
@@ -3412,8 +3427,24 @@ export class SyncEngine {
             await this.resolveRecordConflict(item.id, choices, side)
           }
           done += 1
-        } catch {
-          /* 单条失败（含漂移拒绝）继续下一条 */
+        } catch (error) {
+          // 单条失败（含漂移拒绝）继续下一条；台账记稳定错误码，不写敏感内容。
+          const code =
+            error instanceof ConflictDriftError
+              ? error.code
+              : error instanceof Error && error.name
+                ? error.name
+                : 'unknown'
+          this.deps.log?.(`resolve conflict ${item.id} failed: ${code}`)
+          await this.ledger.append({
+            at: this.clock.now(),
+            peerId: item.peerId,
+            peerName: item.peerName,
+            action: 'resolve',
+            path: item.path,
+            result: 'fail',
+            detail: `resolve-fail:${code}`,
+          })
         }
       }
     } finally {
@@ -3779,15 +3810,171 @@ export class SyncEngine {
     return previewVersionContent(bytes)
   }
 
+  /** 解析落败信封 blob；非信封（普通文件版本）返回 null，走原文件恢复链路。 */
+  private parseLoserEnvelope(bytes: Uint8Array): LoserEnvelope | null {
+    try {
+      const parsed = JSON.parse(utf8Decode(bytes)) as Record<string, unknown>
+      if (!parsed || parsed.kind !== 'lww-loser') return null
+      if (typeof parsed.collection !== 'string' || !parsed.collection) return null
+      if (typeof parsed.recordId !== 'string' || !parsed.recordId) return null
+      if (typeof parsed.winner !== 'string' || (parsed.winner !== 'local' && parsed.winner !== 'remote')) return null
+      return parsed as unknown as LoserEnvelope
+    } catch {
+      return null
+    }
+  }
+
+  /** 数组条目身份段匹配：`[id:<field>:<value>]` 与对象身份字段对齐；索引段不参与回写定位。 */
+  private loserIdentityMatches(item: unknown, segment: string): boolean {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return false
+    const record = item as Record<string, unknown>
+    const key = segment.startsWith('[') && segment.endsWith(']') ? segment.slice(1, -1) : segment
+    if (!key.startsWith('id:')) return false
+    const rest = key.slice(3)
+    const colon = rest.indexOf(':')
+    if (colon < 0) return false
+    const field = rest.slice(0, colon)
+    const expected = rest.slice(colon + 1)
+    return String(record[field]) === expected
+  }
+
+  /** 按文档子路径（点分 + `[id:...]` 条目段）把落败值写回记录；路径落空不改动。 */
+  private setLoserField(root: JsonRecord, field: string, value: unknown): void {
+    const segments = parseDocPath(field)
+    if (segments.length === 0) return
+    let cur: unknown = root
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const seg = segments[i]!
+      if (seg.startsWith('[')) {
+        if (!Array.isArray(cur)) return
+        const next = cur.find((item) => this.loserIdentityMatches(item, seg))
+        if (typeof next !== 'object' || next === null || Array.isArray(next)) return
+        cur = next
+      } else {
+        if (typeof cur !== 'object' || cur === null || Array.isArray(cur)) return
+        cur = (cur as Record<string, unknown>)[seg]
+      }
+    }
+    const last = segments[segments.length - 1]!
+    if (last.startsWith('[')) {
+      if (!Array.isArray(cur)) return
+      const index = cur.findIndex((item) => this.loserIdentityMatches(item, last))
+      if (index < 0) return
+      if (value === undefined) cur.splice(index, 1)
+      else cur[index] = value
+      return
+    }
+    if (typeof cur !== 'object' || cur === null || Array.isArray(cur)) return
+    if (value === undefined) delete (cur as Record<string, unknown>)[last]
+    else (cur as Record<string, unknown>)[last] = value
+  }
+
+  /**
+   * §19 落败值记录级恢复：找到集合与原记录，把落败侧字段写回原数据文件，
+   * 绝不创建 `<path>#<recordId>` 文件、绝不把 `#` 路径排入文件推送；
+   * 集合/记录不可用时抛 `lww-loser-unrecoverable`，不写任何文件。
+   */
+  private async restoreLoserEnvelope(
+    envelope: LoserEnvelope,
+    batchId: string,
+    undoGroupId: string,
+  ): Promise<string> {
+    let set = this.dataSets.get(envelope.collection)
+    if (!set) set = await this.discoverDataSet(envelope.collection)
+    if (!set) throw new Error('lww-loser-unrecoverable')
+    const current = set.records.get(envelope.recordId)
+    if (!current || typeof current !== 'object') throw new Error('lww-loser-unrecoverable')
+
+    // 落败值 = 未被保留的另一侧；winner=local 保留本机，恢复 remote，反之亦然。
+    const restoreValue = envelope.winner === 'local' ? envelope.remote : envelope.local
+    if (restoreValue === undefined) throw new Error('lww-loser-unrecoverable')
+
+    // 恢复前快照当前数据文件（before），标识用真实数据文件路径，不写 `#` 版本项。
+    const currentBytes = await this.readIfExists(set.path)
+    if (currentBytes && currentBytes.length > 0) {
+      await this.snapshotFile(set.path, currentBytes, 'snapshot', { batchId, role: 'before' })
+    }
+
+    const restored = JSON.parse(JSON.stringify(current)) as JsonRecord
+    if (envelope.field) {
+      this.setLoserField(restored, envelope.field, restoreValue)
+    } else {
+      const fallback = JSON.parse(JSON.stringify(restoreValue)) as JsonRecord
+      Object.assign(restored, fallback)
+    }
+
+    set.records.set(envelope.recordId, restored)
+    if (!set.order.includes(envelope.recordId)) set.order.push(envelope.recordId)
+
+    const adapter = this.adapters.find((item) => set!.key.startsWith(`${item.id}:`))
+    if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
+
+    const restoredBytes = await this.readIfExists(set.path)
+    const restoredHash = hashRecord(restored)
+    setLocalRecord(this.deps.state, envelope.collection, envelope.recordId, restoredHash)
+    await this.blobs.putText(restoredHash, canonical(restored))
+
+    // after 快照同样落在真实数据文件路径；不记 `#` 路径版本项。
+    const now = this.clock.now()
+    if (restoredBytes && restoredBytes.length > 0) {
+      await this.snapshotFile(set.path, restoredBytes, 'snapshot', { batchId, role: 'after' })
+    }
+
+    // 记录级推送给各 peer：复用 record pendingPush，不走文件级 queuePushForAllPeers。
+    for (const peer of this.deps.settings().peers) {
+      const exists = this.deps.state.pendingPush.some(
+        (pending) =>
+          pending.peerId === peer.id &&
+          pending.kind === 'record' &&
+          pending.collection === envelope.collection &&
+          pending.id === envelope.recordId,
+      )
+      if (!exists) {
+        this.deps.state.pendingPush.push({
+          peerId: peer.id,
+          kind: 'record',
+          path: set.path,
+          collection: envelope.collection,
+          id: envelope.recordId,
+          resolved: true,
+        })
+      }
+    }
+
+    await this.undo.push({
+      path: set.path,
+      label: 'restore-lww-loser',
+      before: currentBytes ?? new Uint8Array(),
+      after: restoredBytes ?? undefined,
+      beforeExisted: currentBytes !== undefined,
+      groupId: undoGroupId,
+      at: now,
+    })
+    await this.ledger.append({
+      at: now,
+      peerId: this.deps.state.deviceId,
+      peerName: this.deps.settings().deviceName,
+      action: 'resolve',
+      path: `${envelope.collection}#${envelope.recordId}`,
+      result: 'ok',
+      detail: `lww-loser-restore ${envelope.field || 'record'} winner=${envelope.winner}`,
+    })
+    return set.path
+  }
+
   /** 恢复单项（不保存/不广播）：读当前内容区分不存在与读失败，先留 before 快照，写入结果标 after，并记录 Undo。 */
   private async restoreOne(path: string, hash: string, batchId: string, undoGroupId: string): Promise<string> {
+    const bytes = await this.blobs.get(hash)
+    if (!bytes) throw new Error('version-missing')
+    // LWW 落败信封：走记录级字段恢复，不落 `#` 文件、不扩散 `#` 路径。
+    const loser = this.parseLoserEnvelope(bytes)
+    if (loser) return this.restoreLoserEnvelope(loser, batchId, undoGroupId)
+
     const clean = normalizeVaultPath(path)
     if (!clean) throw new Error('bad-path')
     if (shouldIgnore(clean, this.ignoreOptions())) {
       throw new Error('path-not-syncable')
     }
-    const bytes = await this.blobs.get(hash)
-    if (!bytes) throw new Error('version-missing')
     // L1：readIfExists 区分不存在与读失败；读失败在写目标/建 Undo 之前抛出
     const current = await this.readIfExists(clean)
     const currentExisted = current !== undefined
