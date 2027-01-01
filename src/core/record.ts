@@ -35,10 +35,26 @@ export interface FieldDiff {
   conflict: boolean
 }
 
+/** 时间戳决胜 / 冲突落败的一侧（§19，可选；供 engine 落恢复中心 / 冲突记录） */
+export interface RecordLoser {
+  field: string
+  winner: 'local' | 'remote'
+  base: unknown
+  local: unknown
+  remote: unknown
+  reason: 'timestamp' | 'conflict'
+}
+
 export interface RecordMerge {
   record: JsonRecord
   /** 无法自动决定的字段（需要用户选） */
   conflicts: string[]
+  /** 落败一侧的值（§19，可选；旧调用方可忽略） */
+  losers?: RecordLoser[]
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
 function valuesOf(record: JsonRecord | undefined, field: string): unknown {
@@ -84,17 +100,43 @@ export function fieldDiff(
  * 三方记录合并。
  * - 一边没动 → 用另一边；
  * - 两边动了不同字段 → 各自取；
- * - 同一字段都动了 → 有时间戳按时间新者胜，否则进冲突（默认保留本地）。
+ * - 同改一个对象 → 先递归深合并，只有叶子字段真冲突才上报（§28）；
+ * - 同一叶子字段都动了 → 有时间戳按时间新者胜（落败值进 losers），否则进冲突（默认保留本地）。
  */
+function mergeField(
+  base: unknown,
+  local: unknown,
+  remote: unknown,
+  field: string,
+): { value: unknown; conflict: boolean } {
+  if (deepEqual(local, remote)) return { value: local, conflict: false }
+  if (deepEqual(local, base)) return { value: remote, conflict: false }
+  if (deepEqual(remote, base)) return { value: local, conflict: false }
+  // §28：两边同时新增 / 同改一个对象 → 先递归深合并，无冲突字段自动并进来
+  if (isPlainObject(local) && isPlainObject(remote)) {
+    const b = isPlainObject(base) ? base : {}
+    const out: Record<string, unknown> = {}
+    let conflict = false
+    const keys = new Set([...Object.keys(b), ...Object.keys(local), ...Object.keys(remote)])
+    for (const key of keys) {
+      const res = mergeField(b[key], local[key], remote[key], `${field}.${key}`)
+      if (res.conflict) conflict = true
+      if (res.value !== undefined) out[key] = res.value
+    }
+    return { value: out, conflict }
+  }
+  return { value: local, conflict: true }
+}
+
 export function mergeRecord(
   base: JsonRecord | undefined,
   local: JsonRecord,
   remote: JsonRecord,
   timestampField?: string,
 ): RecordMerge {
-  if (deepEqual(local, remote)) return { record: local, conflicts: [] }
-  if (deepEqual(local, base)) return { record: remote, conflicts: [] }
-  if (deepEqual(remote, base)) return { record: local, conflicts: [] }
+  if (deepEqual(local, remote)) return { record: local, conflicts: [], losers: [] }
+  if (deepEqual(local, base)) return { record: remote, conflicts: [], losers: [] }
+  if (deepEqual(remote, base)) return { record: local, conflicts: [], losers: [] }
 
   const fields = new Set<string>([
     ...Object.keys(base ?? {}),
@@ -103,6 +145,7 @@ export function mergeRecord(
   ])
   const merged: JsonRecord = {}
   const conflicts: string[] = []
+  const losers: RecordLoser[] = []
   const localTs = tsOf(local, timestampField)
   const remoteTs = tsOf(remote, timestampField)
 
@@ -110,18 +153,22 @@ export function mergeRecord(
     const b = valuesOf(base, field)
     const l = valuesOf(local, field)
     const r = valuesOf(remote, field)
-    let pick: unknown
-    if (deepEqual(l, r)) pick = l
-    else if (deepEqual(l, b)) pick = r
-    else if (deepEqual(r, b)) pick = l
-    else if (localTs !== remoteTs) pick = localTs > remoteTs ? l : r
-    else {
-      conflicts.push(field)
-      pick = l
+    const res = mergeField(b, l, r, field)
+    let pick: unknown = res.value
+    if (res.conflict) {
+      if (localTs !== remoteTs) {
+        const winner: 'local' | 'remote' = localTs > remoteTs ? 'local' : 'remote'
+        pick = winner === 'local' ? l : r
+        losers.push({ field, winner, base: b ?? null, local: l, remote: r, reason: 'timestamp' })
+      } else {
+        conflicts.push(field)
+        losers.push({ field, winner: 'local', base: b ?? null, local: l, remote: r, reason: 'conflict' })
+        pick = res.value
+      }
     }
     if (pick !== undefined) merged[field] = pick
   }
-  return { record: merged, conflicts: conflicts.sort() }
+  return { record: merged, conflicts: conflicts.sort(), losers: losers.length ? losers : undefined }
 }
 
 /** 按用户选定的字段取舍，产出最终记录 */
