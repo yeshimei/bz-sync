@@ -142,13 +142,14 @@ describe('v2-widgets all interactive builders', () => {
 })
 
 describe('mountSettingsPage live settings and fold groups', () => {
-  it('renders 10 fold groups with real summaries and saves switch changes through host.saveSettings', async () => {
+  it('renders 9 fold groups with real summaries and saves switch changes through host.saveSettings', async () => {
     const host = makeFakeHost()
     const root = document.createElement('div')
     let reported: string[] = []
     const handle = mountSettingsPage(ctxFor(host), root, { onOpenGroupsChange: (ids) => { reported = ids } })
     const groups = root.querySelectorAll('[data-group]')
-    expect(groups.length).toBe(10)
+    expect(groups.length).toBe(9)
+    expect(root.querySelector('[data-group="keyGrp"]')).toBeNull()
     expect(root.querySelectorAll('[data-group].is-open').length).toBe(0)
     expect(root.querySelector('.bz-sync-aboutbar')).not.toBeNull()
     // no tutorials dead link
@@ -236,7 +237,7 @@ describe('BzSyncShellView topbar and route mapping', () => {
     expect(view.getState().page).toBe('devices')
 
     view.openTarget('settings')
-    expect(view.contentEl.querySelectorAll('[data-group]').length).toBe(10)
+    expect(view.contentEl.querySelectorAll('[data-group]').length).toBe(9)
     view.openSettingsGroup('localGrp')
     expect(view.contentEl.querySelector('[data-group="localGrp"]')?.classList.contains('is-open')).toBe(true)
 

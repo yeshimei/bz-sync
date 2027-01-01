@@ -8,6 +8,7 @@ import { QrScanModal } from '../src/ui/modals/qr-scan'
 import { PairQrModal } from '../src/ui/pair-qr'
 import { AddDeviceModal } from '../src/ui/modals/add-device'
 import { buildPairingLink } from '../src/core/pairing'
+import { formatPairLanCode } from '../src/core/pair-crypto'
 import { helloPeer, pairWithPeer } from '../src/platform/client'
 import { pairWithPeerWs } from '../src/platform/ws-client'
 
@@ -353,47 +354,54 @@ describe('PairQrModal mobile client view', () => {
   })
 })
 
-describe('AddDeviceModal mobile code tab & bare IP probing', () => {
-  it('mobile code tab without server shows scan QR button that opens QrScanModal', async () => {
-    const host = makeHost({ server: null })
-    const ctx = {
-      host,
-      app: host.app,
-      t: uiT,
-      wide: false,
-      openModal: vi.fn(),
-      go: vi.fn(),
-    } as unknown as PageCtx
-    const m = new AddDeviceModal(ctx, { initialTab: 'code' })
-    const { el, close } = mountBzs(m)
-    const openSpy = vi.spyOn(QrScanModal.prototype, 'open').mockImplementation(() => undefined)
-    await flush()
+describe('AddDeviceModal 3-step wizard', () => {
+  function makeCtx(host: SyncHost): PageCtx {
+    return { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
+  }
 
-    try {
-      expect(el.textContent).toContain(uiT('pair.qrClientHint' as never))
-      findButton(el, uiT('pair.qrTitle' as never)).click()
-      await flush()
-      expect(openSpy).toHaveBeenCalledTimes(1)
-    } finally {
-      openSpy.mockRestore()
-      close()
-    }
-  })
-
-  it('mobile nearby empty state shows LAN troubleshooting hint', async () => {
-    const host = makeHost({ server: null })
-    const ctx = { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
-    const m = new AddDeviceModal(ctx, { initialTab: 'nearby' })
+  it('step 1 renders five ways, local client bar and view-my-QR footer; methods switch and change back', async () => {
+    const showPairQr = vi.fn()
+    const host = makeHost({ server: null, showPairQr })
+    const m = new AddDeviceModal(makeCtx(host))
     const { el, close } = mountBzs(m)
     await flush()
-    expect(el.textContent).toContain(uiT('addDevice.nearbyHint' as never))
+
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
+    expect(el.textContent).toContain(uiT('addWizard.way.nearby' as never))
+    expect(el.textContent).toContain(uiT('addWizard.way.storage' as never))
+    expect(el.textContent).toContain(uiT('addWizard.localClient' as never))
+
+    findButton(el, uiT('addWizard.viewMyQr' as never)).click()
+    expect(showPairQr).toHaveBeenCalledTimes(1)
+
+    ;(Array.from(el.querySelectorAll<HTMLButtonElement>('.bz-sync-add-way'))[2]!).click()
+    await flush()
+    expect(el.textContent).toContain(uiT('addWizard.codeLead' as never))
+    expect(el.querySelector('.bz-sync-add-otp')).toBeTruthy()
+
+    findButton(el, uiT('addWizard.changeMethod' as never)).click()
+    await flush()
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
     close()
   })
 
-  it('mobile code tab shows local-network hint after a connection error', async () => {
+  it('step 1 with a local server shows the real pair code and address', async () => {
+    const host = makeHost({
+      server: { port: 8748 },
+      ensurePairCode: vi.fn(() => ({ code: '482916', expiresAt: NOW + 300000 })),
+      addressViews: () => [{ name: 'Wi-Fi', address: '192.168.1.12', kind: 'wifi', excluded: false, usable: true }],
+    })
+    const m = new AddDeviceModal(makeCtx(host))
+    const { el, close } = mountBzs(m)
+    await flush()
+    expect(el.textContent).toContain(formatPairLanCode('482916'))
+    expect(el.textContent).toContain('192.168.1.12:8748')
+    close()
+  })
+
+  it('mobile code step shows local-network hint after a connection error', async () => {
     const host = makeHost({ server: null })
-    const ctx = { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
-    const m = new AddDeviceModal(ctx, { initialTab: 'code' })
+    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'code' })
     const { el, close } = mountBzs(m)
     await flush()
     const inner = m as unknown as { address: string; pairCode: string; connectByAddress(): Promise<void> }
@@ -407,8 +415,7 @@ describe('AddDeviceModal mobile code tab & bare IP probing', () => {
 
   it('accepts bare IP without port by probing preferred/default ports and pairing over WS/HTTP fallback', async () => {
     const host = makeHost({ server: null })
-    const ctx = { host, app: host.app, t: uiT, wide: false, openModal: vi.fn(), go: vi.fn() } as unknown as PageCtx
-    const m = new AddDeviceModal(ctx, { initialTab: 'code' })
+    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'code' })
     mountBzs(m)
     await flush()
 
@@ -425,7 +432,7 @@ describe('AddDeviceModal mobile code tab & bare IP probing', () => {
     vi.mocked(pairWithPeerWs).mockRejectedValue(new (await import('../src/platform/client')).SyncHttpError('ws-unavailable'))
     vi.mocked(pairWithPeer).mockResolvedValue({ token: 'tok-http', peerId: 'pc-bare-1', deviceId: 'pc-bare-1', deviceName: '书房电脑', platform: 'desktop' })
 
-    const inner = m as unknown as { address: string; pairCode: string; connectByAddress(): Promise<void> }
+    const inner = m as unknown as { address: string; pairCode: string; connectByAddress(): Promise<void>; step: number }
     inner.address = '192.168.1.45'
     inner.pairCode = '482910'
     await inner.connectByAddress()
@@ -434,5 +441,48 @@ describe('AddDeviceModal mobile code tab & bare IP probing', () => {
     expect(helloPeer).toHaveBeenCalledWith(expect.objectContaining({ address: '192.168.1.45:8748' }))
     expect(pairWithPeer).toHaveBeenCalledWith(expect.objectContaining({ address: '192.168.1.45:8748', code: '482910' }))
     expect(host.addPeer).toHaveBeenCalledWith(expect.objectContaining({ id: 'pc-bare-1', address: '192.168.1.45:8748', transport: 'http' }))
+    expect(inner.step).toBe(3)
+  })
+
+  it('scan step starts the camera, pairs automatically and enters the done step', async () => {
+    vi.useFakeTimers()
+    const link = makeValidLink()
+    const stopTrack = vi.fn()
+    const stream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream
+    const getUserMedia = vi.fn(async () => stream)
+    class FakeDetector {
+      async detect(): Promise<Array<{ rawValue: string }>> {
+        return [{ rawValue: link }]
+      }
+    }
+    const pairFromLink = vi.fn(async () => ({ ok: true }))
+    const onPaired = vi.fn()
+    const host = makeHost({ server: null, pairFromLink })
+    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'scan', getUserMedia, barcodeDetector: FakeDetector, onPaired })
+    const { el } = mountBzs(m)
+    const video = el.querySelector('video')!
+    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
+    await vi.advanceTimersByTimeAsync(10)
+    await vi.advanceTimersByTimeAsync(500)
+    vi.useRealTimers()
+    await flush(10)
+
+    expect(pairFromLink).toHaveBeenCalledWith(link)
+    expect(onPaired).toHaveBeenCalledTimes(1)
+    expect(el.querySelector('.bz-sync-add-done')).toBeTruthy()
+    expect(stopTrack).toHaveBeenCalled()
+  })
+
+  it('scan step exposes album picker and manual code button that switches to code step', async () => {
+    const host = makeHost({ server: null, getUserMedia: null, barcodeDetector: null })
+    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'scan' })
+    const { el, close } = mountBzs(m)
+    await flush()
+    expect(el.textContent).toContain(uiT('pair.qrCameraUnsupported' as never))
+    expect(el.querySelector('input[type="file"]')).toBeTruthy()
+    findButton(el, uiT('addWizard.manualCode' as never)).click()
+    await flush()
+    expect(el.textContent).toContain(uiT('addWizard.codeLead' as never))
+    close()
   })
 })

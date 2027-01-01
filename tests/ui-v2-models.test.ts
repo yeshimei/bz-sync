@@ -203,7 +203,7 @@ describe('ui-v2 plan compare and settings summaries', () => {
       hasUpdate: true,
     })
     expect(items.map((i) => i.id)).toEqual(GROUP_ORDER)
-    expect(items).toHaveLength(10)
+    expect(items).toHaveLength(9)
     for (const it of items) {
       expect(it.summary.length).toBeGreaterThan(0)
       expect(it.count).toBeGreaterThan(0)
@@ -213,7 +213,7 @@ describe('ui-v2 plan compare and settings summaries', () => {
     expect(items.find((i) => i.id === 'storageGrp')?.summary).toContain('2')
     expect(items.find((i) => i.id === 'hubGrp')?.summary.length).toBeGreaterThan(4)
     expect(items.find((i) => i.id === 'dataGrp')?.summary).toContain(String(s.backupKeep))
-    expect(items.some((i) => i.id === 'keyGrp')).toBe(true)
+    expect((items as Array<{ id: string }>).some((i) => i.id === 'keyGrp')).toBe(false)
 
     const mobile = buildSettingsSummaries(s, {
       storagesCount: 0,
@@ -225,6 +225,6 @@ describe('ui-v2 plan compare and settings summaries', () => {
       isMobile: true,
       hasUpdate: false,
     })
-    expect(mobile.some((i) => i.id === 'keyGrp')).toBe(false)
+    expect((mobile as Array<{ id: string }>).some((i) => i.id === 'keyGrp')).toBe(false)
   })
 })

@@ -200,14 +200,16 @@ describe('BzSyncShellView wide desktop shell & responsive switch', () => {
 })
 
 describe('mountSettingsPage wide left-nav + right-panel layout', () => {
-  it('renders 11 left nav items (overview + 10 groups) and switches right panel on click', () => {
+  it('renders 9 left nav items without overview/hotkeys and switches right panel on click', () => {
     const host = makeWideFakeHost()
     const root = document.createElement('div')
     const ctx = { host, app: {} as PageCtx['app'], t, openModal: vi.fn(), go: vi.fn(), goRecords: vi.fn(), openSettingsGroup: vi.fn(), wide: true } as unknown as PageCtx
     const handle = mountSettingsPage(ctx, root, { wide: true, selectedGroup: 'licGrp' })
     expect(root.querySelector('.bz-sync-aboutbar')).not.toBeNull()
     const navItems = root.querySelectorAll('.bz-sync-setnav-item')
-    expect(navItems.length).toBe(11)
+    expect(navItems.length).toBe(9)
+    expect(root.querySelector('.bz-sync-setnav-item[data-gid="overview"]')).toBeNull()
+    expect(root.querySelector('.bz-sync-setnav-item[data-gid="keyGrp"]')).toBeNull()
     expect(root.querySelector('.bz-sync-setnav-item.bz-sync-dsel')?.getAttribute('data-gid')).toBe('licGrp')
     // licGrp 1:1 reader rows inside right panel + open by default
     expect(root.querySelector('.bz-sync-rlic')).not.toBeNull()
@@ -221,12 +223,20 @@ describe('mountSettingsPage wide left-nav + right-panel layout', () => {
     expect(root.querySelector('.bz-sync-setnav-item.bz-sync-dsel')?.getAttribute('data-gid')).toBe('hubGrp')
     const hubGrowBtns = Array.from(root.querySelectorAll('.bz-sync-vbtn-grow')).map((b) => b.textContent)
     expect(hubGrowBtns.join(' ')).not.toContain('测试连接')
-    // switch to overview -> 10 overview cards, click one jumps into that group
-    ;(root.querySelector('.bz-sync-setnav-item[data-gid="overview"]') as HTMLElement).click()
-    expect(root.querySelectorAll('.bz-sync-setov-card').length).toBe(10)
-    ;(root.querySelector('.bz-sync-setov-card[data-gid="localGrp"]') as HTMLElement).click()
-    expect(root.querySelector('.bz-sync-setnav-item.bz-sync-dsel')?.getAttribute('data-gid')).toBe('localGrp')
+    expect(root.querySelectorAll('[data-group-panel] .bz-sync-vbtn:not(.bz-sync-vbtn-sm)').length).toBe(0)
+    // switch to storage -> add actions use the same small button sizing as row actions
+    ;(root.querySelector('.bz-sync-setnav-item[data-gid="storageGrp"]') as HTMLElement).click()
+    expect(root.querySelectorAll('[data-group-panel] .bz-sync-vbtn:not(.bz-sync-vbtn-sm)').length).toBe(0)
+    // switch to data -> backup action stays on a normal compact button row
+    ;(root.querySelector('.bz-sync-setnav-item[data-gid="dataGrp"]') as HTMLElement).click()
+    expect(root.querySelectorAll('[data-group-panel] .bz-sync-vbtn:not(.bz-sync-vbtn-sm)').length).toBe(0)
+    expect(root.querySelector('[data-group-panel] .bz-sync-vbtn-grow')).toBeNull()
+    // overview group was removed; stale selection safely falls back to licGrp
     handle.destroy()
+    const fallback = document.createElement('div')
+    const h2 = mountSettingsPage(ctx, fallback, { wide: true, selectedGroup: 'overview' })
+    expect(fallback.querySelector('.bz-sync-setnav-item.bz-sync-dsel')?.getAttribute('data-gid')).toBe('licGrp')
+    h2.destroy()
   })
 
   it('renders localGrp rows in two-panel desktop cards with live switches', () => {

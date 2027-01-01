@@ -17,7 +17,6 @@ export type SettingsGroupId =
   | 'conflictGrp'
   | 'uiGrp'
   | 'dataGrp'
-  | 'keyGrp'
   | 'advGrp'
 
 export const GROUP_ORDER: readonly SettingsGroupId[] = [
@@ -29,7 +28,6 @@ export const GROUP_ORDER: readonly SettingsGroupId[] = [
   'conflictGrp',
   'uiGrp',
   'dataGrp',
-  'keyGrp',
   'advGrp',
 ]
 
@@ -145,13 +143,6 @@ export function buildSettingsSummaries(
       count: 7,
     },
     {
-      id: 'keyGrp',
-      icon: 'zap',
-      title: t('gsum.keyTitle'),
-      summary: t('gsum.keySummary'),
-      count: 3,
-    },
-    {
       id: 'advGrp',
       icon: 'shield',
       title: t('gsum.advTitle'),
@@ -159,5 +150,5 @@ export function buildSettingsSummaries(
       count: 1,
     },
   ]
-  return meta.isMobile ? items.filter((item) => item.id !== 'keyGrp') : items
+  return items
 }

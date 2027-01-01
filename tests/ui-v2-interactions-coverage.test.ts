@@ -409,7 +409,7 @@ function mountPageFresh(factory: (root: HTMLElement) => { destroy(): void; refre
 }
 
 describe('Settings wide & compact exhaustive group interactions', () => {
-  const gids = ['overview', 'licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'keyGrp', 'advGrp']
+  const gids = ['licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'advGrp']
 
   it('drives every wide settings group panel buttons and controls for free and pro license states', async () => {
     for (const lic of [snapFree, snapPro, { ...snapPro, tier: 'patron' as const, patron: true }]) {
@@ -591,11 +591,12 @@ describe('Modal per-button fresh-instance sweep to hit remaining callbacks', () 
     await flush(2)
   }, 20000)
 
-  it('AddDeviceModal per-tab and per-button sweep for nearby/code/p2p/hub branches', async () => {
-    for (const tab of ['nearby', 'code', 'p2p', 'hub'] as const) {
-      await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost({ p2pState: vi.fn(() => ({ role: 'none', code: '', connected: false, peers: [] })) })), { initialTab: tab, onPaired: vi.fn() }), 16)
-      await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost({ p2pState: vi.fn(() => ({ role: 'host', code: 'ABCD12', connected: true, peers: ['p1'] })) })), { initialTab: tab }), 16)
+  it('AddDeviceModal per-method sweep for nearby/scan/code/hub/storage branches', async () => {
+    for (const method of ['nearby', 'scan', 'code', 'hub', 'storage'] as const) {
+      await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost()), { initialMethod: method, onPaired: vi.fn() }), 20)
+      await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost()), { initialMethod: method }), 20)
     }
+    await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost()), { onPaired: vi.fn() }), 20)
   }, 30000)
 
   it('HubModal per-button sweep for connected, disconnected and failing hub actions', async () => {

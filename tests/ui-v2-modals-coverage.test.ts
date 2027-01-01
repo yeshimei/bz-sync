@@ -10,6 +10,7 @@ import type { EntitlementSnapshot } from '../src/license/entitlement'
 import type { Announcement, ChangelogRelease } from '../src/data/changelog'
 import type { Patron } from '../src/data/patrons'
 import { StorageEditModal, StorageSpaceModal } from '../src/ui/modals/storage'
+import { buildHubInviteLink } from '../src/core/hub-protocol'
 import { AddDeviceModal } from '../src/ui/modals/add-device'
 import { HubModal } from '../src/ui/modals/hub'
 import { ConflictResolveModal } from '../src/ui/modals/conflict-resolve'
@@ -487,7 +488,7 @@ describe('StorageEditModal & StorageSpaceModal real interactions', () => {
 })
 
 describe('AddDeviceModal & HubModal full tab and action branches', () => {
-  it('AddDeviceModal nearby tab triggers discovery on open and refreshes list when peers arrive', async () => {
+  it('AddDeviceModal nearby step triggers discovery on open and refreshes list when peers arrive', async () => {
     const pc = { deviceId: 'pc-near', deviceName: '书房电脑', address: '192.168.1.45:8748', port: 8748, platform: 'desktop', lastSeenAt: Date.now() }
     let nearby: unknown[] = []
     const host = makeHost({
@@ -499,45 +500,131 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
     ;(host as unknown as { refreshDiscovered: () => Promise<void> }).refreshDiscovered = refreshMock
 
     const ctx = makeCtx(host)
-    const m = new AddDeviceModal(ctx, { initialTab: 'nearby' })
+    const m = new AddDeviceModal(ctx, { initialMethod: 'nearby' })
     const { el, close } = mountModal(m)
     await flush()
     expect(refreshMock.mock.calls.length).toBeGreaterThanOrEqual(1)
     expect(el.textContent).toContain('书房电脑')
+    expect(el.textContent).toContain(uiT('addWizard.sameWifi' as never))
 
     nearby = [{ ...pc, deviceId: 'pc-near-2', deviceName: '另一台电脑', address: '192.168.1.46:8748' }]
     ;(m as unknown as { refreshState(): void }).refreshState()
     expect(el.textContent).toContain('另一台电脑')
     close()
   })
-  it('AddDeviceModal switches all 4 tabs and renders pair QR / P2P / Hub invite', async () => {
+
+  it('AddDeviceModal step 1 lists five ways and every method step renders its own body and footer', async () => {
     vi.spyOn(LanPairModal.prototype, 'open').mockImplementation(() => undefined)
-    for (const initialTab of ['nearby', 'code', 'p2p', 'hub'] as const) {
+    const spaceCode = `BZS1.${Buffer.alloc(16, 7).toString('base64url')}.${Buffer.alloc(32, 8).toString('base64url')}`
+    const hubLink = buildHubInviteLink({
+      v: 1,
+      hubUrl: 'https://hub.example.com',
+      vaultId: Buffer.alloc(16, 7).toString('base64url'),
+      inviteId: 'invite-1',
+      inviteSecret: Buffer.alloc(32, 8).toString('base64url'),
+      vk: Buffer.alloc(32, 9).toString('base64url'),
+      expiresAt: NOW + 600000,
+    })
+    for (const initialMethod of ['nearby', 'scan', 'code', 'hub', 'storage'] as const) {
       const host = makeHost()
       const ctx = makeCtx(host)
       const onPaired = vi.fn()
-      const m = new AddDeviceModal(ctx, { initialTab, onPaired })
-      const { el } = mountModal(m)
+      const m = new AddDeviceModal(ctx, { initialMethod, onPaired, getUserMedia: null, barcodeDetector: null })
+      const { el, close } = mountModal(m)
       await flush()
-      for (const segBtn of Array.from(el.querySelectorAll('button'))) {
-        const txt = segBtn.textContent || ''
-        if (/附近|配对码|房间码|邀请|Hub|刷新/.test(txt) && !segBtn.disabled) {
-          segBtn.click()
-          await flush()
-        }
+      expect(el.querySelector('.bz-sync-add-stepper')).toBeTruthy()
+      for (const inp of Array.from(el.querySelectorAll('input, textarea'))) {
+        const target = inp as HTMLInputElement | HTMLTextAreaElement
+        if (target.type === 'file') continue
+        target.value = target.tagName === 'TEXTAREA'
+          ? spaceCode
+          : target.placeholder.includes('obsidian://')
+            ? hubLink
+            : target.classList.contains('bz-sync-add-otp')
+              ? '482910'
+              : '192.168.1.30:8748'
+        target.dispatchEvent(new Event('input', { bubbles: true }))
       }
-      for (const inp of Array.from(el.querySelectorAll('input'))) {
-        inp.value = inp.placeholder.includes('房间') ? 'ROOM88' : inp.value || '192.168.1.30:8748'
-        inp.dispatchEvent(new Event('input', { bubbles: true }))
+      await flush()
+      if (initialMethod === 'hub') {
+        expect(el.textContent).toContain(uiT('addWizard.hubRecognized' as never))
+        expect(el.textContent).toContain('hub.example.com')
+        await (m as unknown as { joinHub(): Promise<void> }).joinHub()
+        await flush()
+        expect(el.textContent).toContain(uiT('addWizard.doneHubTitle' as never))
+        expect(host.joinHubInvite).toHaveBeenCalledWith(hubLink)
+        expect(onPaired).toHaveBeenCalled()
       }
-      for (const b of Array.from(el.querySelectorAll('button'))) {
-        if (/配对|加入|连接|测试/.test(b.textContent || '') && !b.disabled) {
-          b.click()
-          await flush()
-        }
+      if (initialMethod === 'storage') {
+        expect((m as unknown as { storageInput: string }).storageInput).toBe(spaceCode)
+        await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+        await flush()
+        expect(el.textContent).toContain(uiT('addWizard.storagePreviewTitle' as never))
+        await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+        await flush()
+        expect(el.textContent).toContain(uiT('addWizard.doneStorageTitle' as never))
+        expect(onPaired).toHaveBeenCalled()
+      }
+      if (initialMethod === 'scan') {
+        expect(el.textContent).toContain(uiT('pair.qrCameraUnsupported' as never))
+        expect(el.querySelectorAll('.bz-sync-add-found, .bz-sync-add-scan, .bz-sync-add-otp, .bz-sync-add-card').length).toBeGreaterThan(0)
       }
       expect(el.textContent?.length).toBeGreaterThan(10)
+      close()
     }
+    // step 1：五种方式卡齐全，点卡片可进入第二步
+    const host = makeHost()
+    const m = new AddDeviceModal(makeCtx(host), { getUserMedia: null, barcodeDetector: null })
+    const { el } = mountModal(m)
+    await flush()
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
+    const storageWay = Array.from(el.querySelectorAll<HTMLButtonElement>('.bz-sync-add-way')).find((b) =>
+      (b.textContent || '').includes(uiT('addWizard.way.storage' as never)),
+    )
+    storageWay!.click()
+    await flush()
+    expect(el.textContent).toContain(uiT('addWizard.storageLead' as never))
+  })
+
+  it('AddDeviceModal storage method without configured storage points to storage settings', async () => {
+    const host = makeHost()
+    host.settings.storages = []
+    const ctx = makeCtx(host)
+    const m = new AddDeviceModal(ctx, { initialMethod: 'storage' })
+    const { el, clickBtn, close } = mountModal(m)
+    await flush()
+    expect(el.textContent).toContain(uiT('addWizard.storageNone' as never))
+    await clickBtn(uiT('addWizard.storageGoSettings' as never))
+    expect(ctx.openSettingsGroup).toHaveBeenCalledWith('storageGrp')
+    close()
+  })
+
+  it('AddDeviceModal done step syncs the new hub/storage and closes', async () => {
+    const hubLink = buildHubInviteLink({
+      v: 1,
+      hubUrl: 'https://hub.example.com',
+      vaultId: Buffer.alloc(16, 7).toString('base64url'),
+      inviteId: 'invite-1',
+      inviteSecret: Buffer.alloc(32, 8).toString('base64url'),
+      vk: Buffer.alloc(32, 9).toString('base64url'),
+      expiresAt: NOW + 600000,
+    })
+    const host = makeHost()
+    const ctx = makeCtx(host)
+    const m = new AddDeviceModal(ctx, { initialMethod: 'hub' })
+    const { el, close } = mountModal(m)
+    await flush()
+    ;(m as unknown as { hubInviteText: string }).hubInviteText = hubLink
+    await (m as unknown as { joinHub(): Promise<void> }).joinHub()
+    await flush()
+    const syncBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent || '').includes(uiT('addWizard.syncNow' as never)),
+    )
+    expect(syncBtn).toBeTruthy()
+    syncBtn!.click()
+    await flush(8)
+    expect(host.syncHubNow).toHaveBeenCalled()
+    close()
   })
 
   it('HubModal runs test/save/invite/sync and disconnect with real confirm modal', async () => {

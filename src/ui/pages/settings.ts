@@ -384,8 +384,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const firstStorageId = storages[0]?.id ?? ''
     storageRows.push(
       vBtnRow([
-        vBtn(t('ui2.addWebdav'), { kind: 'pri', icon: 'plus', onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
-        vBtn(t('ui2.addS3'), { kind: 'default', icon: 'hard-drive', onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
+        vBtn(t('ui2.addWebdav'), { kind: 'pri', sm: true, icon: 'plus', onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
+        vBtn(t('ui2.addS3'), { kind: 'default', sm: true, icon: 'hard-drive', onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
       ]),
     )
     if (storagesTestMsg) {
@@ -426,6 +426,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const hubBtns = h('div', { cls: 'bz-sync-vbtnrow bz-sync-vmargin-top8 bz-sync-hub-btnrow' }, [
       vBtn(t('ui2.testConnection'), {
         kind: 'pri',
+        sm: true,
         disabled: hubTesting,
         onClick: () => {
           if (hubTesting || !host.testHub) return
@@ -450,6 +451,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       }),
       vBtn(t('ui2.saveBtn'), {
         kind: 'default',
+        sm: true,
         onClick: () => {
           if (host.saveHubServerUrl) {
             void host.saveHubServerUrl(hubUrlDraft.trim()).then((r) => {
@@ -631,17 +633,14 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           title: t('settings.backupKeep'),
           control: vSelect({ value: String(s.backupKeep), options: numOptions([3, 5, 10, 20], s.backupKeep, (n) => String(n)), onChange: (v) => void persist((st) => { st.backupKeep = Number(v) }) }),
         }),
-        h('div', {
-          cls: 'bz-sync-vstack-plain',
-          children: [
-            vBtn(t('backup.title'), {
-              kind: 'pri',
-              icon: 'database',
-              grow: true,
-              onClick: () => openBackupModal(ctx, () => render()),
-            }),
-          ],
-        }),
+        vBtnRow([
+          vBtn(t('backup.title'), {
+            kind: 'pri',
+            sm: true,
+            icon: 'database',
+            onClick: () => openBackupModal(ctx, () => render()),
+          }),
+        ]),
         vSetRow({
           title: t('ui2.rescanLabel'),
           meta: t('ui2.rescanMeta'),
@@ -666,42 +665,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       ]),
     )
 
-    // 9. 快捷键 keyGrp（仅桌面，绑定真实命令名与宿主快捷键设置入口）
-    if (!isMobile) {
-      const kbdRow = (label: string, cmdId: string): HTMLElement =>
-        h('div', {
-          cls: 'bz-sync-vsetrow',
-          children: [
-            h('div', { cls: 'bz-sync-vsetrow-l', children: [h('div', { cls: 'bz-sync-vrow-title', text: label }), h('div', { cls: 'bz-sync-vrow-meta', text: cmdId })] }),
-            h('span', { cls: 'bz-sync-vkbd-tag', text: t('ui2.shortcutSyncDesc') }),
-          ],
-        })
-      wrap.append(
-        foldFor('keyGrp', [
-          kbdRow(t('ui2.keySyncNow'), 'bz-sync:sync-now'),
-          kbdRow(t('ui2.keyOpenPanel'), 'bz-sync:open-center'),
-          kbdRow(t('app.cmd.conflicts'), 'bz-sync:open-conflicts'),
-          h('div', {
-            cls: 'bz-sync-vstack-plain',
-            children: [
-              vBtn(t('ui2.customizeHotkeys'), {
-                kind: 'default',
-                sm: true,
-                icon: 'keyboard',
-                onClick: () => {
-                  const settingApi = (app as unknown as { setting?: { open(): void; openTabById?(id: string): void } }).setting
-                  settingApi?.open()
-                  settingApi?.openTabById?.('hotkeys')
-                },
-              }),
-              h('div', { cls: 'bz-sync-vrow-meta bz-sync-vmargin-top6', text: t('ui2.hotkeyMetaNote') }),
-            ],
-          }),
-        ]),
-      )
-    }
-
-    // 10. 高级与重置 advGrp
+    // 9. 高级与重置 advGrp
     wrap.append(
       foldFor('advGrp', [
         vSetRow({
@@ -771,11 +735,9 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     wrap.replaceChildren(aboutNode)
 
     const metaMap = summariesById()
-    const orderedIds: SettingsGroupId[] = (
-      ['licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'keyGrp', 'advGrp'] as SettingsGroupId[]
-    ).filter((id) => id !== 'keyGrp' || !isMobile)
+    const orderedIds: SettingsGroupId[] = ['licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'advGrp']
     const licView = buildLicView(host.getLicenseState(), { relicense, checking, checkFail }, t)
-    const validIds = new Set<string>(['overview', ...orderedIds])
+    const validIds = new Set<string>(orderedIds)
     if (!validIds.has(wideSelected)) wideSelected = 'licGrp'
 
     const selectGroup = (id: string): void => {
@@ -811,7 +773,6 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
             vPill(String(orderedIds.length), 'base'),
           ],
         }),
-        navItem('overview', 'layers', t('ui2.dsettingsOverview'), t('ui2.dsettingsOverviewSum', { n: orderedIds.length })),
         ...orderedIds.map((id) => {
           const meta = metaMap.get(id)
           const summary = id === 'licGrp' ? licView.tierText : (meta?.summary ?? '')
@@ -821,31 +782,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     })
 
     let right: HTMLElement
-    if (wideSelected === 'overview') {
-      right = h('div', {
-        cls: 'bz-sync-dsetov-grid',
-        attr: { 'data-group-panel': 'overview' },
-        children: orderedIds.map((id) => {
-          const meta = metaMap.get(id)
-          const summary = id === 'licGrp' ? licView.tierText : (meta?.summary ?? '')
-          return h('button', {
-            cls: 'bz-sync-setov-card',
-            attr: { type: 'button', 'data-gid': id },
-            events: { click: () => selectGroup(id) },
-            children: [
-              h('div', {
-                cls: 'bz-sync-setov-top',
-                children: [
-                  h('span', { cls: 'bz-sync-setov-name', children: [iconEl(meta?.icon ?? 'settings'), h('span', { text: meta?.title ?? id })] }),
-                  h('span', { cls: 'bz-sync-setov-go', text: t('ui2.dopenGroup') }),
-                ],
-              }),
-              h('div', { cls: 'bz-sync-setov-sum', text: summary }),
-            ],
-          })
-        }),
-      })
-    } else if (wideSelected === 'licGrp') {
+    if (wideSelected === 'licGrp') {
       const paid = licView.paid
       const licOpen = wideLicOpen
       const licCard = licGroup(licOpen, () => {
@@ -922,16 +859,6 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     } else {
       const gid = wideSelected as Exclude<SettingsGroupId, 'licGrp'>
       const cleanRows = (bodies.get(gid) ?? []).filter((el) => !el.classList.contains('bz-sync-vsubhead'))
-      const openHotkeysBtn = vBtn(t('ui2.openHotkeySettings'), {
-        kind: 'default',
-        sm: true,
-        icon: 'keyboard',
-        onClick: () => {
-          const settingApi = (app as unknown as { setting?: { open(): void; openTabById?(id: string): void } }).setting
-          settingApi?.open()
-          settingApi?.openTabById?.('hotkeys')
-        },
-      })
       const spec: { ratio: number; lTitle: string; rTitle: string; extra?: { title: string; note: string; btn?: HTMLElement } } =
         gid === 'localGrp'
           ? { ratio: 0.6, lTitle: t('ui2.dsetLocalA'), rTitle: t('ui2.dsetLocalB') }
@@ -947,9 +874,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
                     ? { ratio: 0.5, lTitle: t('ui2.dsetUiA'), rTitle: t('ui2.dsetUiB') }
                     : gid === 'dataGrp'
                       ? { ratio: 0.4, lTitle: t('ui2.dsetDataA'), rTitle: t('ui2.dsetDataB') }
-                      : gid === 'keyGrp'
-                        ? { ratio: 1, lTitle: t('ui2.dsetKeyA'), rTitle: '', extra: { title: t('ui2.openHotkeySettings'), note: t('ui2.dsetKeyNote'), btn: openHotkeysBtn } }
-                        : { ratio: 1, lTitle: t('ui2.dsetAdvA'), rTitle: '' }
+                      : { ratio: 1, lTitle: t('ui2.dsetAdvA'), rTitle: '' }
 
       let splitAt = Math.ceil(cleanRows.length * spec.ratio)
       if (gid === 'storageGrp') {

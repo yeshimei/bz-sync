@@ -214,7 +214,7 @@ describe('wide overview dashboard', () => {
 })
 
 describe('wide devices master-detail', () => {
-  it('renders 4 uniform top buttons (1 pri + 3 outlined default) and master-detail selection', async () => {
+  it('renders a single primary add-device action and master-detail selection', async () => {
     const host = makeHost()
     const onSel = vi.fn()
     const root = document.createElement('div')
@@ -224,14 +224,8 @@ describe('wide devices master-detail', () => {
     const actions = root.querySelector('.bz-sync-dpagehead-acts')
     expect(actions).toBeTruthy()
     const topBtns = Array.from(actions!.querySelectorAll<HTMLButtonElement>(':scope > button'))
-    expect(topBtns.length).toBe(4)
+    expect(topBtns.length).toBe(1)
     expect(topBtns[0]!.classList.contains('bz-sync-vbtn-pri')).toBe(true)
-    for (const b of topBtns.slice(1)) {
-      expect(b.classList.contains('bz-sync-vbtn')).toBe(true)
-      expect(b.classList.contains('bz-sync-vbtn-ghost')).toBe(false)
-      expect(b.classList.contains('bz-sync-vbtn-plain')).toBe(false)
-      expect(b.classList.contains('bz-sync-vbtn-grow')).toBe(false)
-    }
 
     expect(root.querySelector('.bz-sync-dmd')).toBeTruthy()
     expect(root.querySelector('.bz-sync-dmd-left [data-self]')).toBeNull()

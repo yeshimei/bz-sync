@@ -16,8 +16,7 @@ import { dcard, dkv, dpageHead, drow } from '../desktop-kit'
 import { isPeerOnline } from './overview'
 
 export interface WideDevicesCallbacks {
-  openAdd: (tab: 'nearby' | 'code' | 'p2p' | 'hub') => void
-  openHub: () => void
+  openAdd: () => void
   openDetailModal: (p: PeerConfig) => void
 }
 
@@ -81,12 +80,9 @@ export function mountWideDevicesPage(
       selectedKey = peers[0]?.id || 'self'
     }
 
-    // 顶部 4 键（1 pri + 3 描边 default，无 grow 拉伸）
+    // 顶部只保留「添加设备」：其余入口收进三步向导第一步
     const acts = [
-      vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', onClick: () => cb.openAdd('nearby') }),
-      vBtn(t('ui2.scanPair'), { kind: 'default', icon: 'qr-code', onClick: () => cb.openAdd('code') }),
-      vBtn(t('ui2.qrCodeShort'), { kind: 'default', icon: 'qr-code', onClick: () => host.showPairQr() }),
-      vBtn(t('ui2.connectHub'), { kind: 'default', icon: 'server', onClick: () => cb.openHub() }),
+      vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', onClick: () => cb.openAdd() }),
     ]
     const head = dpageHead(
       t('ui2.ddevicesTitle'),

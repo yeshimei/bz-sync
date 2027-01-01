@@ -2,7 +2,7 @@
  * 「设备」页（src/ui/pages/devices.ts）
  *
  * 1:1 对应冻结原型 pageDevices：
- * - 按钮组：添加设备 + 配对码/房间码 + 我的二维码 + 连接 Hub（全部打开真实弹窗）；
+ * - 按钮组：只保留「添加设备」，点击打开三步向导弹窗（附近 / 扫码 / 配对码 / Hub / 空间码）；
  * - 本机配对码横幅：真实 ensurePairCode() + 地址 + 复制 / 刷新；
  * - 已配对设备列表（在线 / 离线状态、地址与最近同步时间；点击进设备详情弹窗，
  *   弹窗内立即同步 / 测试连接 / 移除配对均调用真实 host 方法）；
@@ -17,7 +17,6 @@ import { formatPairLanCode } from '../../core/pair-crypto'
 import { isClientOnlyPeer } from '../../core/peer-address'
 import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
 import { AddDeviceModal } from '../modals/add-device'
-import { HubModal } from '../modals/hub'
 import { isPeerOnline } from './overview'
 import { mountWideDevicesPage } from './devices-wide'
 
@@ -113,21 +112,11 @@ export class DeviceDetailModal extends BzsModal {  private readonly ctx: PageCtx
   }
 }
 
-function host0OpenHub(ctx: PageCtx): boolean {
-  if (!ctx.host.openHubModal) return false
-  ctx.host.openHubModal()
-  return true
-}
-
 export function mountDevicesPage(ctx: PageCtx, root: HTMLElement, options?: { selectedPeerId?: string | null; onSelectedPeerChange?: (id: string) => void }): PageHandle {
   if (ctx.wide) {
     let wideRef: PageHandle | undefined
     const wideHandle = mountWideDevicesPage(ctx, root, options, {
-      openAdd: (tab) => ctx.openModal(new AddDeviceModal(ctx, { initialTab: tab, onPaired: () => wideRef?.refresh?.() })),
-      openHub: () => {
-        if (host0OpenHub(ctx)) return
-        new HubModal(ctx.host, () => wideRef?.refresh?.()).open()
-      },
+      openAdd: () => ctx.openModal(new AddDeviceModal(ctx, { onPaired: () => wideRef?.refresh?.() })),
       openDetailModal: (p) => ctx.openModal(new DeviceDetailModal(ctx, p)),
     })
     wideRef = wideHandle
@@ -143,8 +132,8 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement, options?: { se
 
   const unsub = host.subscribePeersChanged?.(() => refreshAll())
 
-  const openAdd = (initialTab: 'nearby' | 'code' | 'p2p' | 'hub' = 'nearby'): void => {
-    ctx.openModal(new AddDeviceModal(ctx, { initialTab, onPaired: refreshAll }))
+  const openAdd = (): void => {
+    ctx.openModal(new AddDeviceModal(ctx, { onPaired: refreshAll }))
   }
 
   const render = (): void => {
@@ -162,12 +151,7 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement, options?: { se
     const members = [...memberMap.values()]
 
     const btnsTop = vBtnRow([
-      vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', grow: true, onClick: () => openAdd('nearby') }),
-      vBtn(t('ui2.scanPair'), { kind: 'default', icon: 'qr-code', onClick: () => openAdd('code') }),
-    ])
-    const btnsBottom = vBtnRow([
-      vBtn(t('ui2.qrCodeShort'), { kind: 'ghost', icon: 'qr-code', grow: true, onClick: () => host.showPairQr() }),
-      vBtn(t('ui2.connectHub'), { kind: 'ghost', icon: 'server', onClick: () => { new HubModal(host, refreshAll).open() } }),
+      vBtn(t('action.addDevice'), { kind: 'pri', icon: 'plus', grow: true, onClick: () => openAdd() }),
     ])
 
     const pairCodeText = formatPairLanCode(codeInfo.code)
@@ -222,7 +206,6 @@ export function mountDevicesPage(ctx: PageCtx, root: HTMLElement, options?: { se
         cls: 'bz-sync-vpage bz-sync-v2',
         children: [
           btnsTop,
-          btnsBottom,
           bannerCard,
           vCard(t('ui2.pairedDevices', { n: peers.length }), peerRows),
           vCard(t('ui2.storageMembers'), memberRows),
