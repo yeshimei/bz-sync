@@ -5098,7 +5098,7 @@ body.is-mobile .bz-sync-vbtnrow .bz-sync-vbtn-sm { flex: 1 1 auto; }
 .bz-sync-difcol { min-width: 0; border: 1px solid var(--bz-sync-line); border-radius: 10px; overflow: hidden; background: var(--bz-sync-surface); }
 .bz-sync-difcol-h, .bz-sync-mdbox-h { padding: 8px 12px; font-size: 12px; font-weight: 600; background: var(--bz-sync-sunken); color: var(--bz-sync-text-2); border-bottom: 1px solid var(--bz-sync-line); }
 .bz-sync-difbody { max-height: 480px; overflow: auto; padding: 8px 0; font-size: 12px; line-height: 1.55; }
-.bz-sync-dline { display: flex; gap: 8px; padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.bz-sync-dline { display: flex; gap: 8px; padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; box-sizing: border-box; min-height: var(--bz-sync-dline-min-h, 0px); }
 .bz-sync-dlineno, .bz-sync-codelineno { flex: 0 0 30px; color: var(--bz-sync-faint); text-align: right; user-select: none; font-size: 11px; }
 .bz-sync-dlinetext { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .bz-sync-dl-add { background: var(--bz-sync-ok-soft); }
@@ -5231,9 +5231,11 @@ body.is-mobile .bz-sync-vbtnrow .bz-sync-vbtn-sm { flex: 1 1 auto; }
 .bz-sync-dblock-code { font-size: 11.5px; color: var(--bz-sync-muted); white-space: pre-wrap; overflow-wrap: anywhere; flex: 1 1 200px; min-width: 0; }
 .bz-sync-dmerge-preview { border-top: 1px solid var(--bz-sync-line); padding-top: 10px; }
 .bz-sync-dpre-line { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 4px 12px; }
-.bz-sync-dinline-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--bz-sync-line); }
-.bz-sync-dinline-meta { margin-left: auto; font-size: 11.5px; color: var(--bz-sync-muted); display: flex; gap: 8px; flex-wrap: wrap; }
-.bz-sync-dinline-sz { font-family: var(--bz-sync-font-mono); }
+.bz-sync-dconf-main { container-type: inline-size; container-name: bzsyncconfcard; }
+.bz-sync-dinline-acts { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; padding: 12px 16px 14px; border-top: 1px solid var(--bz-sync-line); min-width: 0; }
+.bz-sync-dinline-meta { margin-right: auto; font-size: 11.5px; color: var(--bz-sync-muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.bz-sync-dinline-btns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-left: auto; min-width: 0; }
+.bz-sync-dinline-sz { font-family: var(--bz-sync-font-mono); overflow-wrap: anywhere; }
 
 .bz-sync-recsubseg { display: flex; align-items: center; gap: 8px; }
 .bz-sync-dver-card .bz-sync-dcard-b { padding: 14px 16px; }
@@ -5350,6 +5352,20 @@ body.is-mobile .bz-sync-vbtnrow .bz-sync-vbtn-sm { flex: 1 1 auto; }
   .bz-sync-dlic-grid, .bz-sync-dsetpanel-grid, .bz-sync-dsetov-grid { grid-template-columns: minmax(0, 1fr); }
   .bz-sync-ogrid-bot { grid-template-columns: minmax(0, 1fr); }
   .bz-sync-ogrid-top { grid-template-columns: minmax(0, 1fr); }
+}
+/* 冲突页：壳较窄时列表与详情改为上下排，避免详情卡被压到过窄 */
+@container bzsyncshell (max-width: 860px) {
+  .bz-sync-dconf-md { grid-template-columns: minmax(0, 1fr); }
+}
+/* 冲突详情卡按自身宽度自适应：窄卡时并排 diff 改上下排（避免单侧折行导致行错位），底栏按钮改 2×2 等宽 */
+@container bzsyncconfcard (max-width: 800px) {
+  .bz-sync-dconf-main .bz-sync-diff-cols { grid-template-columns: minmax(0, 1fr); }
+}
+@container bzsyncconfcard (max-width: 700px) {
+  .bz-sync-dinline-acts { flex-direction: column; align-items: stretch; gap: 10px; }
+  .bz-sync-dinline-meta { margin-right: 0; }
+  .bz-sync-dinline-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; }
+  .bz-sync-dinline-btns .bz-sync-vbtn { width: 100%; min-width: 0; }
 }
 
 /* ── 桌面宽弹窗（body:not(.is-mobile) 隔离，移动端全屏页与底部抽屉保持不动） ── */

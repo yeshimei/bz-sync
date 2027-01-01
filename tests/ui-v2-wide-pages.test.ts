@@ -320,6 +320,10 @@ describe('wide conflicts master-detail', () => {
     expect(root.querySelectorAll('.bz-sync-diff-cols .bz-sync-difcol').length).toBe(2)
     expect(root.querySelector('.bz-sync-diff-cols')?.textContent).toContain('本地新增段落：明早十点开会')
     expect(root.querySelector('.bz-sync-diff-cols')?.textContent).toContain('远端新增段落：晚上整理清单')
+    // 底栏拆成「信息区 + 按钮组」：窄卡可整体改为 2×2 等宽按钮，不再零散折行
+    const acts = root.querySelector('.bz-sync-dinline-acts')
+    expect(acts?.querySelector('.bz-sync-dinline-meta')).toBeTruthy()
+    expect(acts?.querySelectorAll('.bz-sync-dinline-btns .bz-sync-vbtn').length).toBe(4)
 
     // 切合并预览
     ;(root.querySelector('.bz-sync-dseg-btn[data-val="merge"]') as HTMLButtonElement).click()

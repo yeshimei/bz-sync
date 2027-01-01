@@ -381,26 +381,31 @@ export function mountWideConflictsPage(
                 : []),
             ],
           }),
-          vBtn(t('ui2.dkeepLocal'), { kind: 'default', disabled: merging, onClick: () => keepSide('local') }),
-          vBtn(t('ui2.dkeepRemote'), { kind: 'default', disabled: merging, onClick: () => keepSide('remote') }),
-          vBtn(t('ui2.dapplyMerge'), {
-            kind: 'pri', disabled: merging || !canMerge || loadingText,
-            onClick: () => {
-              if (merging) return
-              merging = true
-              const p =
-                c.kind === 'record'
-                  ? host.engine.resolveRecordConflict(c.id, { ...fieldChoices })
-                  : host.engine.resolveFileConflict(c.id, 'merge', utf8Encode(currentMergedText))
-              void Promise.resolve(p)
-                .catch(() => undefined)
-                .finally(() => {
-                  merging = false
-                  afterResolved()
-                })
-            },
+          h('div', {
+            cls: 'bz-sync-dinline-btns',
+            children: [
+              vBtn(t('ui2.dkeepLocal'), { kind: 'default', disabled: merging, onClick: () => keepSide('local') }),
+              vBtn(t('ui2.dkeepRemote'), { kind: 'default', disabled: merging, onClick: () => keepSide('remote') }),
+              vBtn(t('ui2.dapplyMerge'), {
+                kind: 'pri', disabled: merging || !canMerge || loadingText,
+                onClick: () => {
+                  if (merging) return
+                  merging = true
+                  const p =
+                    c.kind === 'record'
+                      ? host.engine.resolveRecordConflict(c.id, { ...fieldChoices })
+                      : host.engine.resolveFileConflict(c.id, 'merge', utf8Encode(currentMergedText))
+                  void Promise.resolve(p)
+                    .catch(() => undefined)
+                    .finally(() => {
+                      merging = false
+                      afterResolved()
+                    })
+                },
+              }),
+              vBtn(t('ui2.dopenWideModal'), { kind: 'default', onClick: () => openWideModal(c) }),
+            ],
           }),
-          vBtn(t('ui2.dopenWideModal'), { kind: 'default', onClick: () => openWideModal(c) }),
         ],
       })
 

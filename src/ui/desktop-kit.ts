@@ -151,10 +151,43 @@ export function ddiffPair(
       ],
     })
   }
-  return h('div', {
+  const wrap = h('div', {
     cls: 'bz-sync-diff-cols',
     children: [makeCol(leftTitle, 'left'), makeCol(rightTitle, 'right')],
   })
+  if (!emptyHints?.left && !emptyHints?.right && typeof ResizeObserver !== 'undefined') {
+    const leftRows = Array.from(wrap.querySelectorAll<HTMLElement>('.bz-sync-difcol-left .bz-sync-dline'))
+    const rightRows = Array.from(wrap.querySelectorAll<HTMLElement>('.bz-sync-difcol-right .bz-sync-dline'))
+    const setRowMin = (row: HTMLElement, value: string): void => {
+      row.setCssProps({ '--bz-sync-dline-min-h': value })
+    }
+    const equalizeRows = (): void => {
+      const n = Math.min(leftRows.length, rightRows.length)
+      for (let i = 0; i < n; i += 1) {
+        setRowMin(leftRows[i]!, '0px')
+        setRowMin(rightRows[i]!, '0px')
+      }
+      for (let i = 0; i < n; i += 1) {
+        const lh = leftRows[i]!.getBoundingClientRect().height
+        const rh = rightRows[i]!.getBoundingClientRect().height
+        const target = Math.max(lh, rh)
+        if (target <= 0 || Math.abs(lh - rh) <= 0.5) continue
+        if (lh < rh) setRowMin(leftRows[i]!, `${target.toFixed(2)}px`)
+        else setRowMin(rightRows[i]!, `${target.toFixed(2)}px`)
+      }
+    }
+    // 单侧长行折行时把对侧同一行撑到等高，保证左右行号与高亮始终一一对齐
+    let lastDiffWidth = -1
+    const ro = new ResizeObserver(() => {
+      const width = wrap.clientWidth
+      if (width === lastDiffWidth) return
+      lastDiffWidth = width
+      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(equalizeRows)
+      else equalizeRows()
+    })
+    ro.observe(wrap)
+  }
+  return wrap
 }
 
 /** 等宽代码/纯文本预览框（自动换行、行级节点，无横向溢出）。 */
