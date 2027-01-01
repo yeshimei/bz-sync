@@ -21,6 +21,10 @@ export const SPACE_KEY_BYTES = 32
 export const BLOB_MAGIC = 'BZSB1'
 /** 版本化信封魔数：`BZSE1 | version(1B) | alg(1B) | iv(12B) | 密文+tag`，alg 标记压缩算法 */
 export const ENVELOPE_MAGIC = 'BZSE1'
+/** 大 blob 分块索引信封魔数：`BZSI1 | iv(12B) | GCM(索引 JSON)`，AAD 绑定 spaceId/blobId */
+export const BLOB_INDEX_MAGIC = 'BZSI1'
+/** 大 blob 分块信封魔数：`BZSP1 | version(1B) | alg(1B) | iv(12B) | GCM(块载荷)`，AAD 绑定 spaceId/blobId/part 序号 */
+export const BLOB_PART_MAGIC = 'BZSP1'
 export const BLOB_IV_BYTES = 12
 /** blob 明文上限：与引擎单文件上限一致（64 MiB）；seal/open 都拒绝超限输入 */
 export const MAX_BLOB_BYTES = MAX_FILE_BYTES
@@ -339,4 +343,177 @@ export async function openBlob(
   const actual = hexOf(await hmacSha256(keyId, plaintext))
   if (actual !== blobId) throw new StorageCryptoError('blob-hash-mismatch', 'decrypted content does not match its blobId')
   return plaintext
+}
+
+// ───────────────────────── 大 blob 分块布局（条目 10） ─────────────────────────
+
+const PART_ENVELOPE_VERSION = 1
+
+function partKey(spaceKey: Uint8Array, spaceId: string, blobId: string, partIndex: number): Promise<Uint8Array> {
+  return hkdfSha256(
+    spaceKey,
+    decodeSpaceId(spaceId),
+    utf8Encode(`bz-sync/v1/blob-part|${blobId}|${partIndex}`),
+  )
+}
+
+function partAad(spaceId: string, blobId: string, partIndex: number): Uint8Array {
+  return utf8Encode(`bz-sync/v1/blob-part|${spaceId}|${blobId}|${partIndex}`)
+}
+
+function indexKey(spaceKey: Uint8Array, spaceId: string, blobId: string): Promise<Uint8Array> {
+  return hkdfSha256(spaceKey, decodeSpaceId(spaceId), utf8Encode(`bz-sync/v1/blob-index|${blobId}`))
+}
+
+function indexAad(spaceId: string, blobId: string): Uint8Array {
+  return utf8Encode(`bz-sync/v1/blob-index|${spaceId}|${blobId}`)
+}
+
+/**
+ * 密封单个分块：AAD 绑定 blobId 与 part 序号，防换块/重放。
+ * 信封 `BZSP1 | version(1B) | alg(1B) | iv(12B) | 密文+tag`；alg 复用 BZSE1 的压缩标记（0 none / 1 deflate）。
+ */
+export async function sealBlobPart(
+  spaceKey: Uint8Array,
+  spaceId: string,
+  blobId: string,
+  partIndex: number,
+  plaintext: Uint8Array,
+  opts: BlobSizeOptions = {},
+): Promise<{ bytes: Uint8Array }> {
+  assertSpace(spaceKey, spaceId)
+  if (!isBlobId(blobId)) throw new StorageCryptoError('blob-format', 'blobId is not 64 lowercase hex')
+  if (!Number.isInteger(partIndex) || partIndex < 0) throw new StorageCryptoError('blob-format', 'part index is invalid')
+  const limit = normalizeLimit(opts.limitBytes)
+  if (plaintext.length > limit) throw new StorageCryptoError('blob-too-large', `part ${partIndex} is ${plaintext.length} bytes (limit ${limit})`)
+  const alg: EnvelopeCompression = opts.alg === 'deflate' ? 'deflate' : 'none'
+  const payload = alg === 'deflate' ? deflateSync(plaintext, { level: 6 }) : plaintext
+  const key = await partKey(spaceKey, spaceId, blobId, partIndex)
+  const subtle = requireSubtle()
+  const iv = randomBytes(BLOB_IV_BYTES)
+  const imported = await subtle.importKey('raw', toArrayBuffer(key), { name: 'AES-GCM' }, false, ['encrypt'])
+  const cipher = await subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(partAad(spaceId, blobId, partIndex)), tagLength: 128 },
+    imported,
+    toArrayBuffer(payload),
+  )
+  const ct = new Uint8Array(cipher)
+  const bytes = concatBytes([
+    utf8Encode(BLOB_PART_MAGIC),
+    new Uint8Array([PART_ENVELOPE_VERSION, algByte(alg)]),
+    iv,
+    ct,
+  ])
+  return { bytes }
+}
+
+/**
+ * 打开单个分块：校验信封/版本/算法 → GCM 解密（AAD 绑定 part 序号）→ 解压（上限防 zip bomb）。
+ * 块长度/摘要由上层按索引描述校验；这里只负责密码学与格式。
+ */
+export async function openBlobPart(
+  spaceKey: Uint8Array,
+  spaceId: string,
+  blobId: string,
+  partIndex: number,
+  bytes: Uint8Array,
+  opts: BlobSizeOptions = {},
+): Promise<Uint8Array> {
+  assertSpace(spaceKey, spaceId)
+  if (!isBlobId(blobId)) throw new StorageCryptoError('blob-format', 'blobId is not 64 lowercase hex')
+  if (!Number.isInteger(partIndex) || partIndex < 0) throw new StorageCryptoError('blob-format', 'part index is invalid')
+  if (!(bytes instanceof Uint8Array)) throw new StorageCryptoError('blob-format', 'part is not a byte array')
+
+  const magic = utf8Encode(BLOB_PART_MAGIC)
+  let alg: EnvelopeCompression = 'none'
+  if (bytes.length >= magic.length + 2 && bytesEqual(bytes.subarray(0, magic.length), magic)) {
+    const version = bytes[magic.length]!
+    const algTag = bytes[magic.length + 1]!
+    if (version !== PART_ENVELOPE_VERSION) throw new StorageCryptoError('blob-format', `unsupported part envelope version ${version}`)
+    if (algTag === ALG_DEFLATE) alg = 'deflate'
+    else if (algTag !== ALG_NONE) throw new StorageCryptoError('blob-format', `unsupported part compression alg ${algTag}`)
+  } else {
+    throw new StorageCryptoError('blob-format', 'part has a bad magic')
+  }
+
+  const headerBytes = magic.length + 2 + BLOB_IV_BYTES
+  const limit = normalizeLimit(opts.limitBytes)
+  const maxPlaintext = normalizeLimit(opts.maxPlaintextBytes ?? limit)
+  if (bytes.length < headerBytes + GCM_TAG_BYTES) throw new StorageCryptoError('blob-format', 'part is shorter than header + tag')
+  const iv = bytes.subarray(headerBytes - BLOB_IV_BYTES, headerBytes)
+  const cipher = bytes.subarray(headerBytes)
+  const key = await partKey(spaceKey, spaceId, blobId, partIndex)
+  const subtle = requireSubtle()
+  const imported = await subtle.importKey('raw', toArrayBuffer(key), { name: 'AES-GCM' }, false, ['decrypt'])
+  let decrypted: ArrayBuffer
+  try {
+    decrypted = await subtle.decrypt(
+      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(partAad(spaceId, blobId, partIndex)), tagLength: 128 },
+      imported,
+      toArrayBuffer(cipher),
+    )
+  } catch {
+    throw new StorageCryptoError('blob-decrypt', 'part decryption failed')
+  }
+  const payload = new Uint8Array(decrypted)
+  const plaintext = decompressPayload(payload, alg, maxPlaintext)
+  if (plaintext.length > limit) {
+    throw new StorageCryptoError('blob-too-large', `part ${partIndex} plaintext is ${plaintext.length} bytes (limit ${limit})`)
+  }
+  return plaintext
+}
+
+/** 密封分块索引：索引 JSON 用 GCM 密封，AAD 绑定 spaceId/blobId；防止索引被篡改重定向分块。 */
+export async function sealBlobIndex(
+  spaceKey: Uint8Array,
+  spaceId: string,
+  blobId: string,
+  jsonBytes: Uint8Array,
+): Promise<{ bytes: Uint8Array }> {
+  assertSpace(spaceKey, spaceId)
+  if (!isBlobId(blobId)) throw new StorageCryptoError('blob-format', 'blobId is not 64 lowercase hex')
+  const key = await indexKey(spaceKey, spaceId, blobId)
+  const subtle = requireSubtle()
+  const iv = randomBytes(BLOB_IV_BYTES)
+  const imported = await subtle.importKey('raw', toArrayBuffer(key), { name: 'AES-GCM' }, false, ['encrypt'])
+  const cipher = await subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(indexAad(spaceId, blobId)), tagLength: 128 },
+    imported,
+    toArrayBuffer(jsonBytes),
+  )
+  return {
+    bytes: concatBytes([utf8Encode(BLOB_INDEX_MAGIC), iv, new Uint8Array(cipher)]),
+  }
+}
+
+/** 打开分块索引：GCM 校验 + 解密；返回索引 JSON 明文（解析与字段校验由上层完成）。 */
+export async function openBlobIndex(
+  spaceKey: Uint8Array,
+  spaceId: string,
+  blobId: string,
+  bytes: Uint8Array,
+): Promise<Uint8Array> {
+  assertSpace(spaceKey, spaceId)
+  if (!isBlobId(blobId)) throw new StorageCryptoError('blob-format', 'blobId is not 64 lowercase hex')
+  if (!(bytes instanceof Uint8Array)) throw new StorageCryptoError('blob-format', 'index is not a byte array')
+  const magic = utf8Encode(BLOB_INDEX_MAGIC)
+  if (bytes.length < magic.length + BLOB_IV_BYTES + GCM_TAG_BYTES) {
+    throw new StorageCryptoError('blob-format', 'index is shorter than header + tag')
+  }
+  if (!bytesEqual(bytes.subarray(0, magic.length), magic)) throw new StorageCryptoError('blob-format', 'index has a bad magic')
+  const iv = bytes.subarray(magic.length, magic.length + BLOB_IV_BYTES)
+  const cipher = bytes.subarray(magic.length + BLOB_IV_BYTES)
+  const key = await indexKey(spaceKey, spaceId, blobId)
+  const subtle = requireSubtle()
+  const imported = await subtle.importKey('raw', toArrayBuffer(key), { name: 'AES-GCM' }, false, ['decrypt'])
+  try {
+    const decrypted = await subtle.decrypt(
+      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(indexAad(spaceId, blobId)), tagLength: 128 },
+      imported,
+      toArrayBuffer(cipher),
+    )
+    return new Uint8Array(decrypted)
+  } catch {
+    throw new StorageCryptoError('blob-decrypt', 'index decryption failed')
+  }
 }

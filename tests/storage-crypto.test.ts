@@ -2,6 +2,8 @@ import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes as 
 
 import { describe, expect, it } from 'vitest'
 
+import { utf8Encode } from '../src/core/bytes'
+
 import {
   blobIdFor,
   createSpace,
@@ -12,8 +14,12 @@ import {
   isBlobId,
   isValidSpaceId,
   openBlob,
+  openBlobIndex,
+  openBlobPart,
   parseSpaceCode,
   sealBlob,
+  sealBlobIndex,
+  sealBlobPart,
   SPACE_CODE_PREFIX,
   StorageCryptoError,
   type SpaceCredentials,
@@ -346,5 +352,45 @@ describe('blob 信封 BZSB1（AES-256-GCM）', () => {
     await expect(sealBlob(spaceKey, spaceId, new Uint8Array(64 * 1024 * 1024 + 1))).rejects.toMatchObject({
       code: 'blob-too-large',
     })
+  })
+})
+
+describe('分块信封：part / index（条目 10）', () => {
+  const blobA = 'a'.repeat(64)
+  const blobB = 'b'.repeat(64)
+
+  it('part 往返一致；AAD 绑定 part 序号与 blobId：换序号/换 blob 均解密失败', async () => {
+    const { spaceKey, spaceId } = fixtureSpace()
+    const plaintext = utf8('chunk-payload-0123456789')
+    const { bytes } = await sealBlobPart(spaceKey, spaceId, blobA, 3, plaintext, { alg: 'none' })
+
+    await expect(openBlobPart(spaceKey, spaceId, blobA, 3, bytes)).resolves.toEqual(plaintext)
+    // 换 part 序号 → AAD 不符
+    await expect(openBlobPart(spaceKey, spaceId, blobA, 4, bytes)).rejects.toMatchObject({ code: 'blob-decrypt' })
+    // 换 blobId → AAD 不符
+    await expect(openBlobPart(spaceKey, spaceId, blobB, 3, bytes)).rejects.toMatchObject({ code: 'blob-decrypt' })
+  })
+
+  it('part 复用 BZSE1 压缩标记：deflate 往返；未知算法标记 → blob-format', async () => {
+    const { spaceKey, spaceId } = fixtureSpace()
+    const plaintext = utf8('repeat'.repeat(40))
+    const { bytes } = await sealBlobPart(spaceKey, spaceId, blobA, 0, plaintext, { alg: 'deflate' })
+    await expect(openBlobPart(spaceKey, spaceId, blobA, 0, bytes)).resolves.toEqual(plaintext)
+
+    const bad = new Uint8Array(bytes)
+    bad[6] = 7 // 未知 alg
+    await expect(openBlobPart(spaceKey, spaceId, blobA, 0, bad)).rejects.toMatchObject({ code: 'blob-format' })
+  })
+
+  it('index 往返一致；篡改密文 → blob-decrypt；跨 blobId 打不开', async () => {
+    const { spaceKey, spaceId } = fixtureSpace()
+    const json = utf8Encode(JSON.stringify({ v: 1, totalLength: 16 }))
+    const { bytes } = await sealBlobIndex(spaceKey, spaceId, blobA, json)
+    await expect(openBlobIndex(spaceKey, spaceId, blobA, bytes)).resolves.toEqual(json)
+    await expect(openBlobIndex(spaceKey, spaceId, blobB, bytes)).rejects.toMatchObject({ code: 'blob-decrypt' })
+
+    const tampered = new Uint8Array(bytes)
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff
+    await expect(openBlobIndex(spaceKey, spaceId, blobA, tampered)).rejects.toMatchObject({ code: 'blob-decrypt' })
   })
 })
