@@ -19,6 +19,23 @@ export interface RemoteObject {
   meta: RemoteObjectMeta
 }
 
+/** 条件写结果：written=写入成功；conflict=前置条件不满足（ETag 不符 / 已存在）；missing=目标对象不存在（If-Match 命中缺失） */
+export type PutConditionalStatus = 'written' | 'conflict' | 'missing'
+
+export interface PutConditionalResult {
+  status: PutConditionalStatus
+  /** 写入成功后服务端返回的 ETag（若有） */
+  etag?: string
+}
+
+export interface ConditionalPutOptions {
+  contentType?: string
+  /** If-Match：仅当现有对象 ETag 匹配时写入；`*` 表示对象必须已存在。两者同时给出时优先 If-Match。 */
+  ifMatch?: string
+  /** If-None-Match：仅当现有对象 ETag 不匹配时写入；`*` 表示对象必须不存在。 */
+  ifNoneMatch?: string
+}
+
 export interface RemoteStore {
   readonly kind: RemoteStoreKind
   /** 实现失败时抛 RemoteError（见下方错误码/分类）；404 语义按各方法说明映射为 null/成功 */
@@ -36,6 +53,17 @@ export interface RemoteStore {
   delete(key: string): Promise<void>
   /** 可选：需要显式建目录的存储（WebDAV）实现；S3 无目录概念可省略 */
   ensureCollection?(key: string): Promise<void>
+  /**
+   * 可选：条件写（If-Match / If-None-Match，对应 RFC 4918 / S3 preconditions）。
+   * 不支持前置条件的存储可不实现；上层（StorageSpace）据此退回短租约互斥。
+   * 412 Precondition Failed → conflict；If-Match 目标缺失 → missing。
+   */
+  putConditional?(key: string, bytes: Uint8Array, opts: ConditionalPutOptions): Promise<PutConditionalResult>
+  /**
+   * 可选：按半开区间 [start, end) 读取对象字节（HTTP Range / S3 Range）。
+   * 对象不存在 → null；越界由实现截断或返回 416，上层按失败处理。不支持 Range 的存储可不实现，上层回退整读。
+   */
+  getRange?(key: string, start: number, end: number): Promise<RemoteObject | null>
 }
 
 export type RemoteErrorCode =
@@ -59,6 +87,7 @@ export type RemoteErrorCode =
   | 'slow-down'
   | 's3-list-truncated'
   | 'bad-request'
+  | 'conflict'
   | `http-${number}`
 
 export interface RemoteErrorExtra {

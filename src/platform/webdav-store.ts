@@ -17,6 +17,8 @@ import {
   RemoteError,
   withRetry,
   withTimeout,
+  type ConditionalPutOptions,
+  type PutConditionalResult,
   type RemoteObject,
   type RemoteObjectMeta,
   type RemoteStore,
@@ -631,6 +633,50 @@ export class WebdavStore implements RemoteStore {
       headers: { 'Content-Type': contentType },
       write: true,
     })
+  }
+
+  /** 条件写：If-Match / If-None-Match；412 → conflict，404 → missing，2xx → written（带 ETag）。 */
+  async putConditional(
+    key: string,
+    bytes: Uint8Array,
+    opts: ConditionalPutOptions = {},
+  ): Promise<PutConditionalResult> {
+    const clean = validateObjectKey(key)
+    const contentType = opts.contentType?.trim() || 'application/octet-stream'
+    const headers: Record<string, string> = { Authorization: this.auth, 'Content-Type': contentType }
+    if (opts.ifMatch) headers['If-Match'] = opts.ifMatch
+    else if (opts.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch
+    const url = this.objectUrl(clean)
+    const operation = async (): Promise<PutConditionalResult> => {
+      let response: RawHttpResponse
+      try {
+        response = await withTimeout(this.http({ url, method: 'PUT', headers, body: bytes }), this.timeoutMs)
+      } catch (error) {
+        throw classifyTransportError(error)
+      }
+      if (response.status === 412) return { status: 'conflict' }
+      if (response.status === 404) return { status: 'missing' }
+      if (response.status >= 200 && response.status < 300) {
+        return { status: 'written', etag: normalizeEtag(headerValue(response.headers, 'etag')) }
+      }
+      const error = httpStatusError(response.status, response.headers, { write: true, now: this.now() })
+      throw error ?? new RemoteError(`http-${response.status}`, `http-${response.status}`)
+    }
+    return withRetry(operation, this.retryOptions)
+  }
+
+  /** 半开区间 [start, end) 读取（HTTP Range）；对象不存在 → null。服务器忽略 Range 时返回整对象，由上层按摘要校验。 */
+  async getRange(key: string, start: number, end: number): Promise<RemoteObject | null> {
+    const clean = validateObjectKey(key)
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+      throw new RemoteError('bad-key', 'range is invalid')
+    }
+    const response = await this.request('GET', this.objectUrl(clean), {
+      allow404: true,
+      headers: { Range: `bytes=${start}-${end - 1}` },
+    })
+    if (!response) return null
+    return { bytes: response.bytes, meta: metaFromHeaders(clean, response.headers, response.bytes.length) }
   }
 
   async delete(key: string): Promise<void> {

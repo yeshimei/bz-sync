@@ -22,6 +22,7 @@ import {
   parseSpaceCode,
   sealBlob,
   SPACE_KEY_BYTES,
+  type EnvelopeCompression,
 } from './storage-crypto'
 import {
   isStorageDeviceId,
@@ -33,6 +34,13 @@ import {
   type ManifestWarning,
   type StorageManifestPayload,
 } from './storage-manifest'
+import { summarizeDevices, type ManifestUsage } from './storage-usage'
+import {
+  collectReferencedBlobIds,
+  planGcBlobs,
+  runGcDeletes,
+  type GcResult,
+} from './storage-gc'
 
 export type StorageSpaceErrorCode =
   | 'blob-missing'
@@ -52,6 +60,8 @@ export type StorageSpaceErrorCode =
   | 'bad-config'
   | 's3-bucket-missing'
   | 's3-credentials-missing'
+  | 'manifest-conflict'
+  | 'quota-unavailable'
 
 export class StorageSpaceError extends Error {
   readonly code: StorageSpaceErrorCode
@@ -208,6 +218,10 @@ export interface StorageSpaceOptions {
   saveLocal: () => Promise<void>
   now?: () => number
   manifestKeep?: number
+  /** blob 信封压缩算法；缺省 'none'（旧 BZSB1 兼容）。条目 12。 */
+  compression?: EnvelopeCompression
+  /** GC 年轻对象保护窗口（毫秒）；缺省 5 分钟。条目 8。 */
+  gcGraceMs?: number
 }
 
 export interface StorageDeviceHead {
@@ -283,6 +297,8 @@ export class StorageSpace {
   private readonly saveLocal: () => Promise<void>
   private readonly now: () => number
   private readonly manifestKeep: number
+  private readonly compression: EnvelopeCompression
+  private readonly gcGraceMs: number
 
   constructor(options: StorageSpaceOptions) {
     const parsed = parseSpaceCode(options.spaceCode)
@@ -307,6 +323,11 @@ export class StorageSpace {
     this.saveLocal = options.saveLocal
     this.now = options.now ?? (() => Date.now())
     this.manifestKeep = typeof options.manifestKeep === 'number' && options.manifestKeep > 0 ? Math.floor(options.manifestKeep) : 50
+    this.compression = options.compression === 'deflate' ? 'deflate' : 'none'
+    this.gcGraceMs =
+      typeof options.gcGraceMs === 'number' && Number.isFinite(options.gcGraceMs) && options.gcGraceMs >= 0
+        ? Math.floor(options.gcGraceMs)
+        : 5 * 60 * 1000
   }
 
   get selfDeviceId(): string {
@@ -399,10 +420,10 @@ export class StorageSpace {
     return this.getBlob(blobId, hash)
   }
 
-  /** 上传一个 blob（加密信封）；同 blobId 已在 blobsSeen 则跳过。返回 blobId 与明文 sha256。 */
+  /** 上传一个 blob（加密信封，按空间配置的压缩算法）；同 blobId 已在 blobsSeen 则跳过。返回 blobId 与明文 sha256。 */
   async putBlob(plaintext: Uint8Array): Promise<{ blobId: string; sha256: string }> {
     const hash = sha256(plaintext)
-    const sealed = await sealBlob(this.spaceKey, this.spaceId, plaintext)
+    const sealed = await sealBlob(this.spaceKey, this.spaceId, plaintext, { alg: this.compression })
     const cached = this.local.blobIds[hash]
     if (cached && cached !== sealed.blobId) {
       throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
@@ -527,16 +548,81 @@ export class StorageSpace {
    * 内容不变不发布；rev 单调（本地 lastRev 与自己前缀现状取大者 + 1）；克隆/前缀对不上 → 换新 storageDeviceId；
    * 成功后按 manifestKeep 删自己的旧 manifest（绝不删 blob）。失败时不改 lastRev/lastHead/lastContentHash。
    */
-  /** 该空间在云端的估算占用：列出空间根下全部对象（blob + 清单），累加对象大小（字节） */
+  /** 按全网 head manifest 汇总占用（条目 9）：文件明文字节 + 计数；不逐个 HEAD blob。 */
+  usageFromDevices(devices: StorageDeviceHead[]): ManifestUsage {
+    return summarizeDevices(devices)
+  }
+
+  /** 列出设备清单后汇总占用；清单读取失败会向外抛，由上层 fail-closed 处理。 */
+  async manifestUsage(): Promise<ManifestUsage> {
+    const listing = await this.listDeviceManifests()
+    return this.usageFromDevices(listing.devices)
+  }
+
+  /** 兼容旧调用：按 manifest 汇总的明文字节数（不再按对象清单大小累加）。 */
   async usageBytes(): Promise<number> {
-    const metas = await this.store.list(`${this.root}/`)
-    let total = 0
-    for (const meta of metas) {
-      if (meta.key.startsWith(`${this.root}/`) && typeof meta.size === 'number' && Number.isFinite(meta.size) && meta.size > 0) {
-        total += meta.size
-      }
+    return (await this.manifestUsage()).plaintextBytes
+  }
+
+  /**
+   * 回收云端孤儿 blob（条目 8）：被全网清单引用 / 本机 blobsSeen / 年轻竞态窗口内的对象保留，
+   * 其余无引用对象有界并发删除并计数。失败隔离，不抛错中断；结果含扫描/保留/删除/失败/字节。
+   */
+  async gcOrphanBlobs(opts: { graceMs?: number; concurrency?: number; retries?: number } = {}): Promise<GcResult> {
+    const listing = await this.listDeviceManifests()
+    const referenced = collectReferencedBlobIds(listing.devices)
+    const localSeen = new Set(this.local.blobsSeen)
+    const metas = await this.store.list(`${this.root}/blobs/`)
+    const entries = metas
+      .filter((meta) => meta.key.startsWith(`${this.root}/blobs/`))
+      .map((meta) => ({
+        blobId: meta.key.slice(meta.key.lastIndexOf('/') + 1),
+        mtime: meta.mtime,
+        size: meta.size,
+      }))
+      .filter((entry) => isBlobId(entry.blobId))
+    const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? opts.graceMs : this.gcGraceMs
+    const plan = planGcBlobs(entries, referenced, localSeen, this.now(), graceMs)
+    return runGcDeletes(
+      plan,
+      async (blobId) => this.store.delete(this.blobKey(blobId)),
+      { concurrency: opts.concurrency, retries: opts.retries },
+    )
+  }
+
+  /**
+   * 条件写 manifest（条目 15）：支持 precondition 的存储用 If-Match（上一代 ETag）/ If-None-Match（全新设备）；
+   * 412/目标缺失 → manifest-conflict，由上层重读合并，绝不静默覆盖。
+   * 存储不实现 putConditional 时退回普通 PUT（降级路径；不做互斥，依赖单实例发布）。
+   */
+  private async putManifestConditional(
+    key: string,
+    bytes: Uint8Array,
+    prevHead: string,
+  ): Promise<void> {
+    const putConditional = this.store.putConditional?.bind(this.store)
+    if (!putConditional) {
+      await this.store.put(key, bytes, { contentType: 'application/json' })
+      return
     }
-    return total
+    let ifMatch: string | undefined
+    if (prevHead !== '') {
+      const prevKey = this.manifestKey(this.local.deviceId, prevHead)
+      const meta = await this.store.head(prevKey)
+      if (meta === null) {
+        // 上一代已不在前缀：另一实例可能已换身份/发布，保守判冲突，不覆盖。
+        throw new StorageSpaceError('manifest-conflict', 'previous head is missing; another writer may have published')
+      }
+      if (meta.etag) ifMatch = meta.etag
+    }
+    const result = await putConditional(key, bytes, {
+      contentType: 'application/json',
+      ifMatch,
+      ifNoneMatch: prevHead === '' ? '*' : undefined,
+    })
+    if (result.status === 'conflict' || result.status === 'missing') {
+      throw new StorageSpaceError('manifest-conflict', `conditional manifest write ${result.status}`)
+    }
   }
 
   async publishOwn(
@@ -611,7 +697,7 @@ export class StorageSpace {
         if (changedBlobs) await this.saveLocal()
         throw new StorageSpaceError('blob-source-mismatch', `local bytes do not hash to ${hash.slice(0, 8)}; refusing to publish`)
       }
-      const sealed = await sealBlob(this.spaceKey, this.spaceId, bytes)
+      const sealed = await sealBlob(this.spaceKey, this.spaceId, bytes, { alg: this.compression })
       if (cached && cached !== sealed.blobId) {
         throw new StorageSpaceError('blob-id-mismatch', 'cached blob id does not match recomputed blob id')
       }
@@ -645,7 +731,7 @@ export class StorageSpace {
       blobIds,
     })
     const manifestKey = this.manifestKey(this.local.deviceId, sealed.name)
-    await this.store.put(manifestKey, sealed.bytes, { contentType: 'application/json' })
+    await this.putManifestConditional(manifestKey, sealed.bytes, prev)
 
     // 6) 唯一提交点成功后才更新本机发布记录
     this.local.lastRev = rev
