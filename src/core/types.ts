@@ -9,6 +9,8 @@ export interface FileMeta {
   mtime: number
   /** 已删除的墓碑：同步时用来把删除传到对面 */
   deleted?: boolean
+  /** 首次删除时间（毫秒戳）；墓碑合并/重复删除时保留最早值，不被后到墓碑刷新 */
+  deletedAt?: number
 }
 
 export type JsonRecord = Record<string, unknown>
@@ -335,6 +337,12 @@ export interface ConflictRecord {
   remoteMtime?: number
   /** 记录冲突里双方不一致的字段 */
   fields?: string[]
+  /** 最小子路径定位：记录冲突为记录 id（可带 `#field`），文件冲突为文件路径；空缺省等于整路径 */
+  subPath?: string
+  /** 同源指纹：同路径/子路径/两侧内容哈希一致即视为同一根因，用于跨轮次/跨 peer 去重与关闭同源副本 */
+  fingerprint?: string
+  /** 删除-修改冲突的首次删除时间（毫秒戳）；取最早墓碑，不以后到墓碑刷新 */
+  firstDeletedAt?: number
   status: 'open' | 'resolved'
   resolution?: 'local' | 'remote' | 'merge' | 'custom'
   resolvedAt?: number

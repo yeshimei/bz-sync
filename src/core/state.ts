@@ -32,7 +32,9 @@ export function setLocalFile(state: SyncState, path: string, meta: FileMeta | nu
   if (!meta) {
     const prev = state.files[path]
     if (!prev) return
-    state.files[path] = { hash: '', size: 0, mtime: Date.now(), deleted: true }
+    // 重复删除：保留最早删除时间，不被后到墓碑刷新；revive 时才清掉 deletedAt
+    const deletedAt = prev.deletedAt ?? Date.now()
+    state.files[path] = { hash: '', size: 0, mtime: Date.now(), deleted: true, deletedAt }
     state.rev += 1
     return
   }
@@ -42,7 +44,7 @@ export function setLocalFile(state: SyncState, path: string, meta: FileMeta | nu
     prev.mtime = meta.mtime
     return
   }
-  state.files[path] = { ...meta }
+  state.files[path] = { ...meta, ...(meta.deleted && prev?.deletedAt ? { deletedAt: prev.deletedAt } : {}) }
   state.rev += 1
 }
 
@@ -53,7 +55,10 @@ export function setLocalRecord(state: SyncState, collection: string, id: string,
     if (!bucket || !(id in bucket)) return
     delete bucket[id]
     if (!state.dataDeleted[collection]) state.dataDeleted[collection] = {}
-    state.dataDeleted[collection]![id] = Date.now()
+    // 重复删除：保留最早删除时间，不被后到墓碑刷新（删除-修改判断也以首次删除时间为准）
+    const existing = state.dataDeleted[collection]![id]
+    state.dataDeleted[collection]![id] =
+      typeof existing === 'number' && existing > 0 ? Math.min(existing, Date.now()) : Date.now()
     state.rev += 1
     return
   }
@@ -109,12 +114,60 @@ export function mergeAgreement(
   for (const [collection, bucket] of Object.entries(dataDeleted)) {
     if (!nextDeleted[collection]) nextDeleted[collection] = {}
     for (const [id, at] of Object.entries(bucket)) {
-      nextDeleted[collection]![id] = at
+      // 合并/重复删除保留最早删除时间，不被后到墓碑刷新
+      const prev = nextDeleted[collection]![id]
+      nextDeleted[collection]![id] = typeof prev === 'number' && prev > 0 ? Math.min(prev, at) : at
       // 已达成一致的删除必须同时从基线数据里摘掉：否则重加同一 id 会被误判成 delete-modify 冲突
       if (nextData[collection]) delete nextData[collection]![id]
     }
   }
   return { files: nextFiles, data: nextData, dataDeleted: nextDeleted }
+}
+
+/**
+ * 单趟合并两个墓碑桶：保留最早删除时间；O(n) 就地合并，不逐条克隆外层集合。
+ * 供引擎批量处理大批量墓碑时复用，避免 per-entry 展开造成 O(n²)。
+ */
+export function mergeTombstoneBucket(
+  existing: Record<string, number> | undefined,
+  incoming: Record<string, number>,
+): Record<string, number> {
+  const out: Record<string, number> = { ...(existing ?? {}) }
+  for (const [id, at] of Object.entries(incoming)) {
+    const prev = out[id]
+    out[id] = typeof prev === 'number' && prev > 0 ? Math.min(prev, at) : at
+  }
+  return out
+}
+
+/** 墓碑裁剪审计计数：记录桶条目数、本轮被复活摘掉的条目数 */
+export interface TombstoneAudit {
+  records: number
+  revived: number
+}
+
+/**
+ * 有界裁剪墓碑：按批次遍历（batchSize 控制单批处理量），单趟匹配存活记录，
+ * 复活的记录摘掉墓碑；只改本地状态，失败不丢已有墓碑。返回裁剪审计计数。
+ */
+export function pruneTombstonesBounded(state: SyncState, batchSize = 500): TombstoneAudit {
+  const audit: TombstoneAudit = { records: 0, revived: 0 }
+  const size = Math.max(1, Math.floor(batchSize))
+  for (const [collection, bucket] of Object.entries(state.dataDeleted)) {
+    const ids = Object.keys(bucket)
+    audit.records += ids.length
+    for (let i = 0; i < ids.length; i += size) {
+      const slice = ids.slice(i, i + size)
+      for (const id of slice) {
+        if (state.data[collection]?.[id]) {
+          delete bucket[id]
+          audit.revived += 1
+        }
+      }
+    }
+    if (Object.keys(bucket).length === 0) delete state.dataDeleted[collection]
+  }
+  return audit
 }
 
 /** 生成给对面 / 给界面的清单快照 */
@@ -154,14 +207,9 @@ export function isDeletedRecord(
   return Boolean(dataDeleted[collection]?.[id])
 }
 
-/** 清掉已达成一致的墓碑（双方都删除了就不必再记） */
+/** 清掉已达成一致的墓碑（双方都删除了就不必再记）；保留旧签名，内部走有界裁剪。 */
 export function pruneTombstones(state: SyncState): void {
-  for (const [collection, bucket] of Object.entries(state.dataDeleted)) {
-    for (const id of Object.keys(bucket)) {
-      if (state.data[collection]?.[id]) delete bucket[id]
-    }
-    if (Object.keys(bucket).length === 0) delete state.dataDeleted[collection]
-  }
+  pruneTombstonesBounded(state)
 }
 
 export type { JsonRecord }
