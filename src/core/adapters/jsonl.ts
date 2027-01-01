@@ -124,7 +124,7 @@ export function parseJsonArray(
   text: string,
   identityFields: string | readonly string[],
 ): ParsedSet {
-  const fields = Array.isArray(identityFields) ? [...identityFields] : [identityFields]
+  const fields: string[] = typeof identityFields === 'string' ? [identityFields] : [...identityFields]
   const empty = (): ParsedSet => ({ records: new Map(), order: [], valid: true, issues: [], preserved: [] })
   let value: unknown
   try {
