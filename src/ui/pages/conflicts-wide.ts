@@ -7,7 +7,7 @@
 
 import { utf8Decode, utf8Encode } from '../../core/bytes'
 import { mergeTexts, resolveMerge } from '../../core/merge3'
-import { fieldDiff } from '../../core/record'
+import { fieldDiff, fieldMatches } from '../../core/record'
 import { isTextPath } from '../../core/text'
 import { MAX_MERGE_BYTES, type ConflictRecord, type JsonRecord } from '../../core/types'
 import { ConflictDriftError } from '../../core/engine'
@@ -92,7 +92,7 @@ export function mountWideConflictsPage(
         const needed = c.fields ?? []
         for (const d of fieldDiff(parse(base), pl, pr)) {
           // 有明确冲突字段清单（JSON 文档类记录会先自动合并其它字段）时只为真正要决定的字段给默认值
-          if (needed.length > 0 && !needed.includes(d.field)) continue
+          if (needed.length > 0 && !fieldMatches(needed, d.field)) continue
           fieldChoices[d.field] = 'local'
         }
       }
@@ -240,7 +240,7 @@ export function mountWideConflictsPage(
         } else if (l && r) {
           canMerge = true
           const neededFields = c.fields ?? []
-          const diffs = fieldDiff(b, l, r).filter((d) => neededFields.length === 0 || neededFields.includes(d.field))
+          const diffs = fieldDiff(b, l, r).filter((d) => neededFields.length === 0 || fieldMatches(neededFields, d.field))
           const fieldWrap = h('div', { cls: 'bz-sync-dfields' })
           for (const diff of diffs) {
             const mkChoice = (side: 'local' | 'remote', label: string, val: unknown): HTMLElement => {

@@ -4,7 +4,7 @@
  */
 import { sha256 } from './hash'
 import { mergeTexts } from './merge3'
-import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord } from './record'
+import { canonical, hashRecord, mergeRecord, recordLabel, resolveRecord, type RecordLoser } from './record'
 import { normalizeVaultPath, shouldIgnore, type IgnoreOptions } from './path'
 import { planFiles, type PlanItem } from './planner'
 import {
@@ -244,6 +244,12 @@ export class SyncEngine {
   private storageUsageBytes = new Map<string, number>()
   /** 直连存储容量到线被拦下的明细（quota-guard） */
   private storageQuotaBlocked = new Map<string, { usedBytes: number; limitBytes: number; pendingBytes: number; pendingFiles: number }>()
+  /** 已落恢复中心的 LWW 落败值去重键（同 hash+路径不重复写入） */
+  private readonly persistedLoserKeys = new Set<string>()
+  /** 各存储配置最近一次远端 blob GC 时间（节流，best-effort） */
+  private readonly storageGcLastAt = new Map<string, number>()
+  /** 远端孤儿 blob GC 最小间隔（毫秒）：6 小时一轮，同步成功后顺带触发 */
+  private static readonly STORAGE_GC_INTERVAL_MS = 6 * 60 * 60 * 1000
 
   constructor(deps: EngineDeps) {
     this.deps = deps
@@ -299,7 +305,17 @@ export class SyncEngine {
   private async pruneTombstonesBatched(): Promise<void> {
     try {
       const audit = pruneTombstonesBounded(this.deps.state, TOMBSTONE_PRUNE_BATCH)
-      if (audit.revived > 0) await this.deps.saveState()
+      if (audit.revived > 0) {
+        await this.deps.saveState()
+        await this.ledger.append({
+          at: this.clock.now(),
+          peerId: this.deps.state.deviceId,
+          peerName: this.deps.settings().deviceName,
+          action: 'auto-merge',
+          result: 'info',
+          detail: `prune-tombstones scanned=${audit.records} revived=${audit.revived}`,
+        })
+      }
     } catch (error) {
       this.deps.log(`tombstone prune failed: ${error instanceof Error ? error.name : 'unknown'}`)
     }
@@ -1810,6 +1826,8 @@ export class SyncEngine {
         this.lastError = firstError
       }
       await this.deps.saveSettings()
+      // 条目 8：同步成功后节流触发一次远端孤儿 blob GC，best-effort，失败不影响本轮结果
+      if (report.ok) await this.maybeGcStorageBlobs(cfg, space)
       await this.ledger.append({
         at,
         peerId: report.peerId,
@@ -2594,11 +2612,29 @@ export class SyncEngine {
     // 删除-修改冲突：记录首次删除时间（本地墓碑优先；远端墓碑时间可选）
     const localMeta = this.deps.state.files[item.path]
     const firstDeletedAt = localMeta?.deleted ? localMeta.deletedAt : undefined
+    // 条目 24/16：文本文件冲突定位到冲突块行号（path#Lx-y），解决时只精准替换该块；
+    // 非文本 / 无法定位块时回退整路径，保持旧行为。
+    let subPath: string = item.path
+    if (isTextPath(item.path) && local && right) {
+      try {
+        const merged = mergeTexts(
+          base ? utf8Decode(base) : '',
+          utf8Decode(local),
+          utf8Decode(right),
+        )
+        if (merged.conflicts.length > 0) {
+          const ranges = merged.conflicts.map((block) => `L${block.baseStart + 1}-${block.baseEnd + 1}`)
+          subPath = `${item.path}#${ranges[0]}`
+        }
+      } catch {
+        subPath = item.path
+      }
+    }
     await this.conflicts.add(
       {
         kind: 'file',
         path: item.path,
-        subPath: item.path,
+        subPath,
         label: item.path.slice(item.path.lastIndexOf('/') + 1),
         reason: item.reason ?? 'both-modified',
         peerId: peer.id,
@@ -2758,6 +2794,98 @@ export class SyncEngine {
   }
 
   // ───────────────────────────── 数据 ─────────────────────────────
+
+  /**
+   * §19：消费记录合并产出的 LWW 落败值——reason==='timestamp' 的落败侧写进恢复中心：
+   * 落 blob + VersionStore 索引（source=merge/role=before），previewVersion 可回看；
+   * reason==='conflict' 的落败侧已随冲突记录保存，这里不重复写入。同 hash+路径去重。
+   */
+  private async persistMergeLosers(
+    set: DataRecordSet,
+    recordId: string,
+    losers: RecordLoser[] | undefined,
+    peer: PeerConfig | undefined,
+    batchId: string | undefined,
+  ): Promise<void> {
+    if (!losers || losers.length === 0) return
+    const now = this.clock.now()
+    for (const loser of losers) {
+      if (loser.reason !== 'timestamp') continue
+      const field = loser.field || ''
+      const envelope = {
+        kind: 'lww-loser' as const,
+        collection: set.key,
+        recordId,
+        field,
+        winner: loser.winner,
+        base: loser.base,
+        local: loser.local,
+        remote: loser.remote,
+        reason: loser.reason,
+        at: now,
+      }
+      const envelopeText = canonical(envelope)
+      const dedupKey = `${set.key}#${recordId}|${field}|${loser.winner}|${hashRecord(envelope)}`
+      if (this.persistedLoserKeys.has(dedupKey)) continue
+      const path = `${set.path}#${recordId}`
+      const bytes = utf8Encode(envelopeText)
+      const hash = sha256(bytes)
+      // 跨轮次兜底：同路径已有同 hash 版本则不再重复记索引（blob 也幂等）
+      const prior = this.versions.list(path).some((entry) => entry.hash === hash)
+      if (prior) {
+        this.persistedLoserKeys.add(dedupKey)
+        continue
+      }
+      await this.blobs.put(hash, bytes)
+      await this.versions.record({
+        path,
+        hash,
+        size: bytes.length,
+        mtime: now,
+        at: now,
+        source: 'merge',
+        role: 'before',
+        peerId: peer?.id,
+        peerName: peer?.name,
+        batchId,
+      })
+      this.persistedLoserKeys.add(dedupKey)
+      await this.ledger.append({
+        at: now,
+        peerId: peer?.id ?? this.deps.state.deviceId,
+        peerName: peer?.name ?? this.deps.settings().deviceName,
+        action: 'auto-merge',
+        path,
+        result: 'ok',
+        detail: `lww-loser ${field} winner=${loser.winner}`,
+      })
+    }
+  }
+
+  /**
+   * 条目 8：同步成功后节流触发一次远端孤儿 blob GC（best-effort）。
+   * 失败只记日志/台账，不影响本轮同步结果；不改 storage-space 布局。
+   */
+  private async maybeGcStorageBlobs(cfg: StorageConfig, space: StorageSpace | null): Promise<void> {
+    if (!space) return
+    const now = this.clock.now()
+    const last = this.storageGcLastAt.get(cfg.id) ?? 0
+    if (now - last < SyncEngine.STORAGE_GC_INTERVAL_MS) return
+    this.storageGcLastAt.set(cfg.id, now)
+    try {
+      const result = await space.gcOrphanBlobs()
+      await this.ledger.append({
+        at: now,
+        peerId: cfg.id,
+        peerName: cfg.name ?? cfg.id,
+        action: 'auto-merge',
+        result: 'info',
+        detail: `gc-orphans scanned=${result.scanned} deleted=${result.deleted} failed=${result.failed}`,
+      })
+    } catch (error) {
+      this.deps.log?.(`storage gc failed: ${storageErrorCode(error)}`)
+    }
+  }
 
   private async syncData(
     client: PeerTransport,
@@ -2931,6 +3059,8 @@ export class SyncEngine {
           dataBucket[id] = hash
           changed.add(id)
           await this.ledger.append(this.entry(peer, 'auto-merge', `${key}#${id}`, 'ok'))
+          // §19：消费 LWW 落败值进恢复中心（conflict 落败侧不在此重复）
+          await this.persistMergeLosers(set, id, merged.losers, peer, undefined)
         } else {
           const signature = this.recordConflictSignature(key, id, merged.conflicts)
           if (this.ignored.isIgnored(signature)) continue
@@ -2957,6 +3087,9 @@ export class SyncEngine {
             },
           )
           conflicts += 1
+          // 同条目中既有真冲突、又有时间戳决胜叶子时，LWW 落败值仍进恢复中心；
+          // reason==='conflict' 的落败侧随冲突记录保存，persistMergeLosers 内部跳过。
+          await this.persistMergeLosers(set, id, merged.losers, peer, undefined)
         }
       }
 

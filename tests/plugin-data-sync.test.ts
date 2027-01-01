@@ -66,7 +66,7 @@ describe('JSON 文档三方合并（插件数据自动合并）', () => {
 
     const remoteEdited = { items: [{ id: 'a', text: 'a+' }, { id: 'b', text: 'b' }] }
     const conflicted = mergeJsonDoc(base, local, remoteEdited)
-    expect(conflicted.conflicts).toEqual(['items'])
+    expect(conflicted.conflicts).toEqual(['items[id:id:a]'])
   })
 
   it('无法自动决定的同字段标量冲突冒泡为顶层字段，可按用户选择覆盖', () => {
@@ -79,12 +79,12 @@ describe('JSON 文档三方合并（插件数据自动合并）', () => {
     expect(resolveJsonDoc(base, local, remote, { title: 'local' }).title).toBe('v-local')
   })
 
-  it('深层部分冲突时：非冲突部分仍自动合并，选项只覆盖冲突顶层字段', () => {
+  it('深层部分冲突时：非冲突部分仍自动合并，选项只覆盖冲突子路径', () => {
     const base = { cfg: { a: 1, b: 1 } }
     const local = { cfg: { a: 2, b: 1 }, extra: 'L' }
     const remote = { cfg: { a: 3, b: 1 }, extra: 'R' }
     const res = mergeJsonDoc(base, local, remote)
-    expect(res.conflicts).toEqual(['cfg', 'extra'])
+    expect(res.conflicts).toEqual(['cfg.a', 'extra'])
     expect(resolveJsonDoc(base, local, remote, { extra: 'remote' })).toEqual({ cfg: { a: 2, b: 1 }, extra: 'R' })
   })
 })

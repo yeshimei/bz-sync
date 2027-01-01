@@ -5,11 +5,14 @@
  * 合并走三方递归合并（§17/§18/§28）：
  *  - 两边改的是不同字段 / 不同条目 → 自动合并，不打扰用户；
  *  - 对象数组按身份字段对齐（身份字段可配；缺稳定 id 时退内容指纹），条目内先做
- *    字段级三方合并，只有同一字段真冲突才冒泡；
+ *    字段级三方合并，只有同一叶子字段真冲突才冒泡；
  *  - 原始值 / 无身份对象数组按并集合并（确定顺序、去重），保留删除语义；
- *  - 两边同时新增同一条目 / 同一键 → 先递归深合并，冲突字段才上报；
+ *  - 两边同时新增同一条目 / 同一键 → 先递归深合并，冲突叶子才上报；
  *  - 时间戳决胜落败的整条 / 整字段不静默丢弃，记入 `losers` 供 engine 落恢复中心
  *    或冲突记录（§19）；返回结构新增字段全部可选，旧调用方不受影响。
+ *
+ * 冲突定位到最小子路径（对象 `a.b.c`；数组条目 `items[id:x].title`）；解决时
+ * 只精准覆盖该子路径，保留自动合并的兄弟字段 / 兄弟条目；旧顶层字段名仍兼容。
  *
  * 写回保持 JSON 原貌（缩进 / 换行 / 顶层 key 顺序尽量保留，§23）；写前复核磁盘
  * 哈希，发现外部并发改动先备份现状再拒绝覆盖。
@@ -50,9 +53,10 @@ export interface MergeLoser {
   reason: 'timestamp' | 'conflict'
 }
 
-interface MergeOutcome {
+interface DocOutcome {
   value: unknown
-  conflict: boolean
+  /** 冲突叶子路径（相对本次调用起点）；空数组 = 已自动合并 */
+  conflictPaths: string[][]
   losers: MergeLoser[]
 }
 
@@ -65,6 +69,15 @@ function stampOf(value: unknown): number {
       const t = Date.parse(v)
       if (Number.isFinite(t)) return t
     }
+  }
+  return 0
+}
+
+function stampToNum(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value) {
+    const t = Date.parse(value)
+    if (Number.isFinite(t)) return t
   }
   return 0
 }
@@ -111,6 +124,107 @@ function identityLabel(item: unknown, fields: readonly string[]): string | null 
   return fingerprintOf(item)
 }
 
+/** 数组条目在路径里的编码段：`[identityKey]`，与对象键段用点分隔。 */
+function arraySegment(key: string): string {
+  return `[${key}]`
+}
+
+/** 路径拼展示键：方括号条目段前不加点，输出 `items[id:x].title`。 */
+function joinDocPath(path: string[]): string {
+  return path
+    .map((seg, i) => (seg.startsWith('[') ? seg : i === 0 ? seg : `.${seg}`))
+    .join('')
+}
+
+/** 解析点分子路径：`[id:x]` 方括号段整体作为一段，内部不含点分隔。 */
+export function parseDocPath(key: string): string[] {
+  const out: string[] = []
+  let i = 0
+  let buf = ''
+  const flush = (): void => {
+    if (buf) {
+      out.push(buf)
+      buf = ''
+    }
+  }
+  while (i < key.length) {
+    const ch = key[i]
+    if (ch === '[') {
+      flush()
+      const end = key.indexOf(']', i)
+      if (end < 0) {
+        out.push(key.slice(i))
+        break
+      }
+      out.push(key.slice(i, end + 1))
+      i = end + 1
+    } else if (ch === '.') {
+      flush()
+      i += 1
+    } else {
+      buf += ch
+      i += 1
+    }
+  }
+  flush()
+  return out
+}
+
+function segmentIdentity(segment: string): string | null {
+  if (segment.startsWith('[') && segment.endsWith(']')) return segment.slice(1, -1)
+  return null
+}
+
+/** 沿路径取值；任一段落空返回 undefined。 */
+function getDocPath(obj: unknown, path: string[], fields: readonly string[]): unknown {
+  let cur = obj
+  for (const segment of path) {
+    if (segment.startsWith('[')) {
+      if (!Array.isArray(cur)) return undefined
+      const key = segmentIdentity(segment)
+      cur = cur.find((item, index) => identityKey(item, fields, index) === key)
+    } else {
+      if (!isPlainObject(cur)) return undefined
+      cur = cur[segment]
+    }
+  }
+  return cur
+}
+
+/** 沿路径写值；父链缺失时补对象；数组条目缺失时不新增（选择只作用于已有条目）。 */
+function setDocPath(root: Dict, path: string[], value: unknown, fields: readonly string[]): void {
+  let cur: unknown = root
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const segment = path[i]!
+    if (segment.startsWith('[')) {
+      if (!Array.isArray(cur)) return
+      const key = segmentIdentity(segment)
+      const next = cur.find((item, index) => identityKey(item, fields, index) === key)
+      if (!isPlainObject(next)) return
+      cur = next
+    } else {
+      if (!isPlainObject(cur)) return
+      const existing = cur[segment]
+      const next = isPlainObject(existing) ? existing : Array.isArray(existing) ? existing : {}
+      cur[segment] = next
+      cur = next
+    }
+  }
+  const last = path[path.length - 1]!
+  if (!isPlainObject(cur)) return
+  if (last.startsWith('[')) {
+    if (!Array.isArray(cur)) return
+    const key = segmentIdentity(last)
+    const index = cur.findIndex((item, idx) => identityKey(item, fields, idx) === key)
+    if (index < 0) return
+    if (value === undefined) cur.splice(index, 1)
+    else cur[index] = value
+    return
+  }
+  if (value === undefined) delete cur[last]
+  else cur[last] = value
+}
+
 function mergeValue(
   base: unknown,
   local: unknown,
@@ -118,38 +232,39 @@ function mergeValue(
   path: string[],
   identityFields: readonly string[],
   losers: MergeLoser[],
-): MergeOutcome {
-  if (deepEqual(local, remote)) return { value: local, conflict: false, losers }
-  if (deepEqual(local, base)) return { value: remote, conflict: false, losers }
-  if (deepEqual(remote, base)) return { value: local, conflict: false, losers }
+): DocOutcome {
+  const empty: DocOutcome = { value: local, conflictPaths: [], losers }
+  if (deepEqual(local, remote)) return empty
+  if (deepEqual(local, base)) return { value: remote, conflictPaths: [], losers }
+  if (deepEqual(remote, base)) return empty
 
-function stampToNum(value: unknown): number {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value) {
-    const t = Date.parse(value)
-    if (Number.isFinite(t)) return t
-  }
-  return 0
-}
-
-// §28：两边同时新增的对象先递归深合并，无冲突字段自动并进来
+  // §28：两边同时新增的对象先递归深合并，无冲突字段自动并进来
   if (isPlainObject(local) && isPlainObject(remote)) {
     const b = isPlainObject(base) ? base : {}
     const out: Dict = {}
-    let conflict = false
+    const conflictPaths: string[][] = []
     const keys = new Set([...Object.keys(b), ...Object.keys(local), ...Object.keys(remote)])
     for (const key of keys) {
+      // 一侧缺键视为该侧未改：跟着另一侧，不报冲突
+      if (!(key in remote)) {
+        out[key] = (local as Record<string, unknown>)[key]
+        continue
+      }
+      if (!(key in local)) {
+        out[key] = (remote as Record<string, unknown>)[key]
+        continue
+      }
       // 时间戳元字段不参与冲突判断：取较新值，避免把条目拖回整条 LWW
       if ((STAMP_FIELDS as readonly string[]).includes(key)) {
         const ts = Math.max(stampToNum(b[key]), stampToNum(local[key]), stampToNum(remote[key]))
         if (ts > 0) out[key] = ts
         continue
       }
-      const res = mergeValue(b[key], local[key], remote[key], [...path, key], identityFields, losers)
-      if (res.conflict) conflict = true
+      const res = mergeValue(b[key], (local as Record<string, unknown>)[key], (remote as Record<string, unknown>)[key], [...path, key], identityFields, losers)
+      conflictPaths.push(...res.conflictPaths)
       if (res.value !== undefined) out[key] = res.value
     }
-    return { value: out, conflict, losers }
+    return { value: out, conflictPaths, losers }
   }
 
   if (Array.isArray(local) && Array.isArray(remote)) {
@@ -166,7 +281,7 @@ function stampToNum(value: unknown): number {
     remote,
     reason: 'conflict',
   })
-  return { value: local, conflict: true, losers }
+  return { value: local, conflictPaths: [[...path]], losers }
 }
 
 function mergeArrays(
@@ -176,7 +291,7 @@ function mergeArrays(
   path: string[],
   identityFields: readonly string[],
   losers: MergeLoser[],
-): MergeOutcome {
+): DocOutcome {
   const bArr: unknown[] = Array.isArray(base) ? base : []
   const lArr: unknown[] = Array.isArray(local) ? local : []
   const rArr: unknown[] = Array.isArray(remote) ? remote : []
@@ -197,11 +312,12 @@ function mergeArrays(
   }
 
   const out: unknown[] = []
-  let conflict = false
+  const conflictPaths: string[][] = []
   for (const key of order) {
     const bv = bMap.get(key)
     const lv = lMap.get(key)
     const rv = rMap.get(key)
+    const seg = arraySegment(key)
     if (lv !== undefined && rv !== undefined) {
       if (deepEqual(lv, rv)) {
         out.push(lv)
@@ -216,8 +332,8 @@ function mergeArrays(
         continue
       }
       // §17：条目先做字段级三方合并，而不是按 updatedAt 整条覆盖
-      const res = mergeValue(bv, lv, rv, [...path, key], identityFields, losers)
-      if (!res.conflict) {
+      const res = mergeValue(bv, lv, rv, [...path, seg], identityFields, losers)
+      if (!res.conflictPaths.length) {
         if (res.value !== undefined) out.push(res.value)
         continue
       }
@@ -228,7 +344,7 @@ function mergeArrays(
         const winner: 'local' | 'remote' = tsL > tsR ? 'local' : 'remote'
         const picked = winner === 'local' ? lv : rv
         losers.push({
-          path: [...path, key],
+          path: [...path, seg],
           identity: identityLabel(lv, [...identityFields]),
           winner,
           base: bv ?? null,
@@ -238,7 +354,7 @@ function mergeArrays(
         })
         out.push(picked)
       } else {
-        conflict = true
+        for (const cp of res.conflictPaths) conflictPaths.push(cp)
         if (res.value !== undefined) out.push(res.value)
       }
       continue
@@ -247,8 +363,8 @@ function mergeArrays(
       if (bv === undefined) out.push(lv) // 本地新增
       else if (deepEqual(lv, bv)) continue // 对面删了，本机没改：跟着删
       else {
-        // 一边删除、另一边改过：删除-修改冲突
-        conflict = true
+        // 一边删除、另一边改过：删除-修改冲突，定位到条目（无法再细化到字段）
+        conflictPaths.push([...path, seg])
         out.push(lv)
       }
       continue
@@ -257,24 +373,24 @@ function mergeArrays(
       if (bv === undefined) out.push(rv)
       else if (deepEqual(rv, bv)) continue
       else {
-        conflict = true
+        conflictPaths.push([...path, seg])
         out.push(rv)
       }
     }
     // 两边都不在了：删除
   }
-  return { value: out, conflict, losers }
+  return { value: out, conflictPaths, losers }
 }
 
 export interface DocMerge {
   record: JsonRecord
-  /** 需要用户决定的顶层字段名（与冲突解决界面 / resolveRecord 口径一致） */
+  /** 需要用户决定的最小子路径（点分；旧数据为顶层字段名） */
   conflicts: string[]
   /** 时间戳决胜 / 冲突中落败的一侧（§19，可选；engine 可据此落恢复中心） */
   losers?: MergeLoser[]
 }
 
-/** 顶层按字段拆：每个顶层字段独立递归合并，冲突冒泡成顶层字段名 */
+/** 顶层按字段拆：每个顶层字段独立递归合并，冲突冒泡成最小子路径 */
 export function mergeJsonDoc(
   base: JsonRecord | undefined,
   local: JsonRecord,
@@ -292,13 +408,13 @@ export function mergeJsonDoc(
   const keys = new Set([...Object.keys(b), ...Object.keys(local), ...Object.keys(remote)])
   for (const key of keys) {
     const res = mergeValue(b[key], local[key], remote[key], [key], fields, losers)
-    if (res.conflict) conflicts.push(key)
+    for (const cp of res.conflictPaths) conflicts.push(joinDocPath(cp))
     if (res.value !== undefined) out[key] = res.value
   }
-  return { record: out, conflicts: conflicts.sort(), losers: losers.length ? losers : undefined }
+  return { record: out, conflicts: [...new Set(conflicts)].sort(), losers: losers.length ? losers : undefined }
 }
 
-/** 按用户选定的字段取舍（choices 为空时保留自动合并结果） */
+/** 按用户选定的子路径取舍（choices 为空时保留自动合并结果）；只覆盖所选子路径，保留兄弟字段。 */
 export function resolveJsonDoc(
   base: JsonRecord | undefined,
   local: JsonRecord,
@@ -306,12 +422,14 @@ export function resolveJsonDoc(
   choices: Record<string, 'local' | 'remote'>,
   identityFields?: readonly string[],
 ): JsonRecord {
-  const merged = mergeJsonDoc(base, local, remote, identityFields).record
+  const fields = identityFields ?? DEFAULT_IDENTITY_FIELDS
+  const merged = mergeJsonDoc(base, local, remote, fields).record
   const out: JsonRecord = { ...merged }
-  for (const [field, side] of Object.entries(choices)) {
-    const pick = side === 'local' ? local[field] : remote[field]
-    if (pick === undefined) delete out[field]
-    else out[field] = pick
+  for (const [choiceKey, side] of Object.entries(choices)) {
+    const path = parseDocPath(choiceKey)
+    if (path.length === 0) continue
+    const src = side === 'local' ? local : remote
+    setDocPath(out, path, getDocPath(src, path, fields), fields)
   }
   return out
 }
@@ -363,7 +481,7 @@ function detectFormat(text: string): DocFormat {
     const parsed: unknown = JSON.parse(text)
     if (isPlainObject(parsed)) keyOrder = Object.keys(parsed)
   } catch {
-    /* 坏文件：保留默认顺序，写前另有备份兜底 */
+    /* 坏文件：保留默认顺序 */
   }
   return { indent, trailingNewline, keyOrder }
 }
@@ -418,7 +536,7 @@ export class JsonDocAdapter implements DataAdapter {
           record: m.record,
           conflicts: m.conflicts,
           losers: m.losers?.map((l) => ({
-            field: l.path.join('.'),
+            field: joinDocPath(l.path),
             winner: l.winner,
             base: l.base,
             local: l.local,

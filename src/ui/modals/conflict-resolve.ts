@@ -9,7 +9,7 @@ import { utf8Decode, utf8Encode } from '../../core/bytes'
 import { mergeTexts, resolveMerge, type MergeResult } from '../../core/merge3'
 
 type MergedResult = MergeResult & { text: string }
-import { fieldDiff } from '../../core/record'
+import { fieldDiff, fieldMatches } from '../../core/record'
 import { splitLines, isTextPath } from '../../core/text'
 import { MAX_MERGE_BYTES, type ConflictRecord, type JsonRecord } from '../../core/types'
 import { ConflictDriftError } from '../../core/engine'
@@ -311,7 +311,7 @@ export class ConflictResolveModal extends BzsModal {
     const allDiffs = fieldDiff(sides.base, sides.local, sides.remote)
     // JSON 文档类记录：引擎已自动合并的字段不再让用户二选一，只展示真正需要决定的冲突字段
     const neededFields = this.conflict.fields ?? []
-    const diffs = neededFields.length > 0 ? allDiffs.filter((diff) => neededFields.includes(diff.field)) : allDiffs
+    const diffs = neededFields.length > 0 ? allDiffs.filter((diff) => fieldMatches(neededFields, diff.field)) : allDiffs
     const deepMerged = allDiffs.length - diffs.length
     this.fieldChoices = {}
     this.bodyEl.append(
@@ -424,7 +424,7 @@ function autoMergedCount(sides: ParsedSides): number {
   const conflicts = new Set(fieldDiff(sides.base, local, remote).map((diff) => diff.field))
   let count = 0
   for (const field of fields) {
-    if (conflicts.has(field)) continue
+    if ([...conflicts].some((c) => fieldMatches([field], c))) continue
     const l = JSON.stringify(local[field])
     const r = JSON.stringify(remote[field])
     const b = JSON.stringify(base[field])
