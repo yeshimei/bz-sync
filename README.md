@@ -1,8 +1,8 @@
 <div align="center">
   <p><img src="docs/images/cover.png" width="120" alt="bz sync 图标"></p>
   <h1>bz sync（同步）</h1>
-  <p><b>把你的库与 bz 全家桶插件数据，在多台设备之间安静同步。</b><br>
-  <sub>局域网或 P2P 直连；两边都改过的条目逐块交给你判断，不静默覆盖。</sub></p>
+  <p><b>多设备无感同步，块级冲突处理。</b><br>
+  <sub>支持局域网直连、P2P 跨网直连、Hub 加密中继、WebDAV、S3 存储空间，bz 全家桶深度适配。</sub></p>
 
   <p>
     <a href="https://obsidian.md"><img src="https://img.shields.io/badge/OBSIDIAN-%E2%89%A5%201.8.7-8a6a3a?style=flat-square&logo=obsidian&logoColor=white" alt="Obsidian 1.8.7+"></a>
@@ -158,8 +158,8 @@ bz-sync/
 <div align="center">
   <p><img src="docs/images/cover.png" width="120" alt="bz sync icon"></p>
   <h1>bz sync</h1>
-  <p><b>Keep your vault and bz plugin data in step across your devices — quietly.</b><br>
-  <sub>Over LAN or P2P. When both sides edited the same item, you pick block by block; nothing is silently overwritten.</sub></p>
+  <p><b>Seamless multi-device sync, block-level conflict resolution.</b><br>
+  <sub>LAN direct, P2P across networks, Hub encrypted relay, WebDAV and S3 storage — deeply tuned for the bz suite.</sub></p>
 
   <p>
     <a href="https://obsidian.md"><img src="https://img.shields.io/badge/OBSIDIAN-%E2%89%A5%201.8.7-8a6a3a?style=flat-square&logo=obsidian&logoColor=white" alt="Obsidian 1.8.7+"></a>
