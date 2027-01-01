@@ -67,6 +67,7 @@ import { previewVersionContent, type VersionPreview } from './version-preview'
 import type { RawHttpFn } from '../platform/raw-http'
 import { StorageDeviceTransport } from '../platform/storage-transport'
 import { parseSpaceCode } from '../platform/storage-crypto'
+import { checkQuotaFailClosed } from '../platform/storage-usage'
 import { createRemoteStore } from '../platform/storage-store'
 import { isValidStorageConfigId } from './settings'
 import {
@@ -1641,15 +1642,17 @@ export class SyncEngine {
       const maxFileBytes =
         Math.min(MAX_FILE_LIMIT_MB, Math.max(1, Math.floor(cfg.maxFileMB ?? DEFAULT_MAX_FILE_MB))) * 1024 * 1024
 
-      // 云端占用估算（对象清单大小之和；失败不影响本轮同步，只是不显示占用 / 不做配额闸）
+      // 云端占用：按全网 manifest 汇总 sizes（条目 9），不逐个 HEAD blob；汇总不可靠时置 undefined，配额闸 fail-closed
+      let usedBytes: number | undefined
       try {
-        const used = await space.usageBytes()
-        this.storageUsageBytes.set(cfg.id, used)
+        usedBytes = space.usageFromDevices(listing.devices).plaintextBytes
+        this.storageUsageBytes.set(cfg.id, usedBytes)
       } catch {
-        /* 占用估算失败：不阻塞同步 */
+        usedBytes = undefined
+        this.storageUsageBytes.delete(cfg.id)
       }
-      // 容量预算闸：已用 + 本轮待上传 > 配额（90% 保护线）→ 到线停住，不传任何东西，等用户排除大目录/换存储
-      const quotaBlocked = this.evaluateStorageQuota(cfg, space, listing, maxFileBytes)
+      // 容量预算闸：已用 + 本轮待上传 > 配额（90% 保护线）→ 到线停住；汇总不可靠也 fail-closed 停住
+      const quotaBlocked = this.evaluateStorageQuota(cfg, space, listing, maxFileBytes, usedBytes)
       if (quotaBlocked) {
         report.error = 'quota-guard'
         cfg.lastError = 'quota-guard'
@@ -1779,6 +1782,9 @@ export class SyncEngine {
             })
           }
           this.storageDevices.set(cfg.id, devices)
+          // 条目 13：self 游标（lastRev/lastHead/lastContentHash）由 StorageSpace.publishOwn
+          // 在远端 manifest 确认写入成功后才推进；失败抛错时不改游标，重启后按旧游标幂等重传，
+          // 不重复推进、不漏传。引擎侧不再往 state.peers 写合成 self peer（那是三方合并用的对端基线）。
           await this.ledger.append({
             at,
             peerId: report.peerId,
@@ -1861,15 +1867,17 @@ export class SyncEngine {
   }
 
   /**
-   * 直连存储容量预算闸：达到「配额 × 90% 保护线」就拦下本轮（含已用已达线的情况）。
+   * 直连存储容量预算闸（条目 9，fail-closed）：
+   * - 达到「配额 × 保护线」拦下本轮；
+   * - 配置了配额但 manifest 汇总不可靠（usedBytes=undefined）也拦下，不放行超额写入。
    * 返回非空表示被拦下；未配置配额或未到线时返回 null 并清掉旧的拦截记录。
-   * 注意：云端 blob 只增不减（共享 blob 不回收），所以按对象清单实际大小估算占用，给后续编辑留 10% 余量。
    */
   private evaluateStorageQuota(
     cfg: StorageConfig,
     space: StorageSpace,
     listing: StorageDeviceListing,
     maxFileBytes: number = Number.POSITIVE_INFINITY,
+    usedBytes?: number,
   ): { usedBytes: number; limitBytes: number; pendingBytes: number; pendingFiles: number } | null {
     const quotaMB = cfg.quotaMB
     if (typeof quotaMB !== 'number' || !Number.isFinite(quotaMB) || quotaMB <= 0) {
@@ -1877,15 +1885,23 @@ export class SyncEngine {
       return null
     }
     const limitBytes = Math.floor(quotaMB * 1024 * 1024)
-    const budget = Math.floor(limitBytes * STORAGE_QUOTA_GUARD_RATIO)
-    let usedBytes = this.storageUsageBytes.get(cfg.id)
-    if (usedBytes === undefined) return null
     const pending = this.estimatePendingUploadBytes(space, listing, maxFileBytes)
-    if (usedBytes + pending.bytes <= budget) {
+    const decision = checkQuotaFailClosed({
+      usedBytes,
+      pendingBytes: pending.bytes,
+      quotaBytes: limitBytes,
+      guardRatio: STORAGE_QUOTA_GUARD_RATIO,
+    })
+    if (decision.ok) {
       this.storageQuotaBlocked.delete(cfg.id)
       return null
     }
-    const info = { usedBytes, limitBytes, pendingBytes: pending.bytes, pendingFiles: pending.files }
+    const info = {
+      usedBytes: decision.usedBytes ?? 0,
+      limitBytes,
+      pendingBytes: pending.bytes,
+      pendingFiles: pending.files,
+    }
     this.storageQuotaBlocked.set(cfg.id, info)
     return info
   }

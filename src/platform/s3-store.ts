@@ -17,6 +17,8 @@ import {
   parseRetryAfter,
   withRetry,
   withTimeout,
+  type ConditionalPutOptions,
+  type PutConditionalResult,
   type RemoteErrorCode,
   type RemoteObject,
   type RemoteObjectMeta,
@@ -402,6 +404,54 @@ export class S3Store implements RemoteStore {
   async delete(key: string): Promise<void> {
     const clean = validateKey(key)
     await this.send('DELETE', this.objectUrl(clean), { ok: [200, 204], notFound: 'ok' })
+  }
+
+  /** 条件写：If-Match / If-None-Match（随 SigV4 签名）；412 → conflict，404 → missing。 */
+  async putConditional(
+    key: string,
+    bytes: Uint8Array,
+    opts: ConditionalPutOptions = {},
+  ): Promise<PutConditionalResult> {
+    const clean = validateKey(key)
+    const headers: Record<string, string> = {
+      'content-type': opts.contentType?.trim() || 'application/octet-stream',
+    }
+    if (opts.ifMatch) headers['If-Match'] = opts.ifMatch
+    else if (opts.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch
+    const response = await this.send('PUT', this.objectUrl(clean), {
+      body: bytes,
+      headers,
+      ok: [200, 201, 204, 412, 404],
+      notFound: 'null',
+    })
+    if (response.status === 412) return { status: 'conflict' }
+    if (response.status === 404) return { status: 'missing' }
+    return { status: 'written', etag: normalizeEtag(headerValue(response.headers, 'etag')) }
+  }
+
+  /** 半开区间 [start, end) 读取（S3 Range）；对象不存在 → null。 */
+  async getRange(key: string, start: number, end: number): Promise<RemoteObject | null> {
+    const clean = validateKey(key)
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+      throw new RemoteError('bad-key', 'range is invalid')
+    }
+    const response = await this.send('GET', this.objectUrl(clean), {
+      ok: [200, 206],
+      notFound: 'null',
+      headers: { Range: `bytes=${start}-${end - 1}` },
+    })
+    if (response.status === 404) return null
+    const modified = Date.parse(headerValue(response.headers, 'last-modified') ?? '')
+    const etag = normalizeEtag(headerValue(response.headers, 'etag'))
+    return {
+      meta: {
+        key: clean,
+        size: response.bytes.length,
+        mtime: Number.isFinite(modified) ? modified : 0,
+        ...(etag ? { etag } : {}),
+      },
+      bytes: response.bytes,
+    }
   }
 
   /** 写探针：PUT → GET 读回校验 → DELETE 清理（S3 无目录，不建目录）；读回不一致 → not-writable */

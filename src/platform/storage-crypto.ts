@@ -8,19 +8,31 @@
  * - `K_blob = HKDF(spaceKey, spaceIdBytes, 'bz-sync/v1/blob-enc|' + blobId)`；AES-256-GCM，12B 随机 IV，
  *   AAD = `bz-sync/v1/blob|spaceId|blobId`；信封 = `BZSB1`(5B) | iv(12B) | 密文+tag(16B)
  */
-import { concatBytes, fromBase64, toBase64, utf8Encode } from '../core/bytes'
+import { deflateSync, inflateSync } from 'fflate'
+
+import { bytesEqual, concatBytes, fromBase64, toBase64, utf8Encode } from '../core/bytes'
 import { randomBytes } from '../core/crypto'
 import { MAX_FILE_BYTES } from '../core/types'
 
 export const SPACE_CODE_PREFIX = 'BZS1'
 export const SPACE_ID_BYTES = 16
 export const SPACE_KEY_BYTES = 32
+/** 旧版无压缩信封魔数（明文直接进 AES-GCM）；保持只读以兼容旧 blob */
 export const BLOB_MAGIC = 'BZSB1'
+/** 版本化信封魔数：`BZSE1 | version(1B) | alg(1B) | iv(12B) | 密文+tag`，alg 标记压缩算法 */
+export const ENVELOPE_MAGIC = 'BZSE1'
 export const BLOB_IV_BYTES = 12
 /** blob 明文上限：与引擎单文件上限一致（64 MiB）；seal/open 都拒绝超限输入 */
 export const MAX_BLOB_BYTES = MAX_FILE_BYTES
 /** AES-GCM tag 长度（字节）；信封里密文 = 明文 + tag */
 const GCM_TAG_BYTES = 16
+/** 信封版本号；未知版本按 blob-format 拒绝（向前兼容由上层退回旧格式） */
+const ENVELOPE_VERSION = 1
+const ALG_NONE = 0
+const ALG_DEFLATE = 1
+
+/** 信封压缩算法标记：`none` = 明文直封（旧 BZSB1 兼容）；`deflate` = 先 deflate 再封 */
+export type EnvelopeCompression = 'none' | 'deflate'
 
 export type StorageCryptoErrorCode =
   | 'space-code-invalid'
@@ -182,11 +194,35 @@ export async function blobIdFor(spaceKey: Uint8Array, spaceId: string, plaintext
 export interface BlobSizeOptions {
   /** 明文上限（字节）；缺省/超过设计上限时按 MAX_FILE_BYTES（64MiB）。测试与按配置限流时可传更小的值 */
   limitBytes?: number
+  /** 信封压缩算法；缺省 'none'（旧 BZSB1 格式）。`deflate` 产出版本化 BZSE1 信封 */
+  alg?: EnvelopeCompression
+  /** 解压后明文上限（字节）；缺省 = limitBytes。防 zip bomb：解压产物超过即拒绝 */
+  maxPlaintextBytes?: number
 }
 
 function normalizeLimit(limitBytes: number | undefined): number {
   if (typeof limitBytes !== 'number' || !Number.isFinite(limitBytes)) return MAX_BLOB_BYTES
   return Math.max(0, Math.min(MAX_BLOB_BYTES, Math.floor(limitBytes)))
+}
+
+function algByte(alg: EnvelopeCompression): number {
+  return alg === 'deflate' ? ALG_DEFLATE : ALG_NONE
+}
+
+function decompressPayload(payload: Uint8Array, alg: EnvelopeCompression, maxPlaintext: number): Uint8Array {
+  if (alg === 'none') return payload
+  // 防 zip bomb：预先按上限+1 分配输出缓冲，填到缓冲长度即视为被截断/超限，拒绝解压结果。
+  const out = new Uint8Array(maxPlaintext + 1)
+  let inflated: Uint8Array
+  try {
+    inflated = inflateSync(payload, { out })
+  } catch {
+    throw new StorageCryptoError('blob-format', 'deflate payload is invalid')
+  }
+  if (inflated.length > maxPlaintext) {
+    throw new StorageCryptoError('blob-too-large', `decompressed plaintext exceeds ${maxPlaintext} bytes`)
+  }
+  return inflated
 }
 
 function blobIdKey(spaceKey: Uint8Array, spaceId: string, blobId: string): Promise<Uint8Array> {
@@ -197,7 +233,12 @@ function blobAad(spaceId: string, blobId: string): Uint8Array {
   return utf8Encode(`bz-sync/v1/blob|${spaceId}|${blobId}`)
 }
 
-/** 生成 `BZSB1 | iv(12B) | AES-256-GCM(明文)` 与对应 blobId。不吞加密过程中的非预期错误。 */
+/**
+ * 生成信封与对应 blobId。blobId 始终由原始明文派生（内容寻址，压缩与否不影响去重/寻址）。
+ * - alg='none'（缺省）：旧版 `BZSB1 | iv | GCM(明文)`，兼容旧存储。
+ * - alg='deflate'：版本化 `BZSE1 | version | alg | iv | GCM(deflate(明文))`。
+ * 不吞加密过程中的非预期错误。
+ */
 export async function sealBlob(
   spaceKey: Uint8Array,
   spaceId: string,
@@ -209,6 +250,8 @@ export async function sealBlob(
   if (plaintext.length > limit) {
     throw new StorageCryptoError('blob-too-large', `plaintext is ${plaintext.length} bytes (limit ${limit})`)
   }
+  const alg: EnvelopeCompression = opts.alg === 'deflate' ? 'deflate' : 'none'
+  const payload = alg === 'deflate' ? deflateSync(plaintext, { level: 6 }) : plaintext
   const blobId = await blobIdFor(spaceKey, spaceId, plaintext)
   const key = await blobIdKey(spaceKey, spaceId, blobId)
   const subtle = requireSubtle()
@@ -217,9 +260,19 @@ export async function sealBlob(
   const cipher = await subtle.encrypt(
     { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(blobAad(spaceId, blobId)), tagLength: 128 },
     imported,
-    toArrayBuffer(plaintext),
+    toArrayBuffer(payload),
   )
-  return { blobId, bytes: concatBytes([utf8Encode(BLOB_MAGIC), iv, new Uint8Array(cipher)]) }
+  const ct = new Uint8Array(cipher)
+  const bytes =
+    alg === 'none'
+      ? concatBytes([utf8Encode(BLOB_MAGIC), iv, ct])
+      : concatBytes([
+          utf8Encode(ENVELOPE_MAGIC),
+          new Uint8Array([ENVELOPE_VERSION, algByte(alg)]),
+          iv,
+          ct,
+        ])
+  return { blobId, bytes }
 }
 
 /**
@@ -235,20 +288,33 @@ export async function openBlob(
 ): Promise<Uint8Array> {
   const salt = assertSpace(spaceKey, spaceId)
   if (!isBlobId(blobId)) throw new StorageCryptoError('blob-format', 'blobId is not 64 lowercase hex')
-  const magic = utf8Encode(BLOB_MAGIC)
-  const headerBytes = magic.length + BLOB_IV_BYTES
-  const minBytes = headerBytes + GCM_TAG_BYTES
-  if (!(bytes instanceof Uint8Array) || bytes.length < minBytes) {
-    throw new StorageCryptoError('blob-format', 'blob is shorter than BZSB1 header + tag')
+  if (!(bytes instanceof Uint8Array)) throw new StorageCryptoError('blob-format', 'blob is not a byte array')
+
+  const legacyMagic = utf8Encode(BLOB_MAGIC)
+  const envelopeMagic = utf8Encode(ENVELOPE_MAGIC)
+  let alg: EnvelopeCompression = 'none'
+  let headerBytes: number
+  if (bytes.length >= legacyMagic.length && bytesEqual(bytes.subarray(0, legacyMagic.length), legacyMagic)) {
+    headerBytes = legacyMagic.length + BLOB_IV_BYTES
+  } else if (bytes.length >= envelopeMagic.length + 2 && bytesEqual(bytes.subarray(0, envelopeMagic.length), envelopeMagic)) {
+    const version = bytes[envelopeMagic.length]!
+    const algTag = bytes[envelopeMagic.length + 1]!
+    if (version !== ENVELOPE_VERSION) throw new StorageCryptoError('blob-format', `unsupported envelope version ${version}`)
+    if (algTag === ALG_DEFLATE) alg = 'deflate'
+    else if (algTag !== ALG_NONE) throw new StorageCryptoError('blob-format', `unsupported compression alg ${algTag}`)
+    headerBytes = envelopeMagic.length + 2 + BLOB_IV_BYTES
+  } else {
+    throw new StorageCryptoError('blob-format', 'blob has a bad magic')
   }
-  for (let i = 0; i < magic.length; i += 1) {
-    if (bytes[i] !== magic[i]) throw new StorageCryptoError('blob-format', 'blob has a bad magic')
-  }
+
   const limit = normalizeLimit(opts.limitBytes)
-  if (bytes.length - minBytes > limit) {
+  const maxPlaintext = normalizeLimit(opts.maxPlaintextBytes ?? limit)
+  const minBytes = headerBytes + GCM_TAG_BYTES
+  if (bytes.length < minBytes) throw new StorageCryptoError('blob-format', 'blob is shorter than header + tag')
+  if (alg === 'none' && bytes.length - minBytes > limit) {
     throw new StorageCryptoError('blob-too-large', `ciphertext is ${bytes.length - minBytes} bytes of plaintext (limit ${limit})`)
   }
-  const iv = bytes.subarray(magic.length, headerBytes)
+  const iv = bytes.subarray(headerBytes - BLOB_IV_BYTES, headerBytes)
   const cipher = bytes.subarray(headerBytes)
   const key = await blobIdKey(spaceKey, spaceId, blobId)
   const subtle = requireSubtle()
@@ -264,7 +330,8 @@ export async function openBlob(
     // 只吞 AES-GCM 的认证/解密失败（错 key、错 AAD、密文被改）；前面的格式与密钥派生错误不在此列。
     throw new StorageCryptoError('blob-decrypt', 'blob decryption failed')
   }
-  const plaintext = new Uint8Array(decrypted)
+  const payload = new Uint8Array(decrypted)
+  const plaintext = decompressPayload(payload, alg, maxPlaintext)
   if (plaintext.length > limit) {
     throw new StorageCryptoError('blob-too-large', `plaintext is ${plaintext.length} bytes (limit ${limit})`)
   }
