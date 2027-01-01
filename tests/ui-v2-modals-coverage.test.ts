@@ -513,7 +513,7 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
     close()
   })
 
-  it('AddDeviceModal step 1 lists five ways and every method step renders its own body and footer', async () => {
+  it('AddDeviceModal step 1 lists four ways and every method step renders its own body and footer', async () => {
     vi.spyOn(LanPairModal.prototype, 'open').mockImplementation(() => undefined)
     const spaceCode = `BZS1.${Buffer.alloc(16, 7).toString('base64url')}.${Buffer.alloc(32, 8).toString('base64url')}`
     const hubLink = buildHubInviteLink({
@@ -525,11 +525,11 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
       vk: Buffer.alloc(32, 9).toString('base64url'),
       expiresAt: NOW + 600000,
     })
-    for (const initialMethod of ['nearby', 'scan', 'code', 'hub', 'storage'] as const) {
+    for (const initialMethod of ['nearby', 'code', 'hub', 'storage'] as const) {
       const host = makeHost()
       const ctx = makeCtx(host)
       const onPaired = vi.fn()
-      const m = new AddDeviceModal(ctx, { initialMethod, onPaired, getUserMedia: null, barcodeDetector: null })
+      const m = new AddDeviceModal(ctx, { initialMethod, onPaired })
       const { el, close } = mountModal(m)
       await flush()
       expect(el.querySelector('.bz-sync-add-stepper')).toBeTruthy()
@@ -565,19 +565,15 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
         expect(el.textContent).toContain(uiT('addWizard.doneStorageTitle' as never))
         expect(onPaired).toHaveBeenCalled()
       }
-      if (initialMethod === 'scan') {
-        expect(el.textContent).toContain(uiT('pair.qrCameraUnsupported' as never))
-        expect(el.querySelectorAll('.bz-sync-add-found, .bz-sync-add-scan, .bz-sync-add-otp, .bz-sync-add-card').length).toBeGreaterThan(0)
-      }
       expect(el.textContent?.length).toBeGreaterThan(10)
       close()
     }
-    // step 1：五种方式卡齐全，点卡片可进入第二步
+    // step 1：四种方式卡齐全（应用内扫码已删除），点卡片可进入第二步
     const host = makeHost()
-    const m = new AddDeviceModal(makeCtx(host), { getUserMedia: null, barcodeDetector: null })
+    const m = new AddDeviceModal(makeCtx(host))
     const { el } = mountModal(m)
     await flush()
-    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(5)
+    expect(el.querySelectorAll('.bz-sync-add-way').length).toBe(4)
     const storageWay = Array.from(el.querySelectorAll<HTMLButtonElement>('.bz-sync-add-way')).find((b) =>
       (b.textContent || '').includes(uiT('addWizard.way.storage' as never)),
     )

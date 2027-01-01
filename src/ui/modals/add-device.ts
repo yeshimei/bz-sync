@@ -1,9 +1,9 @@
 /* ============================================================
  * bz sync · 添加设备三步向导弹窗
  *
- * 1 选择方式：五种方式（附近局域网 / 扫一扫 / 配对码与地址 / Hub 邀请 / 存储空间码）
+ * 1 选择方式：四种方式（附近局域网 / 配对码与地址 / Hub 邀请 / 存储空间码）
  *   + 本机配对码条 + 底部通栏「查看本机二维码」；
- * 2 配对验证：按所选方式展示对应表单 / 取景框 / 预览卡；
+ * 2 配对验证：按所选方式展示对应表单 / 预览卡；
  * 3 完成：摘要 + 查看设备 / 立即同步。
  * 行为接 host 真实方法；地址+六位码配对走 hello → WS 配对，失败回落 HTTP → addPeer。
  * ============================================================ */
@@ -31,16 +31,11 @@ import {
   iconEl,
   segmentedTabs,
 } from '../kit'
-import {
-  defaultDecodeImageData,
-  QrCameraScanner,
-  type BarcodeDetectorCtor,
-} from './qr-camera'
 
-export type AddDeviceMethod = 'nearby' | 'scan' | 'code' | 'hub' | 'storage'
+export type AddDeviceMethod = 'nearby' | 'code' | 'hub' | 'storage'
 type WizardStep = 1 | 2 | 3
 type StatusKind = 'error' | 'ok' | 'muted'
-type PeerVia = 'lan' | 'code' | 'scan'
+type PeerVia = 'lan' | 'code'
 
 type DoneInfo =
   | { kind: 'peer'; name: string; address: string; platform?: string; peerId?: string; via: PeerVia }
@@ -52,15 +47,10 @@ export interface AddDeviceOptions {
   onPaired?: () => void
   /** 直接进入某个方式的第二步（测试 / 深链用）；默认从第一步「选择方式」开始。 */
   initialMethod?: AddDeviceMethod
-  /** 测试注入：扫码相机与解码器 */
-  getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | null
-  barcodeDetector?: BarcodeDetectorCtor | null
-  decodeImageData?: (data: ImageData) => string | null | undefined
 }
 
 const WAYS: Array<{ id: AddDeviceMethod; icon: string; titleKey: string; subKey: string }> = [
   { id: 'nearby', icon: 'wifi', titleKey: 'addWizard.way.nearby', subKey: 'addWizard.way.nearbySub' },
-  { id: 'scan', icon: 'scan-line', titleKey: 'addWizard.way.scan', subKey: 'addWizard.way.scanSub' },
   { id: 'code', icon: 'key-round', titleKey: 'addWizard.way.code', subKey: 'addWizard.way.codeSub' },
   { id: 'hub', icon: 'server', titleKey: 'addWizard.way.hub', subKey: 'addWizard.way.hubSub' },
   { id: 'storage', icon: 'cloud', titleKey: 'addWizard.way.storage', subKey: 'addWizard.way.storageSub' },
@@ -68,7 +58,6 @@ const WAYS: Array<{ id: AddDeviceMethod; icon: string; titleKey: string; subKey:
 
 const METHOD_META: Record<AddDeviceMethod, { icon: string; titleKey: string }> = {
   nearby: { icon: 'wifi', titleKey: 'addWizard.way.nearby' },
-  scan: { icon: 'scan-line', titleKey: 'addWizard.way.scan' },
   code: { icon: 'key-round', titleKey: 'addWizard.way.code' },
   hub: { icon: 'server', titleKey: 'addWizard.way.hub' },
   storage: { icon: 'cloud', titleKey: 'addWizard.way.storage' },
@@ -93,10 +82,6 @@ export class AddDeviceModal extends BzsModal {
   private timer: number | null = null
   private lastNearbySignature = ''
   private lastDiscoveryKickAt = 0
-  private scanner: QrCameraScanner | null = null
-  private scanVideoEl: HTMLVideoElement | null = null
-  private scanStatusEl: HTMLElement | null = null
-  private albumInput: HTMLInputElement | null = null
 
   constructor(ctx: PageCtx, options: AddDeviceOptions = {}) {
     super(ctx.app, {
@@ -118,14 +103,12 @@ export class AddDeviceModal extends BzsModal {
     }
     this.render()
     if (this.step === 2 && this.method === 'nearby') this.triggerDiscovery()
-    if (this.step === 2 && this.method === 'scan') this.startScan()
     this.timer = window.setInterval(() => this.refreshState(), 1000)
   }
 
   override onClose(): void {
     if (this.timer !== null) window.clearInterval(this.timer)
     this.timer = null
-    this.stopScan()
     super.onClose()
   }
 
@@ -189,27 +172,20 @@ export class AddDeviceModal extends BzsModal {
   }
 
   private openMethod(method: AddDeviceMethod): void {
-    this.stopScan()
     this.method = method
     this.step = 2
     this.prepareMethod()
     this.render()
-    if (method === 'nearby') {
-      this.triggerDiscovery()
-    } else if (method === 'scan') {
-      this.startScan()
-    }
+    if (method === 'nearby') this.triggerDiscovery()
   }
 
   private goStep1(): void {
-    this.stopScan()
     this.step = 1
     this.status = null
     this.render()
   }
 
   private enterDone(info: DoneInfo): void {
-    this.stopScan()
     this.done = info
     this.step = 3
     this.status = null
@@ -373,11 +349,10 @@ export class AddDeviceModal extends BzsModal {
   private renderStep2(): void {
     this.bodyEl.append(this.methodBar())
     if (this.method === 'nearby') this.renderNearby()
-    else if (this.method === 'scan') this.renderScan()
     else if (this.method === 'code') this.renderCode()
     else if (this.method === 'hub') this.renderHub()
     else this.renderStorage()
-    if (this.status && this.method !== 'scan') this.appendStatus()
+    if (this.status) this.appendStatus()
   }
 
   private appendStatus(): void {
@@ -477,49 +452,6 @@ export class AddDeviceModal extends BzsModal {
       )
     }
     this.bodyEl.append(h('p', { cls: 'bz-sync-add-hint', text: t('addWizard.nearbyHint') }))
-  }
-
-  private renderScan(): void {
-    const { t } = this.ctx
-    const video = h('video', { cls: 'bz-sync-add-scan-video' })
-    video.autoplay = true
-    video.muted = true
-    video.setAttribute('playsinline', '')
-    this.scanVideoEl = video
-    this.scanStatusEl = h('span', { text: t('addWizard.scanHint') })
-    const albumInput = h('input', {
-      cls: 'bz-sync-add-file',
-      attr: { type: 'file', accept: 'image/*' },
-      events: {
-        change: (event) => {
-          const input = event.target as HTMLInputElement
-          const file = input.files?.[0] ?? null
-          input.value = ''
-          void this.onPickAlbum(file)
-        },
-      },
-    })
-    this.albumInput = albumInput
-    this.bodyEl.append(
-      h('div', {
-        cls: 'bz-sync-add-scan',
-        children: [
-          video,
-          h('span', { cls: 'bz-sync-add-scan-ico', children: [iconEl('qr-code')] }),
-          h('span', { cls: 'bz-sync-add-corner tl' }),
-          h('span', { cls: 'bz-sync-add-corner tr' }),
-          h('span', { cls: 'bz-sync-add-corner bl' }),
-          h('span', { cls: 'bz-sync-add-corner br' }),
-          h('span', { cls: 'bz-sync-add-scanline' }),
-        ],
-      }),
-      h('p', {
-        cls: 'bz-sync-add-scan-status',
-        children: [h('span', { cls: 'bz-sync-add-pulse' }), this.scanStatusEl],
-      }),
-      h('p', { cls: 'bz-sync-add-hint bz-sync-add-center', text: t('addWizard.scanNote') }),
-      albumInput,
-    )
   }
 
   private renderCode(): void {
@@ -849,21 +781,6 @@ export class AddDeviceModal extends BzsModal {
       ])
       return
     }
-    if (this.method === 'scan') {
-      this.setFooter([
-        vBtn(t('addWizard.pickAlbum'), {
-          icon: 'image',
-          grow: true,
-          onClick: () => this.albumInput?.click(),
-        }),
-        vBtn(t('addWizard.manualCode'), {
-          icon: 'keyboard',
-          grow: true,
-          onClick: () => this.openMethod('code'),
-        }),
-      ])
-      return
-    }
     if (this.method === 'code') {
       this.setFooter([
         vBtn(t('action.connect'), {
@@ -916,123 +833,6 @@ export class AddDeviceModal extends BzsModal {
   }
 
   // ───────────────────────────── 交互行为 ─────────────────────────────
-
-  private setScanStatus(message: string): void {
-    if (this.scanStatusEl) this.scanStatusEl.textContent = message
-  }
-
-  private startScan(): void {
-    if (this.scanner || !this.scanVideoEl) return
-    const { t } = this.ctx
-    const scanner = new QrCameraScanner({
-      video: this.scanVideoEl,
-      getUserMedia: this.opts.getUserMedia,
-      barcodeDetector: this.opts.barcodeDetector,
-      decodeImageData: this.opts.decodeImageData,
-      onCode: (raw) => {
-        if (!this.busy) void this.submitScannedLink(raw)
-      },
-      onStatus: (status) => {
-        if (this.step !== 2 || this.method !== 'scan') return
-        if (status === 'unsupported') this.setScanStatus(t('pair.qrCameraUnsupported'))
-        else if (status === 'denied') this.setScanStatus(t('pair.qrCameraDenied'))
-        else if (status === 'scanning' && !this.busy) this.setScanStatus(t('addWizard.scanHint'))
-      },
-    })
-    this.scanner = scanner
-    void scanner.start()
-  }
-
-  private stopScan(): void {
-    this.scanner?.stop()
-    this.scanner = null
-    this.scanVideoEl = null
-    this.scanStatusEl = null
-    this.albumInput = null
-  }
-
-  private async submitScannedLink(raw: string): Promise<void> {
-    const { host, t } = this.ctx
-    const link = raw.trim()
-    if (!link || this.busy) return
-    if (!host.pairFromLink) {
-      this.setScanStatus(t('pair.qrScanInvalid'))
-      return
-    }
-    this.busy = true
-    this.scanner?.suspend()
-    this.setScanStatus(t('pair.connecting'))
-    try {
-      const before = new Set(host.settings.peers.map((peer) => peer.id))
-      const result = await host.pairFromLink(link)
-      if (this.step !== 2 || this.method !== 'scan') return
-      if (result.ok) {
-        const added = host.settings.peers.find((peer) => !before.has(peer.id))
-        this.finishPeer(
-          added
-            ? { name: added.name, address: added.address, platform: added.platform, peerId: added.id }
-            : {},
-          'scan',
-        )
-      } else {
-        this.setScanStatus(result.error || t('pair.qrScanInvalid'))
-      }
-    } catch (error) {
-      if (this.step === 2 && this.method === 'scan') {
-        this.setScanStatus(error instanceof Error && error.message ? error.message : t('pair.qrScanInvalid'))
-      }
-    } finally {
-      this.busy = false
-      if (this.scanner) this.scanner.resume()
-    }
-  }
-
-  private async onPickAlbum(file: File | null): Promise<void> {
-    if (!file || this.busy) return
-    const { t } = this.ctx
-    this.setScanStatus(t('addWizard.scanReading'))
-    const raw = await this.decodeImageFile(file)
-    if (this.step !== 2 || this.method !== 'scan') return
-    if (!raw) {
-      this.setScanStatus(t('addWizard.pickAlbumFail'))
-      return
-    }
-    await this.submitScannedLink(raw)
-  }
-
-  /** 从相册图片解码二维码：优先 BarcodeDetector，缺失时用页面内 jsQR。 */
-  private async decodeImageFile(file: File): Promise<string | null> {
-    try {
-      if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null
-      const url = URL.createObjectURL(file)
-      try {
-        const img = new Image()
-        await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve()
-          img.onerror = () => reject(new Error('image-load-failed'))
-          img.src = url
-        })
-        const naturalW = img.naturalWidth || img.width || 1
-        const naturalH = img.naturalHeight || img.height || 1
-        const scale = Math.min(1, 1024 / Math.max(naturalW, naturalH))
-        const width = Math.max(1, Math.round(naturalW * scale))
-        const height = Math.max(1, Math.round(naturalH * scale))
-        const canvas = createEl('canvas')
-        canvas.width = width
-        canvas.height = height
-        const ctx = canvas.getContext('2d', { willReadFrequently: true })
-        if (!ctx) return null
-        ctx.drawImage(img, 0, 0, width, height)
-        const decode = this.opts.decodeImageData ?? defaultDecodeImageData
-        const decoded = decode(ctx.getImageData(0, 0, width, height)) ?? null
-        return decoded?.trim() ? decoded.trim() : null
-      } finally {
-        URL.revokeObjectURL(url)
-      }
-    } catch {
-      return null
-    }
-  }
 
   private async joinHub(): Promise<void> {
     const { host, t } = this.ctx

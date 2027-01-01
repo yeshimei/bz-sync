@@ -6509,3 +6509,43 @@ body.is-mobile .bz-sync-chgn-mtools .bz-sync-chgn-count { top: -6px; right: -7px
   background-color: var(--bz-sync-surface);
 }
 .bz-sync-conf-batch-text { font-size: 12.5px; line-height: 1.5; color: var(--bz-sync-muted); }
+
+/* ═══════════════ 2027-01-01 全页真机走查修复 ═══════════════ */
+
+/* 窄屏/手机总览卡片底部操作区（如「存储与远端」添加直连存储/空间配对）：
+   补齐内边距和分隔线，避免按钮贴边、被卡片 overflow 裁切。 */
+.bz-sync-vcard > .bz-sync-vcard-footbtns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--bz-sync-line);
+  background-color: var(--bz-sync-sunken);
+}
+.bz-sync-vcard > .bz-sync-vcard-footbtns > .bz-sync-vbtn {
+  margin: 0;
+}
+
+/* 宽屏设置：后置的双列规则会覆盖容器查询，导致 981px 宽壳里授权卡被压到 136px、
+   按钮溢出重叠。这里按容器宽度把右面板与授权双列收回单列，并略收窄分组栏。 */
+@container bzsyncshell (max-width: 980px) {
+  .bz-sync-shell.bz-sync-dwide .bz-sync-setlayout {
+    grid-template-columns: 208px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .bz-sync-shell.bz-sync-dwide .bz-sync-dsetpanel-grid,
+  .bz-sync-shell.bz-sync-dwide .bz-sync-dlic-grid,
+  .bz-sync-shell.bz-sync-dwide .bz-sync-dsetov-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 添加设备「存储空间码」步骤：存储选择芯片在手机宽度下换行排布，避免横向滚动条与右侧裁字。 */
+.bz-sync-add-picker .bz-sync-tabs {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  row-gap: 4px;
+}
+.bz-sync-tabs { scrollbar-width: none; -ms-overflow-style: none; }
+.bz-sync-tabs::-webkit-scrollbar { display: none; }

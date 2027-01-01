@@ -591,8 +591,8 @@ describe('Modal per-button fresh-instance sweep to hit remaining callbacks', () 
     await flush(2)
   }, 20000)
 
-  it('AddDeviceModal per-method sweep for nearby/scan/code/hub/storage branches', async () => {
-    for (const method of ['nearby', 'scan', 'code', 'hub', 'storage'] as const) {
+  it('AddDeviceModal per-method sweep for nearby/code/hub/storage branches', async () => {
+    for (const method of ['nearby', 'code', 'hub', 'storage'] as const) {
       await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost()), { initialMethod: method, onPaired: vi.fn() }), 20)
       await sweepButtons(() => new AddDeviceModal(makeCtx(makeHost()), { initialMethod: method }), 20)
     }
