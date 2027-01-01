@@ -24,13 +24,17 @@ export interface DataRecordSet {
   fileHash: string
   mtime: number
   error?: string
+  /** 解析时未能归位、写回需原样保留的原始行（JSONL 坏行容错，§22） */
+  preservedLines?: string[]
+  /** 解析问题明细（行号 / 错误码 / 原文），供计数与明细展示 */
+  issues?: Array<{ line: number; code: string; raw: string }>
   /** 自定义记录合并（bz reader 的笔记数组要按条并集，不能整字段覆盖） */
   mergeRecord?: (
     base: JsonRecord | undefined,
     local: JsonRecord,
     remote: JsonRecord,
     timestampField?: string,
-  ) => { record: JsonRecord; conflicts: string[] }
+  ) => { record: JsonRecord; conflicts: string[]; losers?: import('../record').RecordLoser[] }
   /** 自定义记录标题（书的标题在 meta.title 里） */
   labelOf?: (record: JsonRecord | undefined, id: string) => string
   /** 自定义冲突解决（保留自动合并结果，只按 choices 覆盖用户点选的顶层字段） */
@@ -162,6 +166,8 @@ export class BillAdapter implements DataAdapter {
         fileHash: sha256(bytes),
         mtime: entry.mtime,
         error: parsed.error,
+        preservedLines: parsed.preserved,
+        issues: parsed.issues,
       }
       out.push(set)
     }
@@ -174,7 +180,7 @@ export class BillAdapter implements DataAdapter {
     records: Map<string, JsonRecord>,
     order: string[],
   ): Promise<void> {
-    const text = serializeJsonl(records, order)
+    const text = serializeJsonl(records, order, set.preservedLines ?? [])
     const bytes = utf8Encode(text)
     const temp = `${set.path}.bz-sync-tmp`
     await port.mkdir(set.path.slice(0, Math.max(0, set.path.lastIndexOf('/'))))

@@ -628,6 +628,13 @@ export const zh = {
   'hub.err.vaultExists': "同名 Hub 空间已存在（vault-exists）",
   'hub.err.deviceExists': "设备 ID 已在 Hub 注册（device-exists），请换用新的邀请或连接方式",
   'hub.err.generic': "Hub 请求失败（{code}）",
+
+  'sync.data.badJson': "数据文件不是有效 JSON，已跳过自动合并：{path}",
+  'sync.data.badJsonlLine': "第 {line} 行不是有效记录，已跳过（其余记录保留）",
+  'sync.data.notObjectLine': "第 {line} 行不是对象记录，已跳过",
+  'sync.data.missingIdLine': "第 {line} 行缺少身份字段，已跳过",
+  'sync.data.parseIssues': "{count} 条记录未能解析，已原样保留待人工核对",
+  'sync.data.concurrentModified': "文件被其它程序改动，已备份后跳过写入，避免覆盖",
 } as const
 
 export type I18nKey = keyof typeof zh
@@ -1261,6 +1268,13 @@ export const en: Record<I18nKey, string> = {
   'hub.err.vaultExists': "Vault already exists on Hub (vault-exists)",
   'hub.err.deviceExists': "Device ID already registered on Hub — use a fresh invite",
   'hub.err.generic': "Hub request failed ({code})",
+
+  'sync.data.badJson': "The data file is not valid JSON; auto-merge skipped: {path}",
+  'sync.data.badJsonlLine': "Line {line} is not a valid record; skipped (other records kept)",
+  'sync.data.notObjectLine': "Line {line} is not an object record; skipped",
+  'sync.data.missingIdLine': "Line {line} has no identity field; skipped",
+  'sync.data.parseIssues': "{count} records could not be parsed and were kept as-is for review",
+  'sync.data.concurrentModified': "The file changed elsewhere; it was backed up and the write was skipped to avoid overwriting",
 }
 
 export type Lang = 'zh' | 'en'
