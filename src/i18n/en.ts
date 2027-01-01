@@ -91,6 +91,7 @@ export const en: Record<string, string> = {
   'conflicts.reason.add': 'Created on both sides',
   'conflicts.reason.field': 'Same field, different values',
   'conflicts.from': 'From {name}',
+  'conflicts.drift': 'The content changed after this conflict opened. Reload before resolving to avoid overwriting newer changes.',
 
   /* 版本 */
   'versions.title': 'Versions',

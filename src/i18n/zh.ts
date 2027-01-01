@@ -92,6 +92,7 @@ export const zh: Record<string, string> = {
   'conflicts.reason.add': '两边各建了一份',
   'conflicts.reason.field': '同一字段不同值',
   'conflicts.from': '来自 {name}',
+  'conflicts.drift': '内容在打开后已被改动，请重新加载后再解决，以免覆盖新改动。',
 
   /* 版本 */
   'versions.title': '版本',

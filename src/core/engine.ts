@@ -23,6 +23,7 @@ import { markPeerAddressGood, peerAddressCandidates } from './peer-address'
 import {
   emptyState,
   mergeAgreement,
+  pruneTombstonesBounded,
   setLocalFile,
   setLocalRecord,
   setPeerBase,
@@ -55,7 +56,7 @@ import { ReaderAdapter } from './adapters/bz-reader'
 import { createBzAdapter, createHomeAdapter, createReviewAdapter, resolveSafeVaultDir } from './adapters/plugins'
 import { collectionPluginId, DEFAULT_MAX_FILE_MB, isPluginDataSyncEnabled, MAX_FILE_LIMIT_MB } from './settings'
 import type { PluginDataId } from './types'
-import { BlobStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore, type UndoEntry } from '../platform/storage'
+import { BlobStore, ConflictIgnoreStore, ConflictStore, DeletionBatchStore, LedgerStore, UndoStore, VersionStore, type PluginStore, type UndoEntry } from '../platform/storage'
 import type { FilePort } from '../platform/file-port'
 import { parentDir } from '../platform/file-port'
 import { PeerClient, SyncHttpError, type HttpFn, type PeerTransport } from '../platform/client'
@@ -90,6 +91,22 @@ export interface EngineClock {
   clearTimeout(handle: number): void
   random(): number
 }
+
+/** 解决前内容已漂移（打开冲突后两侧内容被改动）：拒绝覆盖，提示重载，不写新改动。 */
+export class ConflictDriftError extends Error {
+  readonly conflictId: string
+  readonly code = 'conflict-drift'
+  constructor(conflictId: string) {
+    super('conflict-drift')
+    this.name = 'ConflictDriftError'
+    this.conflictId = conflictId
+  }
+}
+
+/** 已解决冲突在存储里保留的宽限期；超过后自动清理（台账已留存审计引用） */
+const RESOLVED_CONFLICT_GRACE_MS = 30 * 60 * 1000
+/** 墓碑裁剪单批处理量（有界批量，避免一次全量 O(n²)） */
+const TOMBSTONE_PRUNE_BATCH = 500
 
 export interface EngineDeps {
   port: FilePort
@@ -177,6 +194,7 @@ export class SyncEngine {
   readonly deps: EngineDeps
   readonly blobs: BlobStore
   readonly conflicts: ConflictStore
+  readonly ignored: ConflictIgnoreStore
   readonly deletionBatches: DeletionBatchStore
   readonly undo: UndoStore
   readonly ledger: LedgerStore
@@ -199,6 +217,8 @@ export class SyncEngine {
 
   private readonly localWrite = new LocalWriteGate()
   private syncingAll = false
+  /** 批量解决进行中：单条解决不再各自触发同步，收尾只调度一次 */
+  private batchResolving = false
   private lastError: string | undefined
   private lastSyncAt: number | undefined
   private refreshTimer: number | null = null
@@ -243,6 +263,7 @@ export class SyncEngine {
     this.foreground = deps.isForeground ?? (() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
     this.blobs = new BlobStore(deps.store)
     this.conflicts = new ConflictStore(deps.store)
+    this.ignored = new ConflictIgnoreStore(deps.store)
     this.deletionBatches = new DeletionBatchStore(deps.store, (message) => deps.log?.(message))
     this.undo = new UndoStore(deps.store)
     this.ledger = new LedgerStore(deps.store)
@@ -259,10 +280,28 @@ export class SyncEngine {
   async init(): Promise<void> {
     await this.deletionBatches.load()
     await this.conflicts.load()
+    await this.ignored.load()
     await this.versions.load()
     await this.scanAll({ recover: true })
     await this.gcBlobs()
+    this.pruneResolvedConflicts()
+    await this.pruneTombstonesBatched()
     this.startInterval()
+  }
+
+  /** 自动清理超宽限期的已解决冲突；open 与新产生冲突一律不动。返回本次清理条数。 */
+  pruneResolvedConflicts(maxAgeMs: number = RESOLVED_CONFLICT_GRACE_MS): number {
+    return this.conflicts.pruneResolved(maxAgeMs, this.clock.now())
+  }
+
+  /** 有界批量裁剪墓碑：单趟匹配存活记录摘掉复活墓碑，保留裁剪结果与审计计数；失败不丢数据。 */
+  private async pruneTombstonesBatched(): Promise<void> {
+    try {
+      const audit = pruneTombstonesBounded(this.deps.state, TOMBSTONE_PRUNE_BATCH)
+      if (audit.revived > 0) await this.deps.saveState()
+    } catch (error) {
+      this.deps.log(`tombstone prune failed: ${error instanceof Error ? error.name : 'unknown'}`)
+    }
   }
 
   /** 清理没有任何基线引用的旧内容，控制插件目录体积 */
@@ -2522,7 +2561,9 @@ export class SyncEngine {
     remoteBytes?: Uint8Array,
     baseBytes?: Uint8Array | null,
   ): Promise<boolean> {
-    // 同一处冲突只留一条：轮询同步会反复看到同一个未解决冲突
+    // 忽略记忆：同一位置/子路径被忽略过，不再冒泡
+    if (this.ignored.isIgnored({ kind: 'file', path: item.path, subPath: item.path })) return false
+    // 同一处冲突只留一条：轮询同步会反复看到同一个未解决冲突（同源去重在 store.add 兜底）
     if (this.hasOpenConflict('file', item.path, peer.id)) return false
     const local = localBytes ?? (await this.readIfExists(item.path))
     let right = remoteBytes
@@ -2534,10 +2575,14 @@ export class SyncEngine {
       }
     }
     const base = baseBytes ?? (item.baseHash ? await this.blobs.get(item.baseHash) : null)
+    // 删除-修改冲突：记录首次删除时间（本地墓碑优先；远端墓碑时间可选）
+    const localMeta = this.deps.state.files[item.path]
+    const firstDeletedAt = localMeta?.deleted ? localMeta.deletedAt : undefined
     await this.conflicts.add(
       {
         kind: 'file',
         path: item.path,
+        subPath: item.path,
         label: item.path.slice(item.path.lastIndexOf('/') + 1),
         reason: item.reason ?? 'both-modified',
         peerId: peer.id,
@@ -2547,7 +2592,8 @@ export class SyncEngine {
         baseHash: item.baseHash,
         localSize: local?.length,
         remoteSize: right?.length,
-        localMtime: this.deps.state.files[item.path]?.mtime,
+        localMtime: localMeta?.mtime,
+        ...(typeof firstDeletedAt === 'number' && firstDeletedAt > 0 ? { firstDeletedAt } : {}),
       },
       { base: base ?? undefined, local: local ?? undefined, remote: right },
     )
@@ -2564,6 +2610,11 @@ export class SyncEngine {
         item.peerId === peerId &&
         (recordId === undefined || item.recordId === recordId),
     )
+  }
+
+  /** 记录冲突签名：交给忽略记忆与同源去重判断。 */
+  private recordConflictSignature(path: string, recordId: string, fields?: string[]) {
+    return { kind: 'record' as const, path, recordId, subPath: fields?.length ? `${recordId}#${[...fields].sort().join(',')}` : recordId }
   }
 
   /** 本地已经没有这份账本时，按上次记下的路径重建一个空集合，用来接对端的记录或做冲突解决 */
@@ -2742,6 +2793,15 @@ export class SyncEngine {
       ])
       const changed = new Set<string>()
       const fetchIds: string[] = []
+      // 每集合只建一次可变桶，逐条写入；避免 per-id 展开外层集合造成大批量 O(n²)
+      const dataBucket: Record<string, string> = (data[key] ??= {})
+      const deletedBucket: Record<string, number> = (deleted[key] ??= {})
+      const tombstoneStamp = (id: string): number => {
+        const candidates = [localDeleted[id], remoteDeleted[id], deletedBucket[id]].filter(
+          (v): v is number => typeof v === 'number' && v > 0,
+        )
+        return candidates.length > 0 ? Math.min(...candidates) : Date.now()
+      }
 
       for (const id of ids) {
         const record = set.records.get(id)
@@ -2755,10 +2815,10 @@ export class SyncEngine {
         if (lh === rh) {
           if (lh === '') {
             if (baseBucket[id] !== undefined || baseDel[id] || localDeleted[id] || rDel) {
-              deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+              deletedBucket[id] = tombstoneStamp(id)
             }
           } else {
-            data[key] = { ...(data[key] ?? {}), [id]: lh }
+            dataBucket[id] = lh
           }
           continue
         }
@@ -2766,7 +2826,7 @@ export class SyncEngine {
           if (rh === '') {
             await this.applyRemoteRecord(set, id, null)
             changed.add(id)
-            deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+            deletedBucket[id] = tombstoneStamp(id)
           } else {
             fetchIds.push(id)
           }
@@ -2775,21 +2835,25 @@ export class SyncEngine {
         if (rh === b) {
           if (lh === '') {
             await client.putData(key, [{ id, record: null }])
-            deleted[key] = { ...(deleted[key] ?? {}), [id]: Date.now() }
+            deletedBucket[id] = tombstoneStamp(id)
           } else {
             await client.putData(key, [{ id, record }])
-            data[key] = { ...(data[key] ?? {}), [id]: lh }
+            dataBucket[id] = lh
           }
           continue
         }
         // 两边都动
         if (lh === '' || rh === '') {
+          const signature = this.recordConflictSignature(key, id)
+          if (this.ignored.isIgnored(signature)) continue
           if (this.hasOpenConflict('record', key, peer.id, id)) continue
           const localRec = record ?? null
           const remoteRec = rh ? await this.fetchRecord(client, key, id) : null
           const baseRec = b ? await this.readBaseRecord(b) : undefined
+          const firstDeletedAt = tombstoneStamp(id)
           await this.conflicts.add(
             {
+              ...signature,
               kind: 'record',
               path: key,
               recordId: id,
@@ -2801,6 +2865,7 @@ export class SyncEngine {
               remoteHash: rh,
               baseHash: b,
               fields: [],
+              firstDeletedAt,
             },
             {
               base: baseRec ? utf8Encode(canonical(baseRec)) : undefined,
@@ -2812,10 +2877,13 @@ export class SyncEngine {
           continue
         }
         if (b === '') {
+          const signature = this.recordConflictSignature(key, id)
+          if (this.ignored.isIgnored(signature)) continue
           if (this.hasOpenConflict('record', key, peer.id, id)) continue
           const remoteRec = await this.fetchRecord(client, key, id)
           await this.conflicts.add(
             {
+              ...signature,
               kind: 'record',
               path: key,
               recordId: id,
@@ -2844,12 +2912,16 @@ export class SyncEngine {
           await this.applyRemoteRecord(set, id, merged.record)
           await this.blobs.putText(hash, canonical(merged.record))
           await client.putData(key, [{ id, record: merged.record }])
-          data[key] = { ...(data[key] ?? {}), [id]: hash }
+          dataBucket[id] = hash
           changed.add(id)
           await this.ledger.append(this.entry(peer, 'auto-merge', `${key}#${id}`, 'ok'))
-        } else if (!this.hasOpenConflict('record', key, peer.id, id)) {
+        } else {
+          const signature = this.recordConflictSignature(key, id, merged.conflicts)
+          if (this.ignored.isIgnored(signature)) continue
+          if (this.hasOpenConflict('record', key, peer.id, id)) continue
           await this.conflicts.add(
             {
+              ...signature,
               kind: 'record',
               path: key,
               recordId: id,
@@ -2880,7 +2952,7 @@ export class SyncEngine {
             await this.applyRemoteRecord(set, id, rec as JsonRecord)
             const hash = hashRecord(rec)
             await this.blobs.putText(hash, canonical(rec))
-            data[key] = { ...(data[key] ?? {}), [id]: hash }
+            dataBucket[id] = hash
             changed.add(id)
             await this.ledger.append(this.entry(peer, 'pull', `${key}#${id}`, 'ok'))
           }
@@ -2983,6 +3055,42 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * 解决前漂移校验：文件冲突打开时记录的 localHash 必须与当前本地内容一致；
+   * 打开时本地有、解决时消失，或哈希不符，都视为漂移，抛 ConflictDriftError，不覆盖新改动。
+   */
+  private assertFileNotDrifted(item: ConflictRecord, localBytes: Uint8Array | undefined): void {
+    if (!item.localHash) return
+    if (localBytes === undefined || sha256(localBytes) !== item.localHash) {
+      throw new ConflictDriftError(item.id)
+    }
+  }
+
+  /** 记录冲突解决前漂移校验：当前本地记录哈希必须与打开时记录的 localHash 一致。 */
+  private assertRecordNotDrifted(item: ConflictRecord, current: JsonRecord | undefined, existed: boolean): void {
+    if (!item.localHash) return
+    if (!existed || !current || hashRecord(current) !== item.localHash) {
+      throw new ConflictDriftError(item.id)
+    }
+  }
+
+  /** 供 UI/API 解决前预检：返回是否漂移及原因；不做任何写入。 */
+  async conflictDriftStatus(id: string): Promise<{ drift: boolean; reason?: 'local-changed' | 'missing' }> {
+    const item = this.conflicts.find(id)
+    if (!item) return { drift: false }
+    if (item.kind === 'file') {
+      const localBytes = await this.readIfExists(item.path)
+      if (!item.localHash) return { drift: false }
+      if (localBytes === undefined) return { drift: true, reason: 'missing' }
+      return sha256(localBytes) === item.localHash ? { drift: false } : { drift: true, reason: 'local-changed' }
+    }
+    const set = this.dataSets.get(item.path) ?? (await this.discoverDataSet(item.path))
+    if (!item.localHash) return { drift: false }
+    const current = set?.records.get(item.recordId ?? '')
+    if (!set || current === undefined) return { drift: true, reason: 'missing' }
+    return hashRecord(current) === item.localHash ? { drift: false } : { drift: true, reason: 'local-changed' }
+  }
+
   async resolveFileConflict(
     id: string,
     choice: 'local' | 'remote' | 'merge',
@@ -2993,6 +3101,8 @@ export class SyncEngine {
     if (!item || item.kind !== 'file') return
     const resolveBatchId = this.newVersionBatch('resolve')
     const localBytes = await this.readIfExists(item.path)
+    // 漂移校验：内容在打开后被改过则拒绝覆盖，提示重载
+    this.assertFileNotDrifted(item, localBytes)
     const before = localBytes ?? new Uint8Array()
     let out: Uint8Array | null = null
     if (choice === 'local') {
@@ -3017,6 +3127,7 @@ export class SyncEngine {
     }
     this.deps.state.pendingPush.push({ peerId: item.peerId, kind: 'file', path: item.path, resolved: true })
     await this.conflicts.markResolved(id, choice)
+    this.pruneResolvedConflicts()
     await this.deps.saveState()
     await this.ledger.append({
       at: Date.now(),
@@ -3028,7 +3139,7 @@ export class SyncEngine {
       detail: choice,
     })
     this.deps.onStatus()
-    void this.syncPeer(item.peerId, false)
+    if (!this.batchResolving) void this.syncPeer(item.peerId, false)
     })
   }
 
@@ -3057,6 +3168,10 @@ export class SyncEngine {
     const set = this.dataSets.get(item.path) ?? (await this.discoverDataSet(item.path))
     if (!set) return
 
+    // 漂移校验：当前本地记录与打开时不一致则拒绝覆盖（取本地保留场景的当前记录）
+    const currentLocal = set.records.get(item.recordId)
+    this.assertRecordNotDrifted(item, currentLocal, set.records.has(item.recordId))
+
     // 一边删除、一边修改：没有字段可逐项选，只能决定「保留哪一边」
     if (!local || !remote) {
       const keep = side ?? (local ? 'local' : 'remote')
@@ -3082,6 +3197,7 @@ export class SyncEngine {
         resolved: true,
       })
       await this.conflicts.markResolved(id, keep)
+      this.pruneResolvedConflicts()
       await this.deps.saveState()
       if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
         try {
@@ -3091,7 +3207,7 @@ export class SyncEngine {
         }
       }
       this.deps.onStatus()
-      void this.syncPeer(item.peerId, false)
+      if (!this.batchResolving) void this.syncPeer(item.peerId, false)
       return
     }
 
@@ -3112,6 +3228,7 @@ export class SyncEngine {
       resolved: true,
     })
     await this.conflicts.markResolved(id, 'custom')
+    this.pruneResolvedConflicts()
     await this.deps.saveState()
     if (this.deps.settings().autoReloadBill && set.reloadPlugin) {
       try {
@@ -3121,7 +3238,7 @@ export class SyncEngine {
       }
     }
     this.deps.onStatus()
-    void this.syncPeer(item.peerId, false)
+    if (!this.batchResolving) void this.syncPeer(item.peerId, false)
     })
   }
 
@@ -3133,19 +3250,25 @@ export class SyncEngine {
   async resolveConflictsBatch(side: 'local' | 'remote'): Promise<number> {
     const open = this.conflicts.list().filter((item) => (item.status ?? 'open') === 'open')
     let done = 0
-    for (const item of open) {
-      try {
-        if (item.kind === 'file') {
-          await this.resolveFileConflict(item.id, side)
-        } else {
-          const choices: Record<string, 'local' | 'remote'> = {}
-          for (const field of item.fields ?? []) choices[field] = side
-          await this.resolveRecordConflict(item.id, choices, side)
+    // 批量解决进行中：单条解决不各自触发同步，收尾只调度一次同步，避免每条一次同步风暴/重入
+    this.batchResolving = true
+    try {
+      for (const item of open) {
+        try {
+          if (item.kind === 'file') {
+            await this.resolveFileConflict(item.id, side)
+          } else {
+            const choices: Record<string, 'local' | 'remote'> = {}
+            for (const field of item.fields ?? []) choices[field] = side
+            await this.resolveRecordConflict(item.id, choices, side)
+          }
+          done += 1
+        } catch {
+          /* 单条失败（含漂移拒绝）继续下一条 */
         }
-        done += 1
-      } catch {
-        /* 单条失败继续下一条 */
       }
+    } finally {
+      this.batchResolving = false
     }
     if (done > 0) {
       this.deps.onStatus()
@@ -3155,7 +3278,19 @@ export class SyncEngine {
   }
 
   async ignoreConflict(id: string): Promise<void> {
+    const item = this.conflicts.find(id)
+    if (item) {
+      // 忽略记忆按位置/子路径持久生效：重载后同根因冲突不再冒泡
+      await this.ignored.remember({
+        kind: item.kind,
+        path: item.path,
+        ...(item.recordId ? { recordId: item.recordId } : {}),
+        ...(item.subPath ? { subPath: item.subPath } : {}),
+      })
+    }
+    // 关闭同源副本
     await this.conflicts.remove(id)
+    await this.deps.saveState()
     this.deps.onStatus()
   }
 
@@ -3364,12 +3499,13 @@ export class SyncEngine {
               path: entry.path,
               result: 'ok',
             })
-          } else if (!this.hasOpenConflict('file', entry.path, batch.peerId)) {
+          } else if (!this.ignored.isIgnored({ kind: 'file', path: entry.path, subPath: entry.path }) && !this.hasOpenConflict('file', entry.path, batch.peerId)) {
             const baseBytes = await this.blobs.get(entry.hash)
             await this.conflicts.add(
               {
                 kind: 'file',
                 path: entry.path,
+                subPath: entry.path,
                 label: entry.path.slice(entry.path.lastIndexOf('/') + 1),
                 reason: 'delete-modify',
                 peerId: batch.peerId,
