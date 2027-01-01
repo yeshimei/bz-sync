@@ -181,10 +181,10 @@ describe('p2p link', () => {
     blank.link.close()
   })
 
-  it('keeps explicit relay URLs unchanged', () => {
+  it('passes only the first configured relay URL to join (sequential fallback keeps the rest for later)', () => {
     const explicit = ['wss://broker.example:8084/mqtt', 'ws://10.0.0.2:8083/mqtt']
     const { link, room } = setup({}, { relayUrls: explicit })
-    expect(relayUrlsOf(room)).toEqual(explicit)
+    expect(relayUrlsOf(room)).toEqual([explicit[0]])
     link.close()
   })
 

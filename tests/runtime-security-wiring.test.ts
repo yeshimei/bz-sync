@@ -8,6 +8,7 @@ import type { PeerConfig } from '../src/core/types'
 import type { JoinRoomFn } from '../src/platform/p2p-link'
 import { TransportSecurityError } from '../src/core/transport-security'
 import { isMdnsHost } from '../src/platform/discovery-memory'
+import { buildSamplePacket } from './mdns-discovery.test'
 
 const PEER: PeerConfig = {
   id: 'peer-1',
@@ -180,7 +181,8 @@ describe('runtime P2P relay + TURN wiring (audit 6)', () => {
 
     expect(joins).toHaveLength(1)
     const relay = joins[0]?.config.relayConfig as { urls?: string[] }
-    expect(relay?.urls).toEqual(['wss://relay1.example/mqtt', 'wss://relay2.example/mqtt'])
+    // 首候选信号 broker 单独传给 join；其余候选留给 RelayFallback 顺序回退
+    expect(relay?.urls).toEqual(['wss://relay1.example/mqtt'])
     const ice = joins[0]?.config.iceServers as Array<{ urls: string | string[]; username?: string; credential?: string }>
     expect(ice.length).toBeGreaterThan(0)
     const turn = ice.find((server) => String(server.urls).includes('turn.example.com'))
@@ -215,4 +217,65 @@ describe('runtime discovery memory + custom segments (audit 5)', () => {
     expect(isMdnsHost('bz-sync.local.')).toBe(true)
     expect(isMdnsHost('192.168.1.20')).toBe(false)
   })
+
+  it('routes mDNS discovered address into the registry and discovery memory alongside custom segments', async () => {
+    const plugin = makePlugin()
+    plugin.settings.discoverySegments = ['10.0.0']
+    ;(plugin as unknown as { server: unknown }).server = { port: 8747 }
+
+    const sockets: FakeDgramSocket[] = []
+    const fakeDgram = {
+      createSocket: () => {
+        const socket = new FakeDgramSocket()
+        sockets.push(socket)
+        return socket
+      },
+    }
+    ;(plugin as unknown as { nodeBuiltin: (name: string) => unknown }).nodeBuiltin = () => fakeDgram
+
+    priv(plugin).startDiscovery()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(sockets.length).toBeGreaterThanOrEqual(1)
+
+    // UDP 广播解析器会忽略非 JSON 报文；mDNS 解析器提取候选地址
+    for (const socket of sockets) {
+      socket.emit(buildSamplePacket(), { address: '192.168.1.20', port: 5353 })
+    }
+
+    const peers = plugin.discoveredPeers()
+    expect(peers.some((item) => item.address === '192.168.1.20:8747')).toBe(true)
+    const memory = priv(plugin).discoveryMemory
+    expect(memory?.priorityHosts([])[0]).toBe('192.168.1.20')
+    expect(memory?.preferredSegments(['10.0.0'])).toContain('10.0.0')
+  })
 })
+
+class FakeDgramSocket {
+  private handlers: Record<string, Array<(...args: unknown[]) => void>> = {}
+
+  on(event: string, cb: (...args: unknown[]) => void): void {
+    const list = this.handlers[event] ?? []
+    list.push(cb)
+    this.handlers[event] = list
+  }
+
+  bind(_port: number, cb?: () => void): void {
+    cb?.()
+  }
+
+  addMembership(): void {
+    // 组播加入由测试桩忽略
+  }
+
+  send(): void {
+    // 发送由测试桩忽略
+  }
+
+  close(): void {
+    // 关闭由测试桩忽略
+  }
+
+  emit(message: Uint8Array, rinfo: { address: string; port: number }): void {
+    for (const cb of this.handlers.message ?? []) cb(message, rinfo)
+  }
+}

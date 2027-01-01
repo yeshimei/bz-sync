@@ -115,6 +115,7 @@ import {
   type TransportSecurityOptions,
 } from './core/transport-security'
 import { DiscoveryMemory } from './platform/discovery-memory'
+import { startMdnsDiscovery, type MdnsDiscoveryHandle } from './platform/mdns'
 
 // ── 232 业务层接线：授权引擎 / 数据根 / 门面 / 上岛 ──
 import {
@@ -223,6 +224,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private p2pModal: { close(): void } | null = null
 
   private discovery: { close(): void } | null = null
+  private mdnsDiscovery: MdnsDiscoveryHandle | null = null
   private httpDiscoveryRunning: Promise<void> | null = null
   private discovered = new DiscoveryRegistry()
   /** 分层凭据存储（SecretStorage 优先，内存兜底）；懒创建，旧测试无 secretStorage 也能降级 */
@@ -2393,6 +2395,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.discovery.close()
       this.discovery = null
     }
+    if (this.mdnsDiscovery) {
+      this.mdnsDiscovery.stop()
+      this.mdnsDiscovery = null
+    }
     if (this.wsServer) {
       this.wsServer.close()
       this.wsServer = null
@@ -2802,6 +2808,40 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         })
       } catch (error) {
         console.error('[bz sync] discovery failed', error)
+      }
+    })()
+    this.startMdnsDiscovery()
+  }
+
+  /** mDNS/DNS-SD 浏览（审计项 5）：复用已建实例；移动端 / 无 dgram / 建 socket 失败时静默禁用。 */
+  private startMdnsDiscovery(): void {
+    if (this.mdnsDiscovery || this.isMobile) return
+    const dgram = this.nodeBuiltin('dgram')
+    if (!dgram) return
+    void (async () => {
+      try {
+        const handle = startMdnsDiscovery({
+          dgram,
+          platform: this.isMobile ? 'mobile' : 'desktop',
+          selfDeviceId: this.state?.deviceId ?? '',
+          selfAddresses: this.addressViews().map((view) => view.address),
+          selfDeviceName: this.settings.deviceName,
+          serverPort: this.server?.port ?? this.settings.port,
+          onPeer: (peer) => {
+            this.onDiscovered({
+              deviceId: peer.deviceId,
+              deviceName: peer.deviceName,
+              address: peer.address,
+              port: peer.port,
+              platform: this.isMobile ? 'mobile' : 'desktop',
+              lastSeenAt: Date.now(),
+            })
+          },
+          log: (message) => console.debug(`[bz sync] ${message}`),
+        })
+        this.mdnsDiscovery = handle
+      } catch (error) {
+        console.error('[bz sync] mdns failed', error)
       }
     })()
   }
