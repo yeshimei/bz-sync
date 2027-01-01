@@ -12,6 +12,7 @@ type MergedResult = MergeResult & { text: string }
 import { fieldDiff } from '../../core/record'
 import { splitLines, isTextPath } from '../../core/text'
 import { MAX_MERGE_BYTES, type ConflictRecord, type JsonRecord } from '../../core/types'
+import { ConflictDriftError } from '../../core/engine'
 import type { PageCtx } from '../contract'
 import {
   BzsModal,
@@ -216,8 +217,20 @@ export class ConflictResolveModal extends BzsModal {
     }).open()
   }
 
+  /** 漂移拒绝：提示重载，不关闭弹窗、不覆盖新改动；其它错误照常抛出。 */
+  private handleDrift(error: unknown): boolean {
+    if (!(error instanceof ConflictDriftError)) return false
+    this.ctx.host.notify(this.ctx.t('conflicts.drift'), 4000)
+    return true
+  }
+
   private async resolveFile(side: 'local' | 'remote'): Promise<void> {
-    await this.ctx.host.engine.resolveFileConflict(this.conflict.id, side)
+    try {
+      await this.ctx.host.engine.resolveFileConflict(this.conflict.id, side)
+    } catch (error) {
+      if (this.handleDrift(error)) return
+      throw error
+    }
     this.close()
     this.opts.onDone?.()
   }
@@ -235,6 +248,9 @@ export class ConflictResolveModal extends BzsModal {
       await this.ctx.host.engine.resolveFileConflict(this.conflict.id, 'merge', utf8Encode(text))
       this.close()
       this.opts.onDone?.()
+    } catch (error) {
+      if (this.handleDrift(error)) return
+      throw error
     } finally {
       this.merging = false
     }
@@ -367,7 +383,12 @@ export class ConflictResolveModal extends BzsModal {
   }
 
   private async resolveRecord(side: 'local' | 'remote'): Promise<void> {
-    await this.ctx.host.engine.resolveRecordConflict(this.conflict.id, {}, side)
+    try {
+      await this.ctx.host.engine.resolveRecordConflict(this.conflict.id, {}, side)
+    } catch (error) {
+      if (this.handleDrift(error)) return
+      throw error
+    }
     this.close()
     this.opts.onDone?.()
   }
@@ -379,6 +400,9 @@ export class ConflictResolveModal extends BzsModal {
       await this.ctx.host.engine.resolveRecordConflict(this.conflict.id, this.fieldChoices)
       this.close()
       this.opts.onDone?.()
+    } catch (error) {
+      if (this.handleDrift(error)) return
+      throw error
     } finally {
       this.merging = false
     }

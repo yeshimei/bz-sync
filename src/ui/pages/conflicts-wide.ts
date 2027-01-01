@@ -10,6 +10,7 @@ import { mergeTexts, resolveMerge } from '../../core/merge3'
 import { fieldDiff } from '../../core/record'
 import { isTextPath } from '../../core/text'
 import { MAX_MERGE_BYTES, type ConflictRecord, type JsonRecord } from '../../core/types'
+import { ConflictDriftError } from '../../core/engine'
 import { ConfirmDangerModal, h } from '../kit'
 import type { PageCtx, PageHandle } from '../contract'
 import { formatBytes, formatDateTime } from '../common'
@@ -31,6 +32,10 @@ export function mountWideConflictsPage(
 ): PageHandle {
   const { host, t } = ctx
   let alive = true
+  const onResolveError = (error: unknown): void => {
+    // 漂移拒绝：提示重载，不覆盖新改动；其它错误静默（与原行为一致）
+    if (error instanceof ConflictDriftError) host.notify(t('conflicts.drift'), 4000)
+  }
   let list: ConflictRecord[] = openConflictsOnly(host.engine.listConflicts())
   let selectedId = ''
   if (options?.selectedPath) {
@@ -381,7 +386,7 @@ export function mountWideConflictsPage(
                 ? host.engine.resolveRecordConflict(c.id, {}, side)
                 : host.engine.resolveFileConflict(c.id, side)
             void Promise.resolve(p)
-              .catch(() => undefined)
+              .catch(onResolveError)
               .finally(() => {
                 merging = false
                 afterResolved()
@@ -417,7 +422,7 @@ export function mountWideConflictsPage(
                       ? host.engine.resolveRecordConflict(c.id, { ...fieldChoices })
                       : host.engine.resolveFileConflict(c.id, 'merge', utf8Encode(currentMergedText))
                   void Promise.resolve(p)
-                    .catch(() => undefined)
+                    .catch(onResolveError)
                     .finally(() => {
                       merging = false
                       afterResolved()
