@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { ReaderAdapter, mergeReaderBook } from '../src/core/adapters/bz-reader'
+import { ReaderAdapter, mergeReaderBook, mergeReaderBookDetailed } from '../src/core/adapters/bz-reader'
 import { MemoryPort } from './helpers/memory-port'
 
 function book(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -73,5 +73,60 @@ describe('bz reader adapter', () => {
     expect(written.goals).toEqual({ year: 30 })
     expect((written.books as Array<Record<string, unknown>>)[0]!.meta).toEqual({ title: '远端改' })
     expect(port.files.has('bz-reader/storage/bz-reader.json.bz-sync-tmp')).toBe(false)
+  })
+})
+
+describe('bz reader 字段级合并与删除传播（§20/§21）', () => {
+  const h = (id: string, comment: string, at: number) => ({ id, text: '原文', comment, createdAt: at })
+
+  it('两边改不同字段 / 不同笔记：自动合并，不报冲突', () => {
+    const base = book({ meta: { title: '旧' }, notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
+    const local = book({ meta: { title: '本机改' }, notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
+    const remote = book({
+      meta: { title: '旧' },
+      notes: { highlights: [h('h1', '旧', 1), h('h2', '对面新加', 2)], excerpts: [], bookmarks: [] },
+    })
+    const merged = mergeReaderBookDetailed(base, local, remote)
+    expect(merged.conflicts).toEqual([])
+    expect(merged.record.meta).toMatchObject({ title: '本机改' })
+    const highlights = (merged.record.notes as Record<string, unknown>).highlights as Array<Record<string, unknown>>
+    expect(highlights.map((i) => i.id)).toEqual(['h1', 'h2'])
+  })
+
+  it('同一字段两边都改且无时间戳：上报冲突，不静默覆盖', () => {
+    const base = book({ meta: { title: '旧' } })
+    const local = book({ meta: { title: '本机改' }, updatedAt: 1 })
+    const remote = book({ meta: { title: '对面改' }, updatedAt: 1 })
+    const merged = mergeReaderBookDetailed(base, local, remote)
+    expect(merged.conflicts).toContain('meta')
+    expect(merged.record.meta).toMatchObject({ title: '本机改' })
+  })
+
+  it('笔记删除跨设备传播：一边删、另一边没改就跟着删', () => {
+    const base = book({ notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
+    const local = book({ notes: { highlights: [], excerpts: [], bookmarks: [] } })
+    const remote = book({ notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
+    const merged = mergeReaderBookDetailed(base, local, remote)
+    expect(merged.conflicts).toEqual([])
+    const highlights = (merged.record.notes as Record<string, unknown>).highlights as Array<Record<string, unknown>>
+    expect(highlights).toEqual([])
+  })
+
+  it('一边删笔记、另一边改过：删除-修改冲突上报到 notes', () => {
+    const base = book({ notes: { highlights: [h('h1', '旧', 1)], excerpts: [], bookmarks: [] } })
+    const local = book({ notes: { highlights: [], excerpts: [], bookmarks: [] } })
+    const remote = book({ notes: { highlights: [h('h1', '对面改', 2)], excerpts: [], bookmarks: [] } })
+    const merged = mergeReaderBookDetailed(base, local, remote)
+    expect(merged.conflicts).toContain('notes')
+  })
+
+  it('无稳定 id 的笔记按内容指纹对齐：同内容去重，不产生重复项', () => {
+    const note = { text: '划下的原文', comment: '想法' }
+    const base = book({ notes: { highlights: [], excerpts: [], bookmarks: [] } })
+    const local = book({ notes: { highlights: [note], excerpts: [], bookmarks: [] } })
+    const remote = book({ notes: { highlights: [note], excerpts: [], bookmarks: [] } })
+    const merged = mergeReaderBookDetailed(base, local, remote)
+    const highlights = (merged.record.notes as Record<string, unknown>).highlights as Array<Record<string, unknown>>
+    expect(highlights).toHaveLength(1)
   })
 })
