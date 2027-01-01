@@ -653,6 +653,7 @@ export const en: Record<string, string> = {
   "ui2.deviceDetailTitle": "Device details",
   "ui2.syncThis": "Sync with this device now",
   "ui2.testThis": "Test connection",
+  "ui2.clientPeerHint": "This device connects to you; waiting for it to sync",
   "ui2.removeThis": "Remove peer",
   "ui2.patronsAndLicense": "Patrons & license",
   "ui2.marketBtn": "GitHub",

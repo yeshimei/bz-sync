@@ -269,6 +269,22 @@ describe('wide devices master-detail', () => {
     handle.destroy()
   })
 
+  it('hides outbound sync/test actions for client-only peers and explains waiting instead of address-invalid', async () => {
+    const host = makeHost()
+    host.settings.peers = [
+      { id: 'phone-1', name: '我的手机', address: '', token: 'tok', platform: 'mobile', hasServer: false, autoSync: true, transport: 'http', lastSuccessAt: NOW - 1000 },
+    ]
+    const root = document.createElement('div')
+    const handle = mountDevicesPage(makeCtx(host), root, { selectedPeerId: 'phone-1' })
+    await flush()
+    const right = root.querySelector('.bz-sync-dmd-right') as HTMLElement
+    expect(right.textContent).toContain(uiT('ui2.clientPeerHint'))
+    expect(Array.from(right.querySelectorAll('button')).some((b) => b.textContent?.includes(uiT('ui2.testThis')))).toBe(false)
+    expect(Array.from(right.querySelectorAll('button')).some((b) => b.textContent?.includes(uiT('ui2.syncThis')))).toBe(false)
+    expect(host.testPeer).not.toHaveBeenCalled()
+    handle.destroy()
+  })
+
   it('supports self row and empty peer state without dead buttons', async () => {
     const host = makeHost()
     host.settings.peers = []

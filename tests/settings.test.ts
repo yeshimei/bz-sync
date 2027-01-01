@@ -131,6 +131,28 @@ describe('settings peer diagnostics', () => {
     expect(settings.peers[1]?.lastSuccessAt).toBe(50)
   })
 
+  it('已有 lastSuccessAt 时也吸收更新的 lastSyncAt，入站同步成功后重载不再显示离线', () => {
+    const settings = normalizeSettings({
+      peers: [
+        { id: 'a', token: 't', address: '192.168.1.2:8747', lastSuccessAt: 100, lastSyncAt: 300 },
+        { id: 'b', token: 't', address: '192.168.1.3:8747', lastSuccessAt: 400, lastSyncAt: 300 },
+      ],
+    })
+    expect(settings.peers[0]?.lastSuccessAt).toBe(300)
+    expect(settings.peers[1]?.lastSuccessAt).toBe(400)
+  })
+
+  it('clears stale address-invalid failures on client-only peers only', () => {
+    const settings = normalizeSettings({
+      peers: [
+        { id: 'phone', token: 't', address: '', hasServer: false, lastFailure: { code: 'address-invalid', at: 10 } },
+        { id: 'server', token: 't', address: '192.168.1.2:8747', hasServer: true, lastFailure: { code: 'address-invalid', at: 10 } },
+      ],
+    })
+    expect(settings.peers[0]?.lastFailure).toBeUndefined()
+    expect(settings.peers[1]?.lastFailure).toEqual({ code: 'address-invalid', at: 10 })
+  })
+
   it('旧配置没有 lastSuccessAt 时从 lastSyncAt 迁移，不把已同步过的设备显示成从未连上', () => {
     const settings = normalizeSettings({
       peers: [{ id: 'a', token: 't', address: '192.168.1.2:8747', lastSyncAt: 500 }],

@@ -10,6 +10,7 @@ import type { LedgerEntry, PeerConfig, StorageDeviceStatus } from '../../core/ty
 import type { PageCtx, PageHandle } from '../contract'
 import { formatDateTime, formatRelative } from '../common'
 import { formatPairLanCode } from '../../core/pair-crypto'
+import { isClientOnlyPeer } from '../../core/peer-address'
 import { vBtn, vEmptyCompact, vPill, vSetRow, vSwitch } from '../v2-widgets'
 import { dcard, dkv, dpageHead, drow } from '../desktop-kit'
 import { isPeerOnline } from './overview'
@@ -142,7 +143,7 @@ export function mountWideDevicesPage(
           icon: p.platform === 'mobile' ? 'smartphone' : 'monitor',
           iconMuted: !online,
           title: p.name,
-          meta: `${p.address} · ${p.lastSuccessAt ? formatRelative(p.lastSuccessAt, t) : t('ui2.neverSync')}`,
+          meta: `${p.address || (isClientOnlyPeer(p) ? t('ui2.clientPeerHint') : '')} · ${p.lastSuccessAt ? formatRelative(p.lastSuccessAt, t) : t('ui2.neverSync')}`,
           badge: online ? t('ui2.online') : t('ui2.offlineShort'),
           tone: online ? 'ok' : 'base',
           selected: selectedKey === p.id,
@@ -216,6 +217,7 @@ export function mountWideDevicesPage(
       const p = peers.find((x) => x.id === selectedKey) as PeerConfig
       const online = isPeerOnline(p)
       const isP2p = p.address?.startsWith('p2p:')
+      const clientOnly = isClientOnlyPeer(p)
       const syncBtn = vBtn(t('ui2.syncThis'), {
         kind: 'pri', icon: 'refresh-cw',
         onClick: () => {
@@ -280,7 +282,7 @@ export function mountWideDevicesPage(
                       cls: 'bz-sync-dpeerhero-l',
                       children: [
                         h('div', { cls: 'bz-sync-dpeerhero-name', text: p.name }),
-                        h('div', { cls: 'bz-sync-dpeerhero-sub', text: p.address || '' }),
+                        h('div', { cls: 'bz-sync-dpeerhero-sub', text: p.address || (clientOnly ? t('ui2.clientPeerHint') : '') }),
                       ],
                     }),
                     h('div', {
@@ -293,8 +295,8 @@ export function mountWideDevicesPage(
                     }),
                   ],
                 }),
-                h('div', { cls: 'bz-sync-dpeeractions', children: [syncBtn, testBtn, detailBtn, removeBtn] }),
-                resultBox,
+                h('div', { cls: 'bz-sync-dpeeractions', children: clientOnly ? [detailBtn, removeBtn] : [syncBtn, testBtn, detailBtn, removeBtn] }),
+                ...(clientOnly ? [] : [resultBox]),
               ],
             }),
           ],
@@ -307,7 +309,7 @@ export function mountWideDevicesPage(
             { k: t('ui2.dlastFailLabel'), v: p.lastFailure ? `${failureCodeLabel(p.lastFailure.code, t)} · ${formatDateTime(p.lastFailure.at)}` : t('ui2.dnoneText') },
           ]),
         ], { icon: 'info' }),
-        dcard(t('ui2.ddeviceSwitchCard'), [
+        ...(clientOnly ? [] : [dcard(t('ui2.ddeviceSwitchCard'), [
           h('div', {
             cls: 'bz-sync-switch-peer-auto',
             children: [
@@ -326,7 +328,7 @@ export function mountWideDevicesPage(
             valueText: isP2p ? t('ui2.dp2pDirect') : t('ui2.dlanDirect'),
             onClick: undefined,
           }),
-        ], { icon: 'settings' }),
+        ], { icon: 'settings' }) ]),
       )
     }
 

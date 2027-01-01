@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { Diagnosis } from '../src/core/diagnosis'
 import type { PeerConfig } from '../src/core/types'
 import { changePeerAddress } from '../src/platform/peer-address-actions'
+import { isClientOnlyPeer } from '../src/core/peer-address'
 
 function makePeer(overrides: Partial<PeerConfig> = {}): PeerConfig {
   return {
@@ -58,6 +59,15 @@ function trackingDeps(result: Diagnosis) {
     },
   }
 }
+
+describe('isClientOnlyPeer', () => {
+  it('treats non-p2p peers without a server as client-only, keeps p2p peers untouched', () => {
+    expect(isClientOnlyPeer({ hasServer: false, transport: 'http' })).toBe(true)
+    expect(isClientOnlyPeer({ hasServer: false, transport: undefined })).toBe(true)
+    expect(isClientOnlyPeer({ hasServer: true, transport: 'http' })).toBe(false)
+    expect(isClientOnlyPeer({ hasServer: false, transport: 'p2p' })).toBe(false)
+  })
+})
 
 describe('changePeerAddress', () => {
   it('非法或空的 host:port 被拒：不保存、不测试、不改地址也不记诊断', async () => {

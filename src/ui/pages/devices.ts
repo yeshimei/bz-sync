@@ -14,6 +14,7 @@ import type { PeerConfig, StorageDeviceStatus } from '../../core/types'
 import type { PageCtx, PageHandle } from '../contract'
 import { formatRelative } from '../common'
 import { formatPairLanCode } from '../../core/pair-crypto'
+import { isClientOnlyPeer } from '../../core/peer-address'
 import { vBanner, vBtn, vBtnRow, vCard, vEmptyCompact, vListRow, vNote } from '../v2-widgets'
 import { AddDeviceModal } from '../modals/add-device'
 import { HubModal } from '../modals/hub'
@@ -49,6 +50,7 @@ export class DeviceDetailModal extends BzsModal {  private readonly ctx: PageCtx
         children: [
           h('div', { text: t('ui2.lastSeenAt', { time: p.lastSuccessAt ? formatRelative(p.lastSuccessAt, t) : t('ui2.neverSync') }) }),
           ...(p.platform ? [h('div', { text: p.platform === 'mobile' ? 'Mobile' : 'Desktop' })] : []),
+          ...(isClientOnlyPeer(p) ? [h('div', { cls: 'bz-sync-devdetail-result', text: t('ui2.clientPeerHint') })] : []),
           ...(this.resultText ? [h('div', { cls: 'bz-sync-devdetail-result', text: this.resultText })] : []),
         ],
       }),
@@ -63,30 +65,35 @@ export class DeviceDetailModal extends BzsModal {  private readonly ctx: PageCtx
   private renderActions(): void {
     const { host, t } = this.ctx
     const p = this.peer
+    const clientOnly = isClientOnlyPeer(p)
     this.setFooter([
-      vBtn(this.busyText || t('ui2.testThis'), {
-        kind: 'ghost',
-        onClick: () => {
-          if (this.busyText) return
-          this.busyText = t('ui2.checkingConn')
-          this.renderActions()
-          void host.testPeer(p.id).then((d) => {
-            this.busyText = ''
-            this.resultText = d.ok ? t('ui2.testOkInline', { name: p.name }) : t('ui2.testFailInline', { name: p.name, msg: String(d.code) })
-            this.bodyEl.replaceChildren()
-            this.fillBody()
-            this.renderActions()
-          })
-        },
-      }),
-      vBtn(t('ui2.syncThis'), {
-        kind: 'pri',
-        onClick: () => {
-          void host.syncPeer(p.id).then(() => {
-            this.close()
-          })
-        },
-      }),
+      ...(clientOnly
+        ? []
+        : [
+            vBtn(this.busyText || t('ui2.testThis'), {
+              kind: 'ghost',
+              onClick: () => {
+                if (this.busyText) return
+                this.busyText = t('ui2.checkingConn')
+                this.renderActions()
+                void host.testPeer(p.id).then((d) => {
+                  this.busyText = ''
+                  this.resultText = d.ok ? t('ui2.testOkInline', { name: p.name }) : t('ui2.testFailInline', { name: p.name, msg: String(d.code) })
+                  this.bodyEl.replaceChildren()
+                  this.fillBody()
+                  this.renderActions()
+                })
+              },
+            }),
+            vBtn(t('ui2.syncThis'), {
+              kind: 'pri',
+              onClick: () => {
+                void host.syncPeer(p.id).then(() => {
+                  this.close()
+                })
+              },
+            }),
+          ]),
       vBtn(t('ui2.removeThis'), {
         kind: 'danger',
         onClick: () => {

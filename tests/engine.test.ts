@@ -168,6 +168,17 @@ describe('sync engine', () => {
     b.server?.close()
   })
 
+  it('inbound commit refreshes lastSuccessAt/lastSeenAt so a passive peer shows online immediately', async () => {
+    const peer = a.settings.peers.find((item) => item.id === 'device-b')!
+    peer.lastFailure = { code: 'address-invalid', at: 1 }
+    const before = Date.now()
+    await a.engine.recordPeerCommit('device-b', {}, {}, {})
+    expect(peer.lastSyncAt).toBeGreaterThanOrEqual(before)
+    expect(peer.lastSeenAt).toBeGreaterThanOrEqual(before)
+    expect(peer.lastSuccessAt).toBeGreaterThanOrEqual(before)
+    expect(peerConnectionState(peer)).toBe('ok')
+  })
+
   it('pulls a new file and records the baseline', async () => {
     const report = await b.engine.syncPeer('device-a', true)
     expect(report.ok).toBe(true)

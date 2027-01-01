@@ -120,25 +120,30 @@ function normalizePeer(raw: unknown): PeerConfig | null {
 
       ? normalizeAddress(peer.lastDiscoveredAddress) || undefined
       : undefined
+  const hasServer = peer.hasServer !== false
+  // 纯客户端设备本来就没有可拨的地址：清掉旧版对其「测试连接」留下的 address-invalid，避免重载后残留误导性失败记录
+  if (!hasServer && transport !== 'p2p' && !address && lastFailure?.code === 'address-invalid') lastFailure = undefined
   return {
     id: String(peer.id),
     name: String(peer.name || peer.address || '设备'),
     address,
     token: String(peer.token),
     platform,
-    hasServer: peer.hasServer !== false,
+    hasServer,
     autoSync: peer.autoSync !== false,
     transport,
     lastSyncAt: typeof peer.lastSyncAt === 'number' ? peer.lastSyncAt : undefined,
     lastSeenAt: typeof peer.lastSeenAt === 'number' ? peer.lastSeenAt : undefined,
     lastFailure,
-    // 旧配置只有 lastSyncAt（成功时写的），迁移成上次成功时间，避免升级后一律显示「从未连上」
-    lastSuccessAt:
-      typeof peer.lastSuccessAt === 'number' && Number.isFinite(peer.lastSuccessAt)
-        ? peer.lastSuccessAt
-        : typeof peer.lastSyncAt === 'number' && Number.isFinite(peer.lastSyncAt)
-          ? peer.lastSyncAt
-          : undefined,
+    // lastSyncAt 是成功同步时写的：旧配置只有 lastSyncAt 时迁移，已有 lastSuccessAt 时取较新值，
+    // 避免入站同步只写了 lastSyncAt 却因旧 lastSuccessAt 早于最近失败而显示离线
+    lastSuccessAt: (() => {
+      const success = typeof peer.lastSuccessAt === 'number' && Number.isFinite(peer.lastSuccessAt) ? peer.lastSuccessAt : undefined
+      const sync = typeof peer.lastSyncAt === 'number' && Number.isFinite(peer.lastSyncAt) ? peer.lastSyncAt : undefined
+      if (success === undefined) return sync
+      if (sync === undefined) return success
+      return Math.max(success, sync)
+    })(),
     lastGoodAddress,
     lastDiscoveredAddress,
   }

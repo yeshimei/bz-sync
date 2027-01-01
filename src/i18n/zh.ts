@@ -654,6 +654,7 @@ export const zh: Record<string, string> = {
   "ui2.deviceDetailTitle": "设备详情",
   "ui2.syncThis": "立即与这台设备同步",
   "ui2.testThis": "测试连接",
+  "ui2.clientPeerHint": "由对方发起同步，本机等待它来连接",
   "ui2.removeThis": "移除配对",
   "ui2.patronsAndLicense": "赞助人与许可证",
   "ui2.marketBtn": "GitHub",

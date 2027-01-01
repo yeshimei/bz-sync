@@ -2367,7 +2367,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       },
       getData: async (collection, ids) => this.engine.incomingData(collection, ids),
       putData: (collection, entries) => this.engine.applyIncomingData(collection, entries),
-      commit: (peerId, req) => this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted),
+      commit: async (peerId, req) => {
+        await this.engine.recordPeerCommit(peerId, req.files, req.data, req.dataDeleted)
+        // 入站同步成功后立即刷新已打开的页面（设备页在线状态/最近同步时间）
+        this.notifyPeersChanged()
+        this.emitDomain()
+      },
       getPairCode: () => this.ensurePairCode(),
       hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
       pair: async (info) => {

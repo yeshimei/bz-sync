@@ -61,6 +61,11 @@ export function isSamePeerTarget(
   return current !== undefined && current.address === launch.address && current.token === launch.token
 }
 
+/** 纯客户端设备（如手机）：没有本地服务，本机无法主动连接/测试，只能等它发起同步。P2P 角色由 host 另行判定。 */
+export function isClientOnlyPeer(peer: Pick<PeerConfig, 'hasServer' | 'transport'>): boolean {
+  return peer.hasServer === false && peer.transport !== 'p2p'
+}
+
 /** 同步/测试连接成功：把验证通过的归一地址写为当前 address 与 lastGoodAddress。非法值不动。 */
 export function markPeerAddressGood(peer: PeerConfig, address: string): boolean {
   const normalized = normalizeAddress(address)

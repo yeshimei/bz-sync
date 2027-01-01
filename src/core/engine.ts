@@ -3381,7 +3381,11 @@ export class SyncEngine {
     )
     const peer = this.deps.settings().peers.find((item) => item.id === peerId)
     if (peer) {
-      peer.lastSyncAt = Date.now()
+      const now = Date.now()
+      peer.lastSyncAt = now
+      // 入站提交也是成功同步：服务端/等待方要立即刷新在线状态，不能等重载时靠 lastSyncAt 迁移
+      peer.lastSeenAt = now
+      recordPeerDiagnosis(peer, { ok: true, code: 'ok', at: now })
       await this.deps.saveSettings()
     }
     await this.deps.saveState()
