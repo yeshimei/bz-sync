@@ -385,7 +385,7 @@ export function startSyncServer(deps: ServerDeps, port: number): Promise<SyncSer
   }
 
   const server = useTls
-    ? httpsModule!.createServer(
+    ? httpsModule.createServer(
         { cert: deps.tls!.cert!, key: deps.tls!.key!, ...(deps.tls!.passphrase ? { passphrase: deps.tls!.passphrase } : {}) },
         handler,
       )

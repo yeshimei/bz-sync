@@ -38,7 +38,7 @@ function isTurnUrl(url: string): boolean {
 export function normalizeSignalUrls(raw: readonly unknown[] | undefined): string[] {
   const out: string[] = []
   for (const entry of raw ?? []) {
-    const url = String(entry ?? '').trim()
+    const url = typeof entry === 'string' ? entry.trim() : ''
     if (isSignalUrl(url) && !out.includes(url)) out.push(url)
   }
   return out
@@ -48,7 +48,7 @@ export function normalizeSignalUrls(raw: readonly unknown[] | undefined): string
 export function normalizeTurnUrls(raw: readonly unknown[] | undefined): string[] {
   const out: string[] = []
   for (const entry of raw ?? []) {
-    const url = String(entry ?? '').trim()
+    const url = typeof entry === 'string' ? entry.trim() : ''
     if (isTurnUrl(url) && !out.includes(url)) out.push(url)
   }
   return out
@@ -74,10 +74,8 @@ export function planRelayCandidates(signalUrls: readonly string[], turn: TurnCon
 
 /** 把错误分类到稳定失败码；不读取/回传错误文本里的敏感内容。 */
 export function classifyRelayError(error: unknown): RelayFailureKind {
-  const code =
-    error && typeof error === 'object'
-      ? String((error as { code?: unknown }).code ?? (error as { name?: unknown }).name ?? '')
-      : ''
+  const rawCode = error && typeof error === 'object' ? (error as { code?: unknown }).code ?? (error as { name?: unknown }).name : undefined
+  const code = typeof rawCode === 'string' ? rawCode : ''
   const lower = code.toLowerCase()
   if (/timeout|timedout|etimedout/.test(lower)) return 'timeout'
   if (/auth|unauthorized|401|403|forbidden|credential/.test(lower)) return 'auth'

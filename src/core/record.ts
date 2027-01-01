@@ -134,7 +134,7 @@ export function setAtPath(root: Record<string, unknown>, path: string[], value: 
     const seg = path[i]!
     if (seg.startsWith('[')) {
       if (!Array.isArray(cur)) return
-      const next = cur.find((item) => matchArrayItem(item, seg))
+      const next = (cur as unknown[]).find((item: unknown) => matchArrayItem(item, seg))
       if (!isPlainObject(next)) return
       cur = next
     } else {
@@ -223,14 +223,14 @@ function mergeFieldAt(base: unknown, local: unknown, remote: unknown, path: stri
     for (const key of keys) {
       // 一侧缺键视为该侧未改：跟着另一侧，不报冲突（删除语义由顶层记录级处理）
       if (!(key in remote)) {
-        out[key] = (local as Record<string, unknown>)[key]
+        out[key] = local[key]
         continue
       }
       if (!(key in local)) {
-        out[key] = (remote as Record<string, unknown>)[key]
+        out[key] = remote[key]
         continue
       }
-      const res = mergeFieldAt(b[key], (local as Record<string, unknown>)[key], (remote as Record<string, unknown>)[key], [...path, key])
+      const res = mergeFieldAt(b[key], local[key], remote[key], [...path, key])
       conflictPaths.push(...res.conflictPaths)
       if (res.value !== undefined) out[key] = res.value
     }
@@ -367,7 +367,7 @@ export function mergeRecord(
         const nested = res.conflictPaths.some((cp) => cp.length > 1)
         if (nested && isPlainObject(res.value)) {
           // 嵌套冲突：保留自动合并的兄弟字段，只在冲突叶子取胜者
-          const scratch = { ...(res.value as Record<string, unknown>) }
+          const scratch = { ...res.value }
           for (const cp of res.conflictPaths) {
             const leaf = cp.slice(1)
             setAtPath(scratch, leaf, getAtPath(src, leaf))

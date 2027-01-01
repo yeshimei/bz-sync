@@ -215,7 +215,7 @@ function mergeNotes(base: unknown, local: unknown, remote: unknown, losers: Reco
     else if (deepEqual(rv, bv)) out[key] = lv
     else out[key] = lv
   }
-  return { items: [out] as unknown as JsonRecord[], conflicts }
+  return { items: [out], conflicts }
 }
 
 function lastReadOf(reading: unknown): number {
@@ -347,7 +347,7 @@ function bookSet(
     },
     labelOf: bookLabel,
     ...set,
-  } as DataRecordSet
+  }
 }
 
 export class ReaderAdapter implements DataAdapter {

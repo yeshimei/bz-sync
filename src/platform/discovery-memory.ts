@@ -53,7 +53,7 @@ export function parseCustomSegment(raw: string): string {
 export function normalizeCustomSegments(raw: readonly unknown[] | undefined): string[] {
   const out: string[] = []
   for (const entry of raw ?? []) {
-    const seg = parseCustomSegment(String(entry ?? ''))
+    const seg = parseCustomSegment(typeof entry === 'string' ? entry : '')
     if (seg && !out.includes(seg)) out.push(seg)
   }
   return out

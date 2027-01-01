@@ -19,7 +19,7 @@ export async function mapLimit<T, R>(
 ): Promise<SettledItem<R>[]> {
   const limit = Math.max(1, Math.min(16, Math.floor(concurrency || 1)))
   const entries = items.map((item, index) => ({ item, index }))
-  const results: SettledItem<R>[] = new Array(items.length)
+  const results = new Array<SettledItem<R>>(items.length)
   let cursor = 0
   const workers = Array.from({ length: limit }, async () => {
     for (;;) {

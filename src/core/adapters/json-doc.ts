@@ -199,7 +199,7 @@ function setDocPath(root: Dict, path: string[], value: unknown, fields: readonly
     if (segment.startsWith('[')) {
       if (!Array.isArray(cur)) return
       const key = segmentIdentity(segment)
-      const next = cur.find((item, index) => identityKey(item, fields, index) === key)
+      const next = (cur as unknown[]).find((item: unknown, index: number) => identityKey(item, fields, index) === key)
       if (!isPlainObject(next)) return
       cur = next
     } else {

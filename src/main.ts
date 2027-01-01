@@ -440,7 +440,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const fallbackName = this.isMobile ? '我的手机' : '我的电脑'
     this.settings = normalizeSettings(candidate, fallbackName)
     // 审计项 14：凭据优先进 SecretStorage，旧明文迁移进来；内存态仍保留供运行时使用
-    await this.initCredentialStore()
+    this.initCredentialStore()
     await readSecretsIntoSettings(this.settings, this.credentialStore!)
     await migrateSettingsSecrets(this.settings, this.credentialStore!)
     this.initDiscoveryMemory()

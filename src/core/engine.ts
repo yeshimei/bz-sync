@@ -3847,7 +3847,7 @@ export class SyncEngine {
       const seg = segments[i]!
       if (seg.startsWith('[')) {
         if (!Array.isArray(cur)) return
-        const next = cur.find((item) => this.loserIdentityMatches(item, seg))
+        const next = (cur as unknown[]).find((item: unknown) => this.loserIdentityMatches(item, seg))
         if (typeof next !== 'object' || next === null || Array.isArray(next)) return
         cur = next
       } else {
@@ -3906,7 +3906,7 @@ export class SyncEngine {
     set.records.set(envelope.recordId, restored)
     if (!set.order.includes(envelope.recordId)) set.order.push(envelope.recordId)
 
-    const adapter = this.adapters.find((item) => set!.key.startsWith(`${item.id}:`))
+    const adapter = this.adapters.find((item) => set.key.startsWith(`${item.id}:`))
     if (adapter) await adapter.write(this.deps.port, set, set.records, set.order)
 
     const restoredBytes = await this.readIfExists(set.path)

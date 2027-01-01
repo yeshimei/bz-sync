@@ -219,7 +219,7 @@ function decompressPayload(payload: Uint8Array, alg: EnvelopeCompression, maxPla
   const out = new Uint8Array(maxPlaintext + 1)
   let inflated: Uint8Array
   try {
-    inflated = inflateSync(payload, { out })
+    inflated = inflateSync(payload, { out }) as Uint8Array
   } catch {
     throw new StorageCryptoError('blob-format', 'deflate payload is invalid')
   }
@@ -255,7 +255,7 @@ export async function sealBlob(
     throw new StorageCryptoError('blob-too-large', `plaintext is ${plaintext.length} bytes (limit ${limit})`)
   }
   const alg: EnvelopeCompression = opts.alg === 'deflate' ? 'deflate' : 'none'
-  const payload = alg === 'deflate' ? deflateSync(plaintext, { level: 6 }) : plaintext
+  const payload: Uint8Array = alg === 'deflate' ? (deflateSync(plaintext, { level: 6 }) as Uint8Array) : plaintext
   const blobId = await blobIdFor(spaceKey, spaceId, plaintext)
   const key = await blobIdKey(spaceKey, spaceId, blobId)
   const subtle = requireSubtle()
@@ -387,7 +387,7 @@ export async function sealBlobPart(
   const limit = normalizeLimit(opts.limitBytes)
   if (plaintext.length > limit) throw new StorageCryptoError('blob-too-large', `part ${partIndex} is ${plaintext.length} bytes (limit ${limit})`)
   const alg: EnvelopeCompression = opts.alg === 'deflate' ? 'deflate' : 'none'
-  const payload = alg === 'deflate' ? deflateSync(plaintext, { level: 6 }) : plaintext
+  const payload: Uint8Array = alg === 'deflate' ? (deflateSync(plaintext, { level: 6 }) as Uint8Array) : plaintext
   const key = await partKey(spaceKey, spaceId, blobId, partIndex)
   const subtle = requireSubtle()
   const iv = randomBytes(BLOB_IV_BYTES)
