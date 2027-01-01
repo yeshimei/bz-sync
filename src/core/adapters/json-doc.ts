@@ -25,6 +25,7 @@ import { deepEqual, hashRecord } from '../record'
 import { sha256 } from '../hash'
 import { atomicWriteFile, backupFilePathFor } from '../../platform/atomic-file'
 import type { DataAdapter, DataRecordSet } from './bz-bill'
+import { parseJsonArray } from './jsonl'
 
 const MAX_DOC_BYTES = 32 * 1024 * 1024
 export const ARRAY_ROOT_KEY = '$items'
@@ -294,6 +295,59 @@ function mergeValue(
   return { value: local, conflictPaths: [[...path]], losers }
 }
 
+/** 原始值（非对象）条目的计数键；与对象身份键互不干扰。 */
+function scalarKey(item: unknown): string {
+  if (item === null) return 'sc:null'
+  return `sc:${typeof item}:${JSON.stringify(item)}`
+}
+
+/**
+ * 原始值数组按多重集并集合并（§18）：
+ * 每个值保留次数 = max(base 存活次数, local 次数, remote 次数)；
+ * 顺序按 base 首次出现序 → local 剩余序 → remote 剩余序，确定性可复现。
+ * 两侧各自新增同一标量各 1 次：max(1,1)=1，不会翻倍。
+ */
+function mergeScalarArrays(bArr: unknown[], lArr: unknown[], rArr: unknown[]): DocOutcome {
+  const count = (arr: unknown[]): Map<string, number> => {
+    const m = new Map<string, number>()
+    for (const item of arr) m.set(scalarKey(item), (m.get(scalarKey(item)) ?? 0) + 1)
+    return m
+  }
+  const cB = count(bArr)
+  const cL = count(lArr)
+  const cR = count(rArr)
+  const order: string[] = []
+  const firstValue = new Map<string, unknown>()
+  const collect = (arr: unknown[]): void => {
+    for (const item of arr) {
+      const key = scalarKey(item)
+      if (!order.includes(key)) {
+        order.push(key)
+        firstValue.set(key, item)
+      }
+    }
+  }
+  collect(bArr)
+  collect(lArr)
+  collect(rArr)
+  const keptTimes = (key: string): number => {
+    const cb = cB.get(key) ?? 0
+    const cl = cL.get(key) ?? 0
+    const cr = cR.get(key) ?? 0
+    if (cl === 0 && cr === 0) return 0
+    // 一侧删、另一侧相对 base 没改：跟着删（与对象条目删除语义一致）
+    if (cl < cb && cr === cb) return cl
+    if (cr < cb && cl === cb) return cr
+    return Math.max(cl, cr)
+  }
+  const out: unknown[] = []
+  for (const key of order) {
+    const times = keptTimes(key)
+    for (let i = 0; i < times; i += 1) out.push(firstValue.get(key))
+  }
+  return { value: out, conflictPaths: [], losers: [] }
+}
+
 function mergeArrays(
   base: unknown,
   local: unknown,
@@ -305,6 +359,11 @@ function mergeArrays(
   const bArr: unknown[] = Array.isArray(base) ? base : []
   const lArr: unknown[] = Array.isArray(local) ? local : []
   const rArr: unknown[] = Array.isArray(remote) ? remote : []
+
+  // 整组都是原始值：走多重集并集，不按身份键去重折叠
+  if ([...bArr, ...lArr, ...rArr].every((item) => !isPlainObject(item))) {
+    return mergeScalarArrays(bArr, lArr, rArr)
+  }
 
   const toMap = (arr: unknown[]): Map<string, unknown> => {
     const map = new Map<string, unknown>()
@@ -524,6 +583,8 @@ export class JsonDocAdapter implements DataAdapter {
     mtime: number,
     valid: boolean,
     error?: string,
+    issues?: DataRecordSet['issues'],
+    preservedItems?: DataRecordSet['preservedItems'],
   ): DataRecordSet {
     return {
       key: `${this.id}:${file.id}`,
@@ -539,6 +600,8 @@ export class JsonDocAdapter implements DataAdapter {
       fileHash,
       mtime,
       error,
+      issues,
+      preservedItems,
       docId: file.id,
       mergeRecord: (base, local, remote) => {
         const m = mergeJsonDoc(base, local, remote, this.identityFields)
@@ -578,18 +641,32 @@ export class JsonDocAdapter implements DataAdapter {
       } catch {
         continue
       }
+      const text = utf8Decode(bytes)
       let parsed: unknown
       let valid = true
       let error: string | undefined
+      let issues: DataRecordSet['issues']
+      let preservedItems: DataRecordSet['preservedItems']
       try {
-        parsed = JSON.parse(utf8Decode(bytes))
+        parsed = JSON.parse(text)
       } catch {
         parsed = {}
         valid = false
         error = 'bad-json-doc'
       }
-      const records = new Map<string, JsonRecord>([[file.id, wrapDocRoot(parsed)]])
-      out.push(this.makeSet(file, records, sha256(bytes), stat.mtime, valid, error))
+      // 数组根：逐元素归位，坏元素原文保留到 preservedItems，写回时按原位附回（§22）
+      if (valid && Array.isArray(parsed)) {
+        const arrSet = parseJsonArray(text, this.identityFields)
+        issues = arrSet.issues
+        preservedItems = arrSet.preservedItems
+        valid = arrSet.valid
+        error = arrSet.error
+        parsed = { [ARRAY_ROOT_KEY]: [...arrSet.records.values()] }
+      } else {
+        parsed = wrapDocRoot(parsed)
+      }
+      const records = new Map<string, JsonRecord>([[file.id, parsed as JsonRecord]])
+      out.push(this.makeSet(file, records, sha256(bytes), stat.mtime, valid, error, issues, preservedItems))
     }
     return out
   }
@@ -613,6 +690,13 @@ export class JsonDocAdapter implements DataAdapter {
     const id = set.docId ?? set.key.slice(this.id.length + 1)
     const record = records.get(id) ?? {}
     const root = Array.isArray(record[ARRAY_ROOT_KEY]) ? record[ARRAY_ROOT_KEY] : record
+
+    // §22：数组根里未能归位的坏元素按原下标顺序附回，不静默丢弃
+    if (Array.isArray(root) && set.preservedItems?.length) {
+      for (const item of [...set.preservedItems].sort((a, b) => a.index - b.index)) {
+        root.push(JSON.parse(item.raw))
+      }
+    }
 
     // §23 写前复核：重读磁盘内容，基准哈希对得上才允许覆盖。
     let existingBytes: Uint8Array | undefined
