@@ -4,9 +4,20 @@
  * 本类只负责「房间 + action + peerId↔deviceId 绑定 + 状态/日志」，
  * 不承载同步协议 op，也不承载配对逻辑；入站请求由 p2p-adapter 复用 main 的处理层。
  * 房间工厂通过注入传入，核心与测试都不直接依赖 Trystero 包。
+ *
+ * 审计项 6：中继候选经 RelayFallback 顺序驱动——首候选未在超时窗口内连上 peer，
+ * 销毁当前房间并用下一候选 broker 重新 join；TURN 候选携带对应 ICE；连上 peer 后停止回退。
  */
 import type { HttpFn } from './client'
-import { planRelayCandidates, toIceServers, type TurnConfig } from './relay-fallback'
+import {
+  RelayFallback,
+  classifyRelayError,
+  planRelayCandidates,
+  toIceServers,
+  type RelayCandidate,
+  type RelayFailureKind,
+  type TurnConfig,
+} from './relay-fallback'
 
 export interface BridgeRequest {
   headers: Record<string, string>
@@ -42,6 +53,8 @@ export interface P2pLinkOptions {
   /** TURN 中继凭据（审计项 6）；作为信号 broker 失败后的兜底回退。 */
   turn?: TurnConfig
   maxReceiveBytes?: number
+  /** 单候选未在该时间内连上 peer 则切换下一候选（默认 12_000ms；0 关闭定时回退）。 */
+  relaySwitchTimeoutMs?: number
 }
 
 export type P2pPhase = 'idle' | 'starting' | 'waiting' | 'connected' | 'stopped'
@@ -56,6 +69,7 @@ export const DEFAULT_APP_ID = 'bz-sync.local'
 export const DEFAULT_RELAY_URLS = ['wss://broker.emqx.io:8084/mqtt']
 const ACTION_NAME = 'bz-http'
 const DEFAULT_MAX_RECEIVE = 128 * 1024 * 1024
+const DEFAULT_RELAY_SWITCH_TIMEOUT_MS = 12_000
 
 interface Waiter {
   resolve: (peerId: string) => void
@@ -82,6 +96,10 @@ export class P2pLink {
   private closed = false
   private phase: P2pPhase = 'idle'
   private waiterSeq = 0
+  /** 审计项 6：中继候选状态机；懒创建，旧构造签名不受影响。 */
+  private fallback: RelayFallback | null = null
+  private relayTimer: number | null = null
+  private switching = false
 
   constructor(
     opts: P2pLinkOptions,
@@ -98,23 +116,22 @@ export class P2pLink {
 
   start(): void {
     if (this.room || this.closed) return
-    this.phase = 'starting'
-    const configuredRelays = (this.opts.relayUrls ?? []).map((url) => url.trim()).filter(Boolean)
-    const candidates = planRelayCandidates(configuredRelays, this.opts.turn)
-    const signalUrls = candidates.filter((c) => c.kind === 'signal').map((c) => c.url)
-    const iceServers = toIceServers(candidates)
-    const config = {
-      appId: this.opts.appId ?? DEFAULT_APP_ID,
-      password: this.opts.password,
-      relayConfig: {
-        urls: signalUrls.length > 0 ? signalUrls : DEFAULT_RELAY_URLS,
-        warnOnRelayFailure: false,
-      },
-      ...(iceServers.length > 0 ? { iceServers } : {}),
-      maxReceiveBytes: this.opts.maxReceiveBytes ?? DEFAULT_MAX_RECEIVE,
+    if (!this.fallback) {
+      const configuredRelays = (this.opts.relayUrls ?? []).map((url) => url.trim()).filter(Boolean)
+      this.fallback = new RelayFallback(planRelayCandidates(configuredRelays, this.opts.turn))
     }
+    this.establishCurrent()
+  }
+
+  /** 用当前候选 broker 建房间；先清理上一房间的订阅与连接。 */
+  private establishCurrent(): void {
+    if (this.closed) return
+    this.tearDownRoom()
+    const candidate = this.fallback?.current() ?? null
+    const config = this.buildConfig(candidate)
     const room = this.join(config, this.opts.roomId)
     this.room = room
+    this.phase = 'starting'
     this.action = room.makeAction<BridgeRequest, BridgeResponse>(ACTION_NAME, { kind: 'request' })
     this.action.onRequest(async (req) => {
       if (!this.requestHandler) return { status: 503, text: JSON.stringify({ ok: false, error: 'p2p-no-handler' }) }
@@ -129,6 +146,7 @@ export class P2pLink {
       room.onPeerJoin((context) => {
         const peerId = peerIdOf(context)
         this.peerIds.add(peerId)
+        this.onRelayConnected()
         this.settleWaiters(peerId)
         this.emit()
         this.log?.(`p2p peer join ${peerId}`)
@@ -148,10 +166,101 @@ export class P2pLink {
     this.unsubscribe.push(
       room.onError?.((error) => {
         this.log?.(`p2p room error ${error.kind || ''} ${error.message || ''}`.trim())
+        this.switchToNext(classifyRelayError(error))
       }) ?? (() => undefined),
     )
     for (const peerId of Object.keys(room.getPeers())) this.peerIds.add(peerId)
+    this.scheduleRelayTimer()
     this.emit()
+  }
+
+  /** 构建当前候选对应的 join 配置：信号 broker 只带当前候选；TURN ICE 随候选携带。 */
+  private buildConfig(candidate: RelayCandidate | null): Record<string, unknown> {
+    const allIce = toIceServers(this.fallback?.list() ?? [])
+    const relayUrls = candidate?.kind === 'signal' ? [candidate.url] : []
+    const ice = candidate?.kind === 'turn' ? toIceServers([candidate]) : allIce
+    const config: Record<string, unknown> = {
+      appId: this.opts.appId ?? DEFAULT_APP_ID,
+      password: this.opts.password,
+      relayConfig: {
+        urls: relayUrls.length > 0 ? relayUrls : DEFAULT_RELAY_URLS,
+        warnOnRelayFailure: false,
+      },
+      maxReceiveBytes: this.opts.maxReceiveBytes ?? DEFAULT_MAX_RECEIVE,
+    }
+    if (ice.length > 0) {
+      config.iceServers = ice
+      config.rtcConfig = { iceServers: ice }
+      config.turnConfig = ice
+    }
+    return config
+  }
+
+  /** 连上 peer：停止回退定时器，在状态机里记录成功。 */
+  private onRelayConnected(): void {
+    this.clearRelayTimer()
+    const index = this.fallback?.currentIndex ?? -1
+    if (index >= 0) this.fallback?.success(index)
+  }
+
+  private scheduleRelayTimer(): void {
+    this.clearRelayTimer()
+    const timeoutMs = this.opts.relaySwitchTimeoutMs ?? DEFAULT_RELAY_SWITCH_TIMEOUT_MS
+    if (timeoutMs <= 0 || (this.fallback?.count ?? 0) <= 1) return
+    this.relayTimer = window.setTimeout(() => this.relayTimeout(), timeoutMs)
+    ;(this.relayTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  private clearRelayTimer(): void {
+    if (this.relayTimer !== null) {
+      window.clearTimeout(this.relayTimer)
+      this.relayTimer = null
+    }
+  }
+
+  /** 定时未连上 peer：记录超时并推进到下一候选。 */
+  private relayTimeout(): void {
+    if (this.closed || this.peerIds.size > 0) return
+    this.switchToNext('timeout')
+  }
+
+  /** 记录当前候选失败，销毁旧房间并用下一候选重新 join；无候选可换则退出回退。 */
+  private switchToNext(kind: RelayFailureKind): void {
+    if (this.closed || this.switching) return
+    if (!this.fallback) return
+    const next = this.fallback.recordCurrentFailure(kind)
+    if (!next) {
+      this.log?.(`p2p relay fallback exhausted (${kind})`)
+      this.clearRelayTimer()
+      return
+    }
+    this.switching = true
+    try {
+      this.log?.(`p2p relay switch to ${next.kind} candidate`)
+      this.establishCurrent()
+    } finally {
+      this.switching = false
+    }
+  }
+
+  /** 清理当前房间的订阅、房间与动作；不触碰 peerIds / waiters。 */
+  private tearDownRoom(): void {
+    this.clearRelayTimer()
+    for (const off of this.unsubscribe) {
+      try {
+        off()
+      } catch {
+        // 已解除
+      }
+    }
+    this.unsubscribe = []
+    try {
+      this.room?.leave()
+    } catch {
+      // 已离开
+    }
+    this.room = null
+    this.action = null
   }
 
   state(): P2pLinkState {
@@ -234,28 +343,16 @@ export class P2pLink {
     if (this.closed) return
     this.closed = true
     this.phase = 'stopped'
+    this.clearRelayTimer()
     for (const waiter of [...this.waiters.values()]) {
       waiter.reject(new Error('p2p-closed'))
     }
     this.waiters.clear()
-    for (const off of this.unsubscribe) {
-      try {
-        off()
-      } catch {
-        /* 已解除 */
-      }
-    }
-    this.unsubscribe = []
+    this.tearDownRoom()
     this.peerIds.clear()
     this.deviceToPeer.clear()
     this.requestHandler = null
-    try {
-      this.room?.leave()
-    } catch {
-      /* 已离开 */
-    }
-    this.room = null
-    this.action = null
+    this.fallback = null
     this.emit()
   }
 

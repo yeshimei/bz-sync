@@ -74,7 +74,8 @@ export function planRelayCandidates(signalUrls: readonly string[], turn: TurnCon
 
 /** 把错误分类到稳定失败码；不读取/回传错误文本里的敏感内容。 */
 export function classifyRelayError(error: unknown): RelayFailureKind {
-  const rawCode = error && typeof error === 'object' ? (error as { code?: unknown }).code ?? (error as { name?: unknown }).name : undefined
+  const raw = error && typeof error === 'object' ? error as { code?: unknown; name?: unknown; kind?: unknown } : undefined
+  const rawCode = raw?.code ?? raw?.name ?? raw?.kind
   const code = typeof rawCode === 'string' ? rawCode : ''
   const lower = code.toLowerCase()
   if (/timeout|timedout|etimedout/.test(lower)) return 'timeout'
@@ -95,6 +96,7 @@ export class RelayFallback {
   private failures = new Map<number, RelayFailureKind>()
   private cursor = 0
   private lastSuccess = -1
+  private lastFailureKind: RelayFailureKind | null = null
 
   constructor(candidates: RelayCandidate[]) {
     this.candidates = [...candidates]
@@ -102,6 +104,16 @@ export class RelayFallback {
 
   get count(): number {
     return this.candidates.length
+  }
+
+  /** 当前候选下标（越界为 -1）。 */
+  get currentIndex(): number {
+    return this.cursor < this.candidates.length ? this.cursor : -1
+  }
+
+  /** 最近一次失败分类（未失败为 null）。 */
+  get lastFailure(): RelayFailureKind | null {
+    return this.lastFailureKind
   }
 
   list(): RelayCandidate[] {
@@ -121,6 +133,7 @@ export class RelayFallback {
   recordFailure(index: number, kind: RelayFailureKind): void {
     if (index < 0 || index >= this.candidates.length) return
     this.failures.set(index, kind)
+    this.lastFailureKind = kind
   }
 
   recordCurrentFailure(kind: RelayFailureKind): RelayCandidate | null {
