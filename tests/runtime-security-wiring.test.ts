@@ -19,8 +19,8 @@ const PEER: PeerConfig = {
   autoSync: true,
 }
 
-function makePlugin(): BzSyncPlugin {
-  const plugin = new BzSyncPlugin({} as never, { id: 'bz-sync', version: '0.1.0' } as never)
+function makePlugin(app: unknown = {}): BzSyncPlugin {
+  const plugin = new BzSyncPlugin(app as never, { id: 'bz-sync', version: '0.1.0' } as never)
   plugin.settings = normalizeSettings({ ...defaultSettings(), peers: [{ ...PEER }] })
   plugin.state = emptyState('local-a')
   plugin.t = createT('zh')
@@ -80,8 +80,20 @@ describe('runtime credential transport guard (audit 14)', () => {
 })
 
 describe('runtime secret persistence (audit 14)', () => {
-  it('saveSettings writes secrets to the credential store and strips plaintext from the persisted snapshot', async () => {
-    const plugin = makePlugin()
+  it('saveSettings writes secrets to SecretStorage and strips plaintext from the persisted snapshot', async () => {
+    const secrets = new Map<string, string>()
+    const app = {
+      secretStorage: {
+        getSecret: async (key: string) => secrets.get(key) ?? '',
+        setSecret: async (key: string, value: string) => {
+          secrets.set(key, value)
+        },
+        clearSecret: async (key: string) => {
+          secrets.delete(key)
+        },
+      },
+    }
+    const plugin = makePlugin(app)
     plugin.settings.hub = {
       hubUrl: 'https://hub.example.com',
       vaultId: 'vault',
@@ -111,6 +123,30 @@ describe('runtime secret persistence (audit 14)', () => {
     expect(await store.get('bz-sync:hub:token')).toBe('hub-token')
     expect(await store.get('bz-sync:turn:credential')).toBe('turn-c')
 
+    saveData.mockRestore()
+  })
+
+  it('keeps plaintext credentials when the host has no SecretStorage (graceful legacy fallback)', async () => {
+    const plugin = makePlugin()
+    plugin.settings.hub = {
+      hubUrl: 'https://hub.example.com',
+      vaultId: 'vault',
+      token: 'hub-token',
+      vk: 'hub-vk',
+      deviceId: 'dev-1',
+      autoSync: true,
+    }
+    const snapshots: unknown[] = []
+    const saveData = vi.spyOn(plugin, 'saveData').mockImplementation(async (data) => {
+      snapshots.push(JSON.parse(JSON.stringify(data)))
+    })
+
+    await plugin.saveSettings()
+
+    const snapshot = snapshots.at(-1) as { settings?: { peers?: Array<{ token?: string }>; hub?: { token?: string } } }
+    expect(snapshot.settings?.peers?.[0]?.token).toBe('peer-secret-token')
+    expect(snapshot.settings?.hub?.token).toBe('hub-token')
+    expect(await priv(plugin).getCredentialStore().get('bz-sync:hub:token')).toBe('hub-token')
     saveData.mockRestore()
   })
 })

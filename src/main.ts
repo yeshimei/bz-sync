@@ -227,6 +227,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private discovered = new DiscoveryRegistry()
   /** 分层凭据存储（SecretStorage 优先，内存兜底）；懒创建，旧测试无 secretStorage 也能降级 */
   private credentialStore: CredentialStore | null = null
+  /** 真实安全存储可用时才剥离 data.json 明文；无 SecretStorage 的旧宿主保留明文兜底，避免重启丢凭据 */
+  private credentialStorePersistent = false
   /** 发现记忆：上次可用地址/网段优先复用；持久化在 dataJson 适配层 */
   private discoveryMemory: DiscoveryMemory | null = null
   /** 传输安全强告警（稳定码/文案 key，不含凭据/地址）；可被状态与测试读取 */
@@ -449,9 +451,15 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (this.credentialStore) return
     const app = this.app as unknown as { secretStorage?: SecretStorageLike }
     const primary = new ObsidianSecretStore(app?.secretStorage ?? null)
+    this.credentialStorePersistent = primary.available
     this.credentialStore = primary.available
       ? new LayeredCredentialStore(primary, new MemoryCredentialStore())
       : new MemoryCredentialStore()
+  }
+
+  /** 落盘设置快照：有持久化安全存储时剥离明文；旧宿主无 SecretStorage 时原样保存以保持可回读。 */
+  private persistedSettings(): Settings {
+    return this.credentialStorePersistent ? stripSecretsForPersistence(this.settings) : this.settings
   }
 
   /** 取凭据存储（兼容未走 onload 的测试场景：缺省降级内存）。 */
@@ -484,7 +492,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async saveSettings(opts: { internal?: boolean } = {}): Promise<void> {
     // 审计项 14：先把内存凭据写入安全存储，落盘快照剥离明文，不写回 data.json
     await persistSecretsToStore(this.settings, this.getCredentialStore())
-    await this.saveData({ version: 1, ...this.dataJson, settings: stripSecretsForPersistence(this.settings) })
+    await this.saveData({ version: 1, ...this.dataJson, settings: this.persistedSettings() })
 
     const key = connectionSignature(this.settings)
     if (key !== this.lastConnectionKey) {
@@ -498,7 +506,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   /** 授权等后端直接写 data.json 顶层补丁：合并后随 settings 一起落盘 */
   private async persistDataJson(): Promise<void> {
     await persistSecretsToStore(this.settings, this.getCredentialStore())
-    await this.saveData({ version: 1, ...this.dataJson, settings: stripSecretsForPersistence(this.settings) })
+    await this.saveData({ version: 1, ...this.dataJson, settings: this.persistedSettings() })
     this.updateStatus()
   }
 
