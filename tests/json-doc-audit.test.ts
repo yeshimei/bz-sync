@@ -20,12 +20,12 @@ describe('JSON 文档三方合并（§17 字段级条目合并）', () => {
     expect(item.note).toBe('对面改')
   })
 
-  it('同一条目同一字段两边都改且无时间戳：冒泡为顶层冲突', () => {
+  it('同一条目同一字段两边都改且无时间戳：冲突定位到条目叶子子路径', () => {
     const base = { items: [{ id: 'x', title: '旧' }] }
     const local = { items: [{ id: 'x', title: '本机' }] }
     const remote = { items: [{ id: 'x', title: '对面' }] }
     const res = mergeJsonDoc(base, local, remote)
-    expect(res.conflicts).toEqual(['items'])
+    expect(res.conflicts).toEqual(['items[id:id:x].title'])
   })
 
   it('同字段冲突但带时间戳：较新者胜，且不把内部字段冲突冒泡', () => {
@@ -53,12 +53,12 @@ describe('数组并集与身份（§18）', () => {
     expect(follow.record.tags).toEqual(['a', 'd', 'c'])
   })
 
-  it('一边删条目、另一边改过：删除-修改冲突', () => {
+  it('一边删条目、另一边改过：删除-修改冲突定位到条目', () => {
     const base = { items: [{ id: 'a', v: 1 }, { id: 'b', v: 2 }] }
     const local = { items: [{ id: 'b', v: 2 }] }
     const remote = { items: [{ id: 'a', v: 11 }, { id: 'b', v: 2 }] }
     const res = mergeJsonDoc(base, local, remote)
-    expect(res.conflicts).toEqual(['items'])
+    expect(res.conflicts).toEqual(['items[id:id:a]'])
   })
 
   it('无身份字段的对象退内容指纹：不整数组冲突，同内容去重', () => {
@@ -116,7 +116,7 @@ describe('add-add 深合并（§28）', () => {
     const local = { cfg: { a: 1, note: 'L' } }
     const remote = { cfg: { b: 2, note: 'R' } }
     const res = mergeJsonDoc(base, local, remote)
-    expect(res.conflicts).toEqual(['cfg'])
+    expect(res.conflicts).toEqual(['cfg.note'])
     expect(res.record.cfg).toMatchObject({ a: 1, b: 2, note: 'L' })
   })
 
@@ -188,5 +188,38 @@ describe('JsonDocAdapter 写回保格式与并发复核（§23）', () => {
     const backup = [...port.files.keys()].find((k) => k.endsWith('.bz-sync-bak'))
     expect(backup).toBeDefined()
     expect(port.text(backup!)).toBe('{坏内容')
+  })
+})
+
+describe('冲突子路径精准解决（条目 16）', () => {
+  it('嵌套对象：只覆盖所选叶子，保留自动合并的兄弟字段与其它顶层字段', () => {
+    const base = { cfg: { a: 0, note: '旧', shared: 1 }, other: 'o' }
+    const local = { cfg: { a: 1, note: 'L', shared: 1 }, other: 'o-l' }
+    const remote = { cfg: { b: 2, note: 'R', shared: 1 }, other: 'o' }
+    const res = mergeJsonDoc(base, local, remote)
+    expect(res.conflicts).toEqual(['cfg.note'])
+    const resolved = resolveJsonDoc(base, local, remote, { 'cfg.note': 'remote' })
+    expect(resolved.cfg).toMatchObject({ a: 1, b: 2, note: 'R' })
+    expect(resolved.other).toBe('o-l')
+  })
+
+  it('数组条目：只替换该条目冲突字段，保留同条目自动合并字段与其它条目', () => {
+    const base = { items: [{ id: 'x', title: '旧', tag: 't0' }, { id: 'y', keep: 1 }] }
+    const local = { items: [{ id: 'x', title: 'L', tag: 't0' }, { id: 'y', keep: 1 }] }
+    const remote = { items: [{ id: 'x', title: 'R', tag: 't2' }, { id: 'y', keep: 2 }] }
+    const res = mergeJsonDoc(base, local, remote)
+    expect(res.conflicts).toEqual(['items[id:id:x].title'])
+    const resolved = resolveJsonDoc(base, local, remote, { 'items[id:id:x].title': 'remote' })
+    const items = resolved.items as Array<Record<string, unknown>>
+    expect(items[0]).toMatchObject({ id: 'x', title: 'R', tag: 't2' })
+    expect(items[1]).toMatchObject({ id: 'y', keep: 2 })
+  })
+
+  it('旧顶层键选择兼容：整字段替换仍可用', () => {
+    const base = { cfg: { note: '旧' } }
+    const local = { cfg: { note: 'L' } }
+    const remote = { cfg: { note: 'R' } }
+    const resolved = resolveJsonDoc(base, local, remote, { cfg: 'remote' })
+    expect(resolved.cfg).toEqual({ note: 'R' })
   })
 })

@@ -1,6 +1,8 @@
 /**
  * 记录级合并：数据集合里每一条是一个独立单元（账单的一笔、一条划线、一条规则）。
- * 字段级判断，能自动合的绝不打扰；只有双方把同一字段改成不同值才进冲突。
+ * 字段级判断，能自动合的绝不打扰；只有双方把同一叶子字段改成不同值才进冲突。
+ * 冲突定位到最小子路径（`cfg.note` 这类点分路径），解决时只精准覆盖该子路径，
+ * 保留兄弟字段 / 自动合并内容；旧的顶层字段名选择方式仍然兼容。
  */
 import { sha256Text } from './hash'
 import type { JsonRecord } from './types'
@@ -27,6 +29,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 }
 
 export interface FieldDiff {
+  /** 叶子子路径（点分，如 `cfg.note`）；顶层标量冲突时即字段名 */
   field: string
   base: unknown
   local: unknown
@@ -37,6 +40,7 @@ export interface FieldDiff {
 
 /** 时间戳决胜 / 冲突落败的一侧（§19，可选；供 engine 落恢复中心 / 冲突记录） */
 export interface RecordLoser {
+  /** 落败叶子子路径（点分）；兼容旧调用方的顶层字段名 */
   field: string
   winner: 'local' | 'remote'
   base: unknown
@@ -47,7 +51,7 @@ export interface RecordLoser {
 
 export interface RecordMerge {
   record: JsonRecord
-  /** 无法自动决定的字段（需要用户选） */
+  /** 无法自动决定的叶子子路径（点分；旧数据为顶层字段名） */
   conflicts: string[]
   /** 落败一侧的值（§19，可选；旧调用方可忽略） */
   losers?: RecordLoser[]
@@ -73,26 +77,100 @@ function tsOf(record: JsonRecord | undefined, field: string | undefined): number
   return 0
 }
 
-/** 逐字段列出差异（界面展开「逐字段」时用） */
+/** 按路径取值；路径任一段落空返回 undefined。 */
+export function getAtPath(obj: unknown, path: string[]): unknown {
+  let cur = obj
+  for (const key of path) {
+    if (!isPlainObject(cur)) return undefined
+    cur = cur[key]
+  }
+  return cur
+}
+
+/** 按路径写值；父链缺失时补对象；value 为 undefined 时删除该键。 */
+export function setAtPath(root: Record<string, unknown>, path: string[], value: unknown): void {
+  let cur = root
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const key = path[i]!
+    const next = isPlainObject(cur[key]) ? (cur[key] as Record<string, unknown>) : {}
+    cur[key] = next
+    cur = next
+  }
+  const last = path[path.length - 1]!
+  if (value === undefined) delete cur[last]
+  else cur[last] = value
+}
+
+/** 点分路径拆段；兼容旧的顶层键（不含点）。 */
+export function splitFieldPath(field: string): string[] {
+  return field.split('.').filter((part) => part.length > 0)
+}
+
+/**
+ * 冲突字段匹配：兼容旧顶层键与新点分子路径——
+ * 相等，或互为父子前缀（`cfg` ↔ `cfg.note`）都视为命中。
+ */
+export function fieldMatches(needed: readonly string[], field: string): boolean {
+  return needed.some(
+    (f) => f === field || field.startsWith(`${f}.`) || f.startsWith(`${field}.`),
+  )
+}
+
+interface FieldOutcome {
+  value: unknown
+  /** 冲突叶子路径（相对本次调用起点）；空数组 = 已自动合并 */
+  conflictPaths: string[][]
+}
+
+/** 逐字段（递归到叶子）三方合并；冲突上报最小子路径，不把整对象冒泡成顶层冲突。 */
+function mergeFieldAt(base: unknown, local: unknown, remote: unknown, path: string[]): FieldOutcome {
+  if (deepEqual(local, remote)) return { value: local, conflictPaths: [] }
+  if (deepEqual(local, base)) return { value: remote, conflictPaths: [] }
+  if (deepEqual(remote, base)) return { value: local, conflictPaths: [] }
+  // §28：两边同时新增 / 同改一个对象 → 先递归深合并，只有叶子真冲突才上报
+  if (isPlainObject(local) && isPlainObject(remote)) {
+    const b = isPlainObject(base) ? base : {}
+    const out: Record<string, unknown> = {}
+    const conflictPaths: string[][] = []
+    const keys = new Set([...Object.keys(b), ...Object.keys(local), ...Object.keys(remote)])
+    for (const key of keys) {
+      // 一侧缺键视为该侧未改：跟着另一侧，不报冲突（删除语义由顶层记录级处理）
+      if (!(key in remote)) {
+        out[key] = (local as Record<string, unknown>)[key]
+        continue
+      }
+      if (!(key in local)) {
+        out[key] = (remote as Record<string, unknown>)[key]
+        continue
+      }
+      const res = mergeFieldAt(b[key], (local as Record<string, unknown>)[key], (remote as Record<string, unknown>)[key], [...path, key])
+      conflictPaths.push(...res.conflictPaths)
+      if (res.value !== undefined) out[key] = res.value
+    }
+    return { value: out, conflictPaths }
+  }
+  return { value: local, conflictPaths: [[...path]] }
+}
+
+/** 逐字段列出差异（界面展开「逐字段」时用）；叶子路径点分。 */
 export function fieldDiff(
   base: JsonRecord | undefined,
   local: JsonRecord,
   remote: JsonRecord,
 ): FieldDiff[] {
-  const fields = new Set<string>([
-    ...Object.keys(base ?? {}),
-    ...Object.keys(local),
-    ...Object.keys(remote),
-  ])
   const out: FieldDiff[] = []
-  for (const field of [...fields].sort()) {
-    const b = valuesOf(base, field)
-    const l = valuesOf(local, field)
-    const r = valuesOf(remote, field)
-    if (deepEqual(l, r)) continue
-    if (deepEqual(l, b) || deepEqual(r, b)) continue
-    out.push({ field, base: b, local: l, remote: r, conflict: true })
+  const walk = (b: unknown, l: unknown, r: unknown, path: string[]): void => {
+    if (deepEqual(l, r)) return
+    if (deepEqual(l, b) || deepEqual(r, b)) return
+    if (isPlainObject(l) && isPlainObject(r)) {
+      const bObj = isPlainObject(b) ? b : {}
+      const keys = new Set([...Object.keys(bObj), ...Object.keys(l), ...Object.keys(r)])
+      for (const key of keys) walk(bObj[key], l[key], r[key], [...path, key])
+      return
+    }
+    out.push({ field: path.join('.'), base: b, local: l, remote: r, conflict: true })
   }
+  walk(base, local, remote, [])
   return out
 }
 
@@ -100,34 +178,9 @@ export function fieldDiff(
  * 三方记录合并。
  * - 一边没动 → 用另一边；
  * - 两边动了不同字段 → 各自取；
- * - 同改一个对象 → 先递归深合并，只有叶子字段真冲突才上报（§28）；
- * - 同一叶子字段都动了 → 有时间戳按时间新者胜（落败值进 losers），否则进冲突（默认保留本地）。
+ * - 同改一个对象 → 先递归深合并，冲突叶子才上报（§28）；
+ * - 同一叶子都动了 → 有时间戳按时间新者胜（落败值进 losers），否则进冲突（默认保留本地）。
  */
-function mergeField(
-  base: unknown,
-  local: unknown,
-  remote: unknown,
-  field: string,
-): { value: unknown; conflict: boolean } {
-  if (deepEqual(local, remote)) return { value: local, conflict: false }
-  if (deepEqual(local, base)) return { value: remote, conflict: false }
-  if (deepEqual(remote, base)) return { value: local, conflict: false }
-  // §28：两边同时新增 / 同改一个对象 → 先递归深合并，无冲突字段自动并进来
-  if (isPlainObject(local) && isPlainObject(remote)) {
-    const b = isPlainObject(base) ? base : {}
-    const out: Record<string, unknown> = {}
-    let conflict = false
-    const keys = new Set([...Object.keys(b), ...Object.keys(local), ...Object.keys(remote)])
-    for (const key of keys) {
-      const res = mergeField(b[key], local[key], remote[key], `${field}.${key}`)
-      if (res.conflict) conflict = true
-      if (res.value !== undefined) out[key] = res.value
-    }
-    return { value: out, conflict }
-  }
-  return { value: local, conflict: true }
-}
-
 export function mergeRecord(
   base: JsonRecord | undefined,
   local: JsonRecord,
@@ -150,19 +203,54 @@ export function mergeRecord(
   const remoteTs = tsOf(remote, timestampField)
 
   for (const field of fields) {
+    // 时间戳字段不参与冲突判断：取较新一侧的戳，避免它自己产生 loser / 冲突
+    if (timestampField && field === timestampField) {
+      merged[field] = localTs >= remoteTs ? valuesOf(local, field) : valuesOf(remote, field)
+      continue
+    }
     const b = valuesOf(base, field)
     const l = valuesOf(local, field)
     const r = valuesOf(remote, field)
-    const res = mergeField(b, l, r, field)
+    const res = mergeFieldAt(b, l, r, [field])
     let pick: unknown = res.value
-    if (res.conflict) {
+    if (res.conflictPaths.length > 0) {
       if (localTs !== remoteTs) {
         const winner: 'local' | 'remote' = localTs > remoteTs ? 'local' : 'remote'
-        pick = winner === 'local' ? l : r
-        losers.push({ field, winner, base: b ?? null, local: l, remote: r, reason: 'timestamp' })
+        const src = winner === 'local' ? l : r
+        const nested = res.conflictPaths.some((cp) => cp.length > 1)
+        if (nested && isPlainObject(res.value)) {
+          // 嵌套冲突：保留自动合并的兄弟字段，只在冲突叶子取胜者
+          const scratch = { ...(res.value as Record<string, unknown>) }
+          for (const cp of res.conflictPaths) {
+            const leaf = cp.slice(1)
+            setAtPath(scratch, leaf, getAtPath(src, leaf))
+          }
+          pick = scratch
+        } else {
+          pick = winner === 'local' ? l : r
+        }
+        for (const cp of res.conflictPaths) {
+          losers.push({
+            field: cp.join('.'),
+            winner,
+            base: getAtPath(b, cp.slice(1)) ?? null,
+            local: getAtPath(l, cp.slice(1)),
+            remote: getAtPath(r, cp.slice(1)),
+            reason: 'timestamp',
+          })
+        }
       } else {
-        conflicts.push(field)
-        losers.push({ field, winner: 'local', base: b ?? null, local: l, remote: r, reason: 'conflict' })
+        for (const cp of res.conflictPaths) {
+          conflicts.push(cp.join('.'))
+          losers.push({
+            field: cp.join('.'),
+            winner: 'local',
+            base: getAtPath(b, cp.slice(1)) ?? null,
+            local: getAtPath(l, cp.slice(1)),
+            remote: getAtPath(r, cp.slice(1)),
+            reason: 'conflict',
+          })
+        }
         pick = res.value
       }
     }
@@ -171,7 +259,10 @@ export function mergeRecord(
   return { record: merged, conflicts: conflicts.sort(), losers: losers.length ? losers : undefined }
 }
 
-/** 按用户选定的字段取舍，产出最终记录 */
+/**
+ * 按用户选定的子路径取舍，产出最终记录。
+ * 顶层字段选择保持旧语义；点分子路径选择只覆盖该叶子，保留 auto 合并的兄弟字段。
+ */
 export function resolveRecord(
   base: JsonRecord | undefined,
   local: JsonRecord,
@@ -201,6 +292,13 @@ export function resolveRecord(
       else pick = auto.record[field]
     }
     if (pick !== undefined) out[field] = pick
+  }
+  // 嵌套子路径选择：在已合并结果上精准覆盖，不动兄弟字段
+  for (const [choiceKey, side] of Object.entries(choices)) {
+    const path = splitFieldPath(choiceKey)
+    if (path.length <= 1) continue
+    const src = side === 'local' ? local : remote
+    setAtPath(out, path, getAtPath(src, path))
   }
   return out
 }
