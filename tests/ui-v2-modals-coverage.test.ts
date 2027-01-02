@@ -9,7 +9,7 @@ import type { ConflictRecord, PeerConfig, StorageConfig, VersionEntry } from '..
 import type { EntitlementSnapshot } from '../src/license/entitlement'
 import type { Announcement, ChangelogRelease } from '../src/data/changelog'
 import type { Patron } from '../src/data/patrons'
-import { StorageEditModal, StorageSpaceModal } from '../src/ui/modals/storage'
+import { StorageEditModal, StorageJoinAccessModal, StorageSpaceModal } from '../src/ui/modals/storage'
 import { buildHubInviteLink } from '../src/core/hub-protocol'
 import { AddDeviceModal } from '../src/ui/modals/add-device'
 import { HubModal } from '../src/ui/modals/hub'
@@ -592,6 +592,91 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
     expect(el.textContent).toContain(uiT('addWizard.storageNone' as never))
     await clickBtn(uiT('addWizard.storageGoSettings' as never))
     expect(ctx.openSettingsGroup).toHaveBeenCalledWith('storageGrp')
+    close()
+  })
+
+  it('StorageSpaceModal shows access QR + PIN, no create-space step; StorageJoinAccessModal previews and joins', async () => {
+    const previewStorageAccess = vi.fn(async () => ({
+      ok: true,
+      kind: 'webdav' as const,
+      name: '坚果云',
+      endpoint: 'https://dav.example.com',
+      spaceCode: 'BZS1.space123.secretkey',
+      devices: 1,
+      files: 9,
+    }))
+    const joinStorageAccess = vi.fn(async () => ({ ok: true, storageId: 'st-new' }))
+    const host = makeHost({ previewStorageAccess, joinStorageAccess })
+    // 1) 接入弹窗：不再出现「创建空间」按钮；没有空间码时自动补生成并出接入码
+    const onDone = vi.fn()
+    const m = new StorageSpaceModal(host, 'st1', onDone)
+    const { el, close } = mountModal(m)
+    await flush()
+    expect(host.createStorageSpace).toHaveBeenCalledWith('st1')
+    expect(el.textContent).toContain(uiT('storage.space.accessTitle' as never))
+    const createRe = /创建(新)?空间|Create new space/i
+    expect(Array.from(el.querySelectorAll('button')).some((b) => createRe.test(b.textContent || ''))).toBe(false)
+    await vi.waitFor(() => {
+      expect(el.textContent).toContain(uiT('storage.space.pinLabel' as never))
+    }, { timeout: 5000 })
+    expect(el.querySelector('.bz-sync-storage-qr svg')).toBeTruthy()
+    close()
+
+    // 2) 深链接入确认弹窗：输口令 → 预览 → 确认加入
+    const token = 'BZA1.' + 'A'.repeat(22) + '.' + 'B'.repeat(60)
+    const joined = vi.fn()
+    const jm = new StorageJoinAccessModal(host, token, '', joined)
+    const mounted2 = mountModal(jm)
+    await flush()
+    const pinInput = mounted2.el.querySelector('input') as HTMLInputElement
+    pinInput.value = '482910'
+    pinInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await mounted2.clickBtn(uiT('storage.access.previewBtn' as never))
+    await flush()
+    expect(previewStorageAccess).toHaveBeenCalledWith(token, '482910')
+    expect(mounted2.el.textContent).toContain(uiT('storage.space.accessPreviewTitle' as never))
+    await mounted2.clickBtn(uiT('storage.space.confirmJoin' as never))
+    await flush()
+    expect(joinStorageAccess).toHaveBeenCalledWith(token, '482910')
+    expect(joined).toHaveBeenCalled()
+    mounted2.close()
+  })
+
+  it('AddDeviceModal storage method joins via access link with PIN and brings settings along', async () => {
+    const previewStorageAccess = vi.fn(async () => ({
+      ok: true,
+      kind: 'webdav' as const,
+      name: '坚果云',
+      endpoint: 'https://dav.example.com',
+      spaceCode: 'BZS1.space123.secretkey',
+      devices: 2,
+      files: 42,
+    }))
+    const joinStorageAccess = vi.fn(async () => ({ ok: true, storageId: 'st-new' }))
+    const host = makeHost({ previewStorageAccess, joinStorageAccess })
+    host.settings.storages = []
+    const ctx = makeCtx(host)
+    const onPaired = vi.fn()
+    const m = new AddDeviceModal(ctx, { initialMethod: 'storage', onPaired })
+    const { el, close } = mountModal(m)
+    await flush()
+    const token = 'BZA1.' + 'A'.repeat(22) + '.' + 'B'.repeat(60)
+    const area = el.querySelector('textarea') as HTMLTextAreaElement
+    area.value = `obsidian://bz-sync-space?v=2&a=${encodeURIComponent(token)}`
+    area.dispatchEvent(new Event('input', { bubbles: true }))
+    const pin = el.querySelector('input.bz-sync-add-otp') as HTMLInputElement
+    pin.value = '482910'
+    pin.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    expect(previewStorageAccess).toHaveBeenCalledWith(token, '482910')
+    expect(el.textContent).toContain(uiT('addWizard.storagePreviewTitle' as never))
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    expect(joinStorageAccess).toHaveBeenCalledWith(token, '482910')
+    expect(el.textContent).toContain(uiT('addWizard.doneStorageTitle' as never))
+    expect(onPaired).toHaveBeenCalled()
     close()
   })
 

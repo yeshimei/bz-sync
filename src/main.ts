@@ -89,8 +89,15 @@ import { SupportModal } from './ui/modals/support'
 import { openChangelogModal } from './ui/modals/changelog'
 import { openAnnouncementModal } from './ui/modals/announcement'
 import type { SyncHost } from './ui/host'
-import type { StorageJoinPreview, StorageSpaceInfo, StorageTestResult, StorageUploadPreview } from './ui/host'
-import { StorageSpaceModal } from './ui/modals/storage'
+import type {
+  StorageAccessJoinResult,
+  StorageAccessPreview,
+  StorageJoinPreview,
+  StorageSpaceInfo,
+  StorageTestResult,
+  StorageUploadPreview,
+} from './ui/host'
+import { StorageJoinAccessModal, StorageSpaceModal } from './ui/modals/storage'
 import { StoragePreflightModal } from './ui/modals/storage-preflight'
 import { HubModal } from './ui/modals/hub'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorKey } from './ui/storage-ui'
@@ -98,6 +105,12 @@ import type { RawHttpRequest, RawHttpResponse } from './platform/raw-http'
 import { createRemoteStore } from './platform/storage-store'
 import { createSpace, parseSpaceCode } from './platform/storage-crypto'
 import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
+import {
+  accessConfigDraft,
+  isValidAccessToken,
+  openAccessToken,
+  type StorageAccessPayload,
+} from './platform/storage-access'
 
 // 审计项 7/14：安全凭据分层存储、传输安全评估、发现记忆、中继回退
 import { LayeredCredentialStore, MemoryCredentialStore, ObsidianSecretStore, type CredentialStore, type SecretStorageLike } from './core/secret-store'
@@ -2164,6 +2177,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (existing) raw.id = existing.id
     const normalized = normalizeStorages([raw], previous)[0]
     if (!normalized) return null
+    // 空间密钥随存储保存自动生成（纯本地，不联网、不碰网盘）：不再需要用户手动「创建空间」
+    if (!normalized.spaceCode) normalized.spaceCode = createSpace().spaceCode
     // 换了落点（端点/前缀/类型/空间）：之前的首次预检确认作废，重新走一次体积预检
     if (
       existing &&
@@ -2252,6 +2267,10 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (!cfg) return { ok: false, code: 'storage-missing' }
     const code = parseSpaceCodeInput(rawCode)
     if (!code) return { ok: false, code: 'space-code-invalid' }
+    return this.previewJoinWithConfig(cfg, code)
+  }
+
+  private async previewJoinWithConfig(cfg: StorageConfig, code: string): Promise<StorageJoinPreview> {
     try {
       const parsed = parseSpaceCode(code)
       const local = newStorageDeviceState(parsed.spaceId)
@@ -2275,6 +2294,72 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     } catch (error) {
       return { ok: false, code: storageErrorCode(error) }
     }
+  }
+
+  /** 解开接入令牌（含网盘配置 + 空间码）并归一成可用的存储配置；失败回安全短码 */
+  private async openStorageAccess(
+    token: string,
+    pin: string,
+  ): Promise<{ ok: true; payload: StorageAccessPayload; cfg: StorageConfig } | { ok: false; code: string }> {
+    let payload: StorageAccessPayload
+    try {
+      payload = await openAccessToken(token, pin)
+    } catch (error) {
+      return { ok: false, code: storageErrorCode(error) }
+    }
+    const normalized = normalizeStorages([{ ...accessConfigDraft(payload), id: 'access-preview' }], [])[0]
+    if (!normalized) return { ok: false, code: 'bad-config' }
+    return { ok: true, payload, cfg: normalized }
+  }
+
+  /** 接入码只读预览：解密后读取远端设备/文件数；不保存任何配置或凭据 */
+  async previewStorageAccess(token: string, pin: string): Promise<StorageAccessPreview> {
+    const opened = await this.openStorageAccess(token, pin)
+    if (!opened.ok) return { ok: false, code: opened.code }
+    const preview = await this.previewJoinWithConfig(opened.cfg, opened.payload.spaceCode)
+    if (!preview.ok) return { ok: false, code: preview.code ?? 'storage-error' }
+    return {
+      ok: true,
+      kind: opened.cfg.kind,
+      name: opened.cfg.name,
+      endpoint: opened.cfg.endpoint,
+      ...(opened.cfg.bucket ? { bucket: opened.cfg.bucket } : {}),
+      spaceCode: opened.payload.spaceCode,
+      devices: preview.devices,
+      files: preview.files,
+    }
+  }
+
+  /** 接入码加入：解密后保存存储配置与空间码并开始同步；同落点同空间已存在则复用原配置 */
+  async joinStorageAccess(token: string, pin: string): Promise<StorageAccessJoinResult> {
+    const opened = await this.openStorageAccess(token, pin)
+    if (!opened.ok) return { ok: false, code: opened.code }
+    const { cfg: draft, payload } = opened
+    const list = this.settings.storages ?? []
+    const same = list.find(
+      (item) =>
+        item.kind === draft.kind &&
+        item.endpoint === draft.endpoint &&
+        (item.prefix ?? '') === (draft.prefix ?? '') &&
+        item.spaceCode === payload.spaceCode,
+    )
+    let target: StorageConfig
+    if (same) {
+      target = same
+    } else {
+      let id = randomHex(8)
+      while (list.some((item) => item.id === id)) id = randomHex(8)
+      target = { ...draft, id }
+      this.settings.storages = [...list, target]
+    }
+    target.spaceCode = payload.spaceCode
+    delete target.lastError
+    delete target.preflightAt
+    target.lastSyncAt = undefined
+    await this.saveSettings()
+    this.notifyPeersChanged()
+    window.setTimeout(() => void this.syncStorage(target.id).then(() => this.updateStatus()), 200)
+    return { ok: true, storageId: target.id }
   }
 
   /** 保存空间码并开始同步；更换空间时清掉旧空间的本机同步状态（不清本库/不动远端） */
@@ -2783,10 +2868,21 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   /**
-   * 空间深链 `obsidian://bz-sync-space?c=…`：解析空间码后打开空间弹层（预填并预览）。
-   * 深链只携带空间码；WebDAV 地址/账号需本机已有配置——只有唯一一个存储时直接用它，否则引导去设置。
+   * 空间深链 `obsidian://bz-sync-space…`：
+   * - 新接入链接 `?v=2&a=<接入令牌>`：打开接入确认弹窗（输口令 → 预览 → 确认后带入网盘配置入空间），无需本机已有配置。
+   * - 旧空间码链接 `?c=<空间码>`：只携带空间码；WebDAV 地址/账号需本机已有配置——只有唯一一个存储时直接用它，否则引导去设置。
    */
   private async handleSpaceParams(params: Record<string, string>): Promise<void> {
+    const rawVersion = (params.v ?? '').trim()
+    const rawAccess = (params.a ?? params.token ?? '').trim()
+    if (rawVersion === '2' || rawAccess !== '') {
+      if (!isValidAccessToken(rawAccess)) {
+        this.notify(this.t('storage.join.badLink'), 6000)
+        return
+      }
+      new StorageJoinAccessModal(this, rawAccess, '', () => this.updateStatus()).open()
+      return
+    }
     const raw = params.c ?? params.code ?? ''
     const code = parseSpaceCodeInput(raw)
     if (!code) {

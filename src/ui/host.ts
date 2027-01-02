@@ -51,6 +51,28 @@ export interface StorageJoinPreview {
   code?: string
 }
 
+/** 接入码（含网盘配置 + 空间码）解密后的只读预览：不返回任何凭据 */
+export interface StorageAccessPreview {
+  ok: boolean
+  /** 存储类型 webdav / s3 */
+  kind?: 'webdav' | 's3'
+  /** 存储显示名（多为主机名） */
+  name?: string
+  endpoint?: string
+  bucket?: string
+  /** 空间指纹/空间码（用于显示指纹与核对；不含密钥以外的信息） */
+  spaceCode?: string
+  devices?: number
+  files?: number
+  code?: string
+}
+
+export interface StorageAccessJoinResult {
+  ok: boolean
+  storageId?: string
+  code?: string
+}
+
 export interface StorageUploadPreview extends UploadPreview {
   /** 最近一次估算的云端已用字节 */
   usedBytes?: number
@@ -207,6 +229,10 @@ export interface SyncHost {
   createStorageSpace?(id: string): Promise<StorageSpaceInfo | null>
   previewStorageJoin?(id: string, rawCode: string): Promise<StorageJoinPreview>
   joinStorageSpace?(id: string, rawCode: string): Promise<boolean>
+  /** 接入码只读预览：解密 token（口令 pin）并读取远端设备/文件数，不写设置、不保存凭据 */
+  previewStorageAccess?(token: string, pin: string): Promise<StorageAccessPreview>
+  /** 接入码加入：解密后保存存储配置 + 空间码并开始同步 */
+  joinStorageAccess?(token: string, pin: string): Promise<StorageAccessJoinResult>
   acceptStorageRollback?(storageId: string, deviceId: string): Promise<boolean>
   /** 可选：首次同步前只读体积预检（文件数 / 字节 / 最大文件 / 前 5 大目录） */
   previewStorageUpload?(id: string): Promise<StorageUploadPreview | null>

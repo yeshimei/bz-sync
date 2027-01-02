@@ -89,7 +89,7 @@
 |  | 配对码：6 位数字 + 对方局域网地址，10 分钟内有效 | ✓ | ✓ |
 |  | 附近设备：同一 Wi‑Fi 下自动发现（广播仅桌面端开启） | ✓ | ✓ |
 |  | Hub 邀请链接：粘贴 `obsidian://bz-sync-hub` 链接加入 | ✓ | ✓ |
-|  | 存储空间码：粘贴 `BZS1…` 空间码，先预览空间信息再加入 | ✓ | ✓ |
+|  | 存储接入码：扫码或粘贴接入链接，一步带入网盘配置并加入空间（口令加密）；旧 `BZS1…` 空间码仍可用 | ✓ | ✓ |
 | **冲突处理** | 冲突块工作台：逐块二选一（本地 / 远端），相同的行自动合并折叠 | ✓ | ✓ |
 |  | 两级全选：页头与单文件都能「全部本地 / 全部远端」 | ✓ | ✓ |
 |  | 键盘 L / R 选边、只看未决、重新扫描 | ✓ | ✓ |
@@ -105,7 +105,7 @@
 |  | 诊断导出：脱敏后的配置、台账与引擎状态，不含笔记内容 | — | ✓ |
 |  | 灵动岛与工作台：同步状态与冲突卡片推上 bz home | — | ✓ |
 | **存储与远端** | 直连存储：WebDAV、S3 兼容对象存储 | ✓ | ✓ |
-|  | 存储空间：空间码邀请成员，多设备共用一处存储 | ✓ | ✓ |
+|  | 存储空间：保存存储自动生成接入二维码，其他设备扫码即加入，多设备共用一处存储 | ✓ | ✓ |
 |  | Hub 加密中继：自托管密文中继，密钥只在本机 | ✓ | ✓ |
 |  | 首次同步预检：先只读统计再上传，大目录可一键排除 | ✓ | ✓ |
 |  | 容量保护：单文件上限、容量上限与 90% 保护线 | ✓ | ✓ |
@@ -166,7 +166,7 @@ bz-sync/
 ## 存储与 Hub
 
 - **直连存储（WebDAV / S3）**：把加密对象放进你自己的 WebDAV（坚果云、Nextcloud 等）或 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO 等）。对象路径 `<前缀>/bz-sync/v1/<spaceId>/…`：先传被引用的 blob，再写本机 manifest（唯一提交点，rev 单调递增），其他设备按 manifest 合并。
-- **空间码**：`BZS1.<spaceId>.<spaceKey>`。粘贴空间码加入同一存储空间（先预览空间信息，确认后才加入）；生成空间码可邀请成员。存储空间成员与已配对设备分开管理，互不影响。
+- **空间与接入码**：空间密钥 `BZS1.<spaceId>.<spaceKey>` 在保存存储时自动生成，无需手动「创建空间」。点「接入码与成员配对」展示接入二维码/链接：里面带着该网盘的地址、账号或密钥，用屏幕上显示的 6 位数字口令加密。另一台设备扫码（系统相机或微信扫，跳回 Obsidian）或粘贴接入链接，输入口令并预览「将连接的网盘 / 空间指纹 / 已有设备与文件数」后确认，就会自动保存存储配置并加入空间，不用再手填网盘信息。旧版纯空间码与 `obsidian://bz-sync-space?c=…` 链接仍可用（需本机已有同一存储配置）。口令只挡随手拍到二维码的人，网盘建议用可单独吊销的应用密码或受限密钥。存储空间成员与已配对设备分开管理，互不影响。
 - **端到端加密**：blob 用空间密钥经 HKDF 派生的密钥做 AES-256-GCM 加密（普通、压缩与大文件分块信封），对象名是带密钥的 HMAC 内容地址；存储服务只看到密文对象与大小，看不到文件名和内容。云端已用达到容量上限的 90% 时停止上传并提示。密钥只在内存与插件 `data.json`，丢了空间码与密钥，云端数据无法解密。
 - **首次同步预检**：第一次向某个存储同步前，先只读统计要上传的文件数、总量、最大文件与占用最大的目录，可一键把大目录加入排除；确认后才开始上传。
 - **Hub 加密中继**：自托管 Hub（协议 `bz-hub/1`）只存密文；库密钥（VK）在邀请链接里一次性带出，Hub 只见密文、伪名与大小。粘贴 `obsidian://bz-sync-hub…` 邀请链接加入，Hub 详情里还能再生成一次性邀请链接与二维码。
@@ -203,7 +203,7 @@ bz-sync/
 ## 常见问题
 
 - **会和其他插件打架吗？** 不会。界面与样式限定在插件自己的作用域内；插件配置目录（`.obsidian`）与数据目录（`bz-sync/`）不参与文件同步，bz 全家桶数据由各自的适配器按条合并。
-- **换电脑怎么办？** 新设备装好插件，用配对码、附近设备、扫码、Hub 邀请或空间码任一方式加入；激活码先在旧设备上「清除授权」释放名额，再在新设备填入。旧设备不在时，用最近一次整库备份恢复数据目录。
+- **换电脑怎么办？** 新设备装好插件，用配对码、附近设备、扫码、Hub 邀请或接入码任一方式加入；激活码先在旧设备上「清除授权」释放名额，再在新设备填入。旧设备不在时，用最近一次整库备份恢复数据目录。
 - **手机上要单独买吗？** 不用，同一个包，桌面与移动都包含在内。
 - **断网会丢数据吗？** 不会。本机改动留在本地队列，链路恢复后自动补齐；授权按离线宽限（默认 14 天）继续可用，联网核对成功后恢复正常。
 - **误删了文件怎么办？** 先别继续写入：被同步删除的文件副本在回收站里可还原，历史版本里也能找回旧快照；恢复后两边仍有分歧时，会在冲突页列出来让你选。
@@ -335,7 +335,7 @@ While the review is pending, or if search doesn't find it, use [BRAT](https://gi
 |  | Pair code: 6 digits + the other device's LAN address, valid for 10 minutes | ✓ | ✓ |
 |  | Nearby devices: discovered on the same Wi‑Fi (broadcast is desktop only) | ✓ | ✓ |
 |  | Hub invite link: paste an `obsidian://bz-sync-hub` link to join | ✓ | ✓ |
-|  | Storage space code: paste a `BZS1…` code, preview the space, then join | ✓ | ✓ |
+|  | Storage access code: scan or paste the access link to bring storage settings along and join (PIN-encrypted); legacy `BZS1…` space codes still work | ✓ | ✓ |
 | **Conflicts** | Block workbench: pick local or remote per block; identical lines auto-merge and collapse | ✓ | ✓ |
 |  | Two-level select all: All local / All remote at the header and on each file | ✓ | ✓ |
 |  | L / R keys to pick a side, Undecided only, Rescan | ✓ | ✓ |
@@ -351,7 +351,7 @@ While the review is pending, or if search doesn't find it, use [BRAT](https://gi
 |  | Diagnostics export: redacted config, ledger and engine state, no note content | — | ✓ |
 |  | Island & workbench: sync status and conflict cards pushed to bz home | — | ✓ |
 | **Storage & remotes** | Direct storage: WebDAV and S3-compatible object storage | ✓ | ✓ |
-|  | Storage spaces: invite members with a space code, share one storage | ✓ | ✓ |
+|  | Storage spaces: saving a storage generates the access QR automatically; other devices join by scanning it, sharing one storage | ✓ | ✓ |
 |  | Hub encrypted relay: self-hosted relay that only holds ciphertext | ✓ | ✓ |
 |  | First-sync preflight: read-only size check first, exclude large folders in one click | ✓ | ✓ |
 |  | Quota guard: per-file limit, storage quota and a 90% stop line | ✓ | ✓ |
@@ -412,7 +412,7 @@ bz-sync/
 ### Storage and Hub
 
 - **Direct storage (WebDAV / S3)**: keep encrypted objects in your own WebDAV (Jianguoyun, Nextcloud, …) or S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, …). Layout: `<prefix>/bz-sync/v1/<spaceId>/…` — referenced blobs first, then this device's manifest as the single commit point with a monotonically increasing rev; other devices merge by manifest.
-- **Space code**: `BZS1.<spaceId>.<spaceKey>`. Paste the code to join the same storage space (the space is previewed first and you confirm before joining); generating a code invites members. Storage space members and paired devices are managed separately and do not affect each other.
+- **Space and access code**: the space key `BZS1.<spaceId>.<spaceKey>` is generated automatically when you save a storage — there is no separate “create space” step. “Access code & pairing” shows an access QR code / link that carries the storage address and credentials, encrypted with a 6-digit PIN shown on screen. On another device, scan it (system camera or WeChat opens Obsidian) or paste the link, enter the PIN, preview the target storage / space fingerprint / existing devices and files, then confirm: the storage settings are saved and the device joins the space without retyping any WebDAV/S3 credentials. Legacy space codes and `obsidian://bz-sync-space?c=…` links still work (they require the same storage to be configured locally). The PIN only protects against casual QR sightings — prefer a revocable app password or scoped key for the storage. Storage space members and paired devices are managed separately and do not affect each other.
 - **End-to-end encryption**: blobs are sealed with AES-256-GCM using keys derived from the space key via HKDF (plain, compressed and chunked envelopes for big files), and object names are keyed HMAC content addresses; storage only sees ciphertext objects and their sizes, never names or contents. Uploads stop with a notice once cloud usage reaches 90% of the configured quota. Keys live only in memory and the plugin's `data.json`; lose the space code and the cloud data cannot be decrypted.
 - **First-sync preflight**: before the first sync to a storage, a read-only pass counts files, total size, the largest file and the largest folders, which can be excluded in one click; upload starts only after you confirm.
 - **Hub encrypted relay**: a self-hosted Hub (protocol `bz-hub/1`) stores ciphertext only; the vault key (VK) travels once inside the invite link, so the Hub sees ciphertext, pseudonymous keys and sizes. Paste an `obsidian://bz-sync-hub…` invite link to join; the Hub dialog can mint more one-time invite links and QR codes.
@@ -449,7 +449,7 @@ See [PRIVACY.md](PRIVACY.md) for the per-item network table.
 ### FAQ
 
 - **Does it conflict with other plugins?** No. Its UI and styles are scoped to the plugin; the plugin config folder (`.obsidian`) and the data folder (`bz-sync/`) take no part in file sync, and bz suite data is merged per record by each adapter.
-- **New computer?** Install the plugin and join with a pair code, Nearby devices, a QR code, a Hub invite or a space code. Deactivate the license on the old device to free the slot, then enter the key on the new one. If the old device is gone, restore the data folder from your latest full backup.
+- **New computer?** Install the plugin and join with a pair code, Nearby devices, a QR code, a Hub invite or an access code. Deactivate the license on the old device to free the slot, then enter the key on the new one. If the old device is gone, restore the data folder from your latest full backup.
 - **Pay again on mobile?** No. One build covers desktop and mobile.
 - **Do I lose data offline?** No. Local changes stay in a local queue and catch up once the link returns; the license keeps working through the offline grace period (14 days by default) and recovers after a successful online check.
 - **Deleted a file by mistake?** Stop writing first: copies of files deleted by sync can be restored from Trash, and old snapshots can be recovered from Version history; if the two sides still disagree afterwards, the conflict page lists them for you.
