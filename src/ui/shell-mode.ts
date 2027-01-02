@@ -11,21 +11,24 @@ import { FREE_QUOTA } from '../license/plan'
 
 export interface RetentionQuotaInput {
   isPaid: boolean
-  configuredDays: number
+  /** 已不再参与折算（保留字段兼容旧调用）；生效天数统一由配额模块决定 */
+  configuredDays?: number
   oldestVersionAt?: number | null
   now?: number
 }
 
 export interface RetentionQuotaModel {
+  /** 生效保留天数（0 = 不限天数） */
   days: number
+  /** 0 = 不限制保留份数（仍受每路径 20 条、全局 100 MB 保护上限） */
   count: number
   percent: number
 }
 
-/** 授权右卡「历史版本保留」：免费显示套餐生效上限（7 天 / 100 份），进度按最老版本已保留时长 / 上限计算。 */
+/** 授权右卡「历史版本保留」：基础版 7 天，高级版不限；进度按最老版本已保留时长 / 上限计算。 */
 export function retentionQuotaModel(input: RetentionQuotaInput): RetentionQuotaModel {
   if (input.isPaid) {
-    return { days: input.configuredDays, count: 0, percent: 100 }
+    return { days: 0, count: 0, percent: 100 }
   }
   const limitDays = FREE_QUOTA.historyDays
   let percent = 0
@@ -34,7 +37,7 @@ export function retentionQuotaModel(input: RetentionQuotaInput): RetentionQuotaM
     const ageDays = Math.max(0, (now - input.oldestVersionAt) / 86400000)
     percent = limitDays > 0 ? Math.min(100, Math.max(0, Math.round((ageDays / limitDays) * 100))) : 0
   }
-  return { days: limitDays, count: FREE_QUOTA.historyCount, percent }
+  return { days: limitDays, count: 0, percent }
 }
 
 export const SHELL_BREAKPOINT = 760

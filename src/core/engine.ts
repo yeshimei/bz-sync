@@ -179,6 +179,8 @@ export interface EngineDeps {
   pluginDir?: (id: string) => string
   /** 手动暂停同步：定时与自动同步轮询在暂停时跳过（手动命令不受影响） */
   isPaused?: () => boolean
+  /** 每轮 syncAll 开始前钩子（高级版同步前自动备份挂在这里；抛错不影响同步） */
+  beforeSync?: () => Promise<void> | void
 
 }
 
@@ -1175,6 +1177,14 @@ export class SyncEngine {
     this.deps.onStatus()
     const reports: SyncReport[] = []
     try {
+      // 同步前钩子（高级版同步前自动备份）：失败只记日志，绝不阻断本轮同步
+      if (this.deps.beforeSync) {
+        try {
+          await this.deps.beforeSync()
+        } catch (error) {
+          this.deps.log(`beforeSync hook failed: ${error instanceof Error ? error.name : 'unknown'}`)
+        }
+      }
       const settings = this.deps.settings()
       for (const peer of settings.peers) {
         if (this.stopRequested) {

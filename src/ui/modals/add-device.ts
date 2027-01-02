@@ -21,6 +21,9 @@ import type { DiscoveredPeer } from '../../platform/discovery'
 import type { PageCtx } from '../contract'
 import { diagnosisText, formatDateTime, platformLabel } from '../common'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorText, storageHostLabel } from '../storage-ui'
+import { isHostPro } from '../quota-ui'
+import { canAddPairedDevice } from '../../license/quota'
+import { FREE_QUOTA } from '../../license/plan'
 import { parseStorageInput } from '../../platform/storage-access'
 import { AccessJoinFlow } from '../access-join'
 import { LanPairModal } from '../lan-pair'
@@ -1117,6 +1120,11 @@ export class AddDeviceModal extends BzsModal {
         this.status = { kind: 'error', text: t('pair.already') }
         return
       }
+      // 基础版额度：已配对设备到上限时不再发起配对（对端身份已确认再卡）
+      if (!canAddPairedDevice(isHostPro(host), (host.settings.peers ?? []).map((peer) => peer.id), hello.deviceId)) {
+        this.status = { kind: 'error', text: t('quota.deviceLimit', { max: FREE_QUOTA.devices }) }
+        return
+      }
 
       let paired: {
         token: string
@@ -1172,7 +1180,11 @@ export class AddDeviceModal extends BzsModal {
       )
       return
     } catch (error) {
-      this.status = { kind: 'error', text: diagnosisText(t, classifyFailure(error)) }
+      if (error instanceof SyncHttpError && error.code === 'quota-device-limit') {
+        this.status = { kind: 'error', text: t('quota.deviceLimit', { max: FREE_QUOTA.devices }) }
+      } else {
+        this.status = { kind: 'error', text: diagnosisText(t, classifyFailure(error)) }
+      }
     } finally {
       this.busy = false
       if (this.step === 2 && !this.done) this.render()

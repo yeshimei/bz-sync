@@ -33,16 +33,16 @@ beforeAll(() => {
 afterAll(() => { setLocale('auto') })
 
 describe('R6 surgical fixes: free retention effective cap & storage modal surface', () => {
-  it('free retention card uses effective plan cap 7d/100 instead of settings 30d', () => {
+  it('free retention card uses effective plan cap 7 days instead of settings 30d; Pro has no day limit', () => {
     const now = 1_800_000_000_000
     const free = retentionQuotaModel({ isPaid: false, configuredDays: 30, oldestVersionAt: now - 3.5 * 86400000, now })
     expect(free.days).toBe(7)
-    expect(free.count).toBe(100)
+    expect(free.count).toBe(0)
     expect(free.percent).toBe(50)
     expect(retentionQuotaModel({ isPaid: false, configuredDays: 30, oldestVersionAt: now - 20 * 86400000, now }).percent).toBe(100)
     expect(retentionQuotaModel({ isPaid: false, configuredDays: 30, oldestVersionAt: null, now }).percent).toBe(0)
     const paid = retentionQuotaModel({ isPaid: true, configuredDays: 30, oldestVersionAt: now - 3.5 * 86400000, now })
-    expect(paid.days).toBe(30)
+    expect(paid.days).toBe(0)
     expect(paid.percent).toBe(100)
   })
 

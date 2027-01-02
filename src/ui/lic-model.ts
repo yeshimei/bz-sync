@@ -11,7 +11,7 @@
 
 import type { TFn } from '../i18n'
 import type { EntitlementSnapshot } from '../license/entitlement'
-import { PLAN_TABLE, planTotals, type PlanCell } from '../license/plan'
+import { PLAN_GROUPS, PLAN_TABLE, FREE_QUOTA, planTotals, type PlanCell } from '../license/plan'
 
 export interface LicView {
   paid: boolean
@@ -94,7 +94,7 @@ export function buildLicView(
      → 最低版本 → 试用码版本（落后 / 拿不到最新版）→ 基础版。 */
   if (opts.limitReached) {
     paid = false
-    tierText = t('lic.limit', { max: opts.maxDevices ?? 3 })
+    tierText = t('lic.limit', { max: opts.maxDevices ?? FREE_QUOTA.devices })
   } else if (tier === 'pro' || tier === 'patron') {
     if (isTrial) {
       trial = true
@@ -213,19 +213,26 @@ export interface PlanCompareModel {
   totals: { free: number; pro: number }
 }
 
-const COMPARE_GROUPS: ReadonlyArray<{ titleKey: string; keys: readonly string[] }> = [
-  { titleKey: 'unlock.groupConn', keys: ['lan', 'p2p', 'encryption', 'auto'] },
-  { titleKey: 'unlock.groupVer', keys: ['merge', 'history', 'trash', 'rollback', 'preview', 'adapters'] },
-  { titleKey: 'unlock.groupData', keys: ['devices', 'backup', 'diagnostics', 'island', 'transfer'] },
-]
+/** 分组顺序、分组标题、行键都来自 src/license/plan.ts 的 PLAN_GROUPS（单一数据源，README 对齐） */
+const COMPARE_GROUPS: ReadonlyArray<{ titleKey: string; keys: readonly string[] }> = PLAN_GROUPS.map((group) => ({
+  titleKey: group.titleKey,
+  keys: group.rows,
+}))
 
 /** part 备注：免费额度 / 高级额度（英文化用 t 覆盖，保证英界面显示英文额度文案） */
 export function partNote(key: string, langZh: boolean): string {
   const notes: Record<string, { zh: string; en: string }> = {
-    devices: { zh: '3 台 / 不限', en: '3 devices / Unlimited' },
-    history: { zh: '7 天 / 自定义', en: '7 days / Custom' },
-    trash: { zh: '7 天 / 自定义', en: '7 days / Custom' },
-    backup: { zh: '手动 / 自动轮换 20 份', en: 'Manual / Auto, keep 20' },
+    devices: { zh: `${FREE_QUOTA.devices} 台 / 不限`, en: `${FREE_QUOTA.devices} devices / Unlimited` },
+    history: { zh: `${FREE_QUOTA.historyDays} 天 / 不限`, en: `${FREE_QUOTA.historyDays} days / Unlimited` },
+    trash: { zh: `${FREE_QUOTA.trashDays} 天 / 不限`, en: `${FREE_QUOTA.trashDays} days / Unlimited` },
+    backup: {
+      zh: `手动保留 ${FREE_QUOTA.backupKeepFree} 份 / 同步前自动，轮换 ${FREE_QUOTA.backupKeepPro} 份`,
+      en: `Manual, keep ${FREE_QUOTA.backupKeepFree} / Auto before sync, rotate ${FREE_QUOTA.backupKeepPro}`,
+    },
+    storageDirect: {
+      zh: `${FREE_QUOTA.storageMax} 个 / 不限`,
+      en: `${FREE_QUOTA.storageMax} / Unlimited`,
+    },
   }
   const hit = notes[key]
   if (hit) return langZh ? hit.zh : hit.en

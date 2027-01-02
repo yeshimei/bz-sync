@@ -22,6 +22,8 @@ import { aboutBarBadge, buildLicView } from '../lic-model'
 import { buildSettingsSummaries, type GroupSummaryItem, type SettingsGroupId } from '../settings-summary'
 import { toggleGroupOpen } from '../nav-model'
 import { retentionQuotaModel } from '../shell-mode'
+import { hostQuota } from '../quota-ui'
+import { FREE_QUOTA } from '../../license/plan'
 import { buildFoldGroup } from '../fold-group'
 import { buildLicGroup } from '../lic-group'
 import { buildAboutBar } from '../about-bar'
@@ -298,6 +300,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const top = scroller instanceof HTMLElement ? scroller.scrollTop : 0
     const s = host.settings
     const licView = buildLicView(host.getLicenseState(), { relicense, checking, checkFail }, t)
+    const quota = hostQuota(host)
     const badge = aboutBarBadge(licView, t)
 
     const wrap = h('div', { cls: 'bz-sync-settings-wrap' })
@@ -508,12 +511,15 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       })
     })
     const firstStorageId = storages[0]?.id ?? ''
+    // 基础版额度：直连存储最多 1 个；已到上限时按钮置灰并给提示
+    const storageAtLimit = !quota.paid && quota.storageMax !== null && storages.length >= quota.storageMax
     storageRows.push(
       vBtnRow([
-        vBtn(t('ui2.addWebdav'), { kind: 'pri', sm: true, icon: 'plus', onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
-        vBtn(t('ui2.addS3'), { kind: 'default', sm: true, icon: 'hard-drive', onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
+        vBtn(t('ui2.addWebdav'), { kind: 'pri', sm: true, icon: 'plus', disabled: storageAtLimit, onClick: () => new StorageEditModal(host, null, () => render(), 'webdav').open() }),
+        vBtn(t('ui2.addS3'), { kind: 'default', sm: true, icon: 'hard-drive', disabled: storageAtLimit, onClick: () => new StorageEditModal(host, null, () => render(), 's3').open() }),
       ]),
     )
+    if (storageAtLimit) storageRows.push(vNote(t('quota.storageLimitHint', { max: quota.storageMax ?? 1 })))
     if (storagesTestMsg) {
       storageRows.push(h('div', { cls: 'bz-sync-vrow-msgwrap', children: [vBanner({ tone: storagesTestMsg.ok ? 'ok' : 'danger', icon: storagesTestMsg.ok ? 'check' : 'alert-triangle', title: storagesTestMsg.text })] }))
     }
@@ -726,12 +732,13 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     )
     wrap.append(foldFor('hubGrp', hubBody))
 
-    // 6. 冲突与版本 conflictGrp（全部真实数值字段）
+    // 6. 冲突与版本 conflictGrp（保留天数按档位：基础版 7 天固定、高级版不限；不再提供自定义天数选择）
     wrap.append(
       foldFor('conflictGrp', [
         vSetRow({
           title: t('settings.retentionDays'),
-          control: vSelect({ value: String(s.versionRetentionDays), options: numOptions([7, 30, 90, 180, 365], s.versionRetentionDays, (n) => t('ui2.gsDays', { n })), onChange: (v) => void persist((st) => { st.versionRetentionDays = Number(v) }) }),
+          meta: t('quota.historyMeta'),
+          valueText: quota.paid ? t('unlock.unlimited') : t('quota.daysVal', { n: quota.historyDays }),
         }),
         vSetRow({
           title: t('settings.retentionCount'),
@@ -743,7 +750,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
         }),
         vSetRow({
           title: t('ui2.trashKeepLabel'),
-          control: vSelect({ value: String(s.trashRetentionDays), options: numOptions([3, 7, 14, 30], s.trashRetentionDays, (n) => t('ui2.gsDays', { n })), onChange: (v) => void persist((st) => { st.trashRetentionDays = Number(v) }) }),
+          meta: t('quota.trashMeta'),
+          valueText: quota.paid ? t('unlock.unlimited') : t('quota.daysVal', { n: quota.trashDays }),
         }),
         vSetRow({
           title: t('ui2.guardPctLabel'),
@@ -807,13 +815,20 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       foldFor('dataGrp', [
         vSetRow({
           title: t('settings.backupAuto'),
-          meta: t('ui2.backupAutoMeta'),
-          control: vSwitch(s.backupAuto, t('settings.backupAuto'), (next) => void persist((st) => { st.backupAuto = next })),
+          meta: quota.paid ? t('ui2.backupAutoMeta') : t('quota.backupAutoOff'),
+          control: vSwitch(quota.paid ? quota.autoBackup : false, t('settings.backupAuto'), (next) => void persist((st) => { st.backupAuto = next }), { disabled: !quota.paid }),
         }),
-        vSetRow({
-          title: t('settings.backupKeep'),
-          control: vSelect({ value: String(s.backupKeep), options: numOptions([3, 5, 10, 20], s.backupKeep, (n) => String(n)), onChange: (v) => void persist((st) => { st.backupKeep = Number(v) }) }),
-        }),
+        quota.paid
+          ? vSetRow({
+              title: t('settings.backupKeep'),
+              meta: t('quota.autoKeepVal', { n: quota.backupKeep }),
+              control: vSelect({ value: String(quota.backupKeep), options: numOptions([3, 5, 10, 20], quota.backupKeep, (n) => String(n)), onChange: (v) => void persist((st) => { st.backupKeep = Number(v) }) }),
+            })
+          : vSetRow({
+              title: t('settings.backupKeep'),
+              meta: t('quota.proOnly'),
+              valueText: t('quota.keepFreeVal', { n: quota.backupKeep }),
+            }),
         vBtnRow([
           vBtn(t('backup.title'), {
             kind: 'pri',
@@ -918,6 +933,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
     const metaMap = summariesById()
     const orderedIds: SettingsGroupId[] = ['licGrp', 'localGrp', 'scopeGrp', 'storageGrp', 'hubGrp', 'conflictGrp', 'uiGrp', 'dataGrp', 'advGrp']
     const licView = buildLicView(host.getLicenseState(), { relicense, checking, checkFail }, t)
+    const quota = hostQuota(host)
     const validIds = new Set<string>(orderedIds)
     if (!validIds.has(wideSelected)) wideSelected = 'licGrp'
 
@@ -964,18 +980,20 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
 
     let right: HTMLElement
     if (wideSelected === 'licGrp') {
-      const paid = licView.paid
+      const q = quota
       const licOpen = wideLicOpen
       const licCard = licGroup(licOpen, () => {
         wideLicOpen = !wideLicOpen
         options?.onWideLicOpenChange?.(wideLicOpen)
         render()
       })
-      const devCount = (host.settings.peers?.length ?? 0) + 1
-      const freeLimit = 3
-      const slotsText = paid ? t('ui2.dunlimited') : `${Math.min(devCount, freeLimit)} / ${freeLimit}`
-      const slotsPct = paid ? 100 : Math.min(100, Math.round((devCount / freeLimit) * 100))
-      const days = host.settings.versionRetentionDays
+      const devCount = host.settings.peers?.length ?? 0
+      const devLimit = q.pairedDevices
+      const slotsText =
+        devLimit === null
+          ? `${devCount} · ${t('unlock.unlimited')}`
+          : t('quota.storageValFree', { used: devCount, max: devLimit })
+      const slotsPct = devLimit === null ? 100 : Math.min(100, Math.round((devCount / devLimit) * 100))
       let oldestVersionAt: number | null = null
       try {
         const vers = host.allVersions?.() ?? []
@@ -983,7 +1001,8 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
       } catch {
         oldestVersionAt = null
       }
-      const retQuota = retentionQuotaModel({ isPaid: paid, configuredDays: days, oldestVersionAt })
+      const retQuota = retentionQuotaModel({ isPaid: q.paid, oldestVersionAt })
+      const storageCount = (host.settings.storages ?? []).length
       const makeMeter = (pct: number, extraCls = ''): HTMLElement =>
         h('div', {
           cls: ['bz-sync-meter', extraCls].filter(Boolean),
@@ -997,7 +1016,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
             cls: 'bz-sync-dcard-h',
             children: [
               h('div', { cls: 'bz-sync-dcard-title', children: [iconEl('shield-check'), h('span', { text: t('ui2.dcurrentPlan') })] }),
-              vPill(licView.tierText, paid ? 'ok' : 'base'),
+              vPill(licView.tierText, q.paid ? 'ok' : 'base'),
             ],
           }),
           h('div', {
@@ -1008,13 +1027,22 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
                 children: [
                   h('div', { cls: 'bz-sync-quota-lbl', children: [h('span', { text: t('ui2.dquotaSlots') }), h('span', { text: slotsText })] }),
                   makeMeter(slotsPct),
-                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeSlotsDesc', { n: freeLimit }) }),
-                  h('div', { cls: 'bz-sync-quota-lbl bz-sync-vmargin-top12', children: [h('span', { text: t('ui2.dplanRetention') }), h('span', { text: paid ? `${days} d` : t('ui2.dfreeRetentionVal', { days: retQuota.days }) })] }),
+                  h('div', { cls: 'bz-sync-quota-sub', text: q.paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeSlotsDesc', { n: devLimit ?? FREE_QUOTA.devices }) }),
+                  h('div', { cls: 'bz-sync-quota-lbl bz-sync-vmargin-top12', children: [h('span', { text: t('ui2.dplanRetention') }), h('span', { text: q.paid ? t('unlock.unlimited') : t('ui2.dfreeRetentionVal', { days: retQuota.days }) })] }),
                   makeMeter(retQuota.percent, 'bz-sync-meter-days'),
-                  h('div', { cls: 'bz-sync-quota-sub', text: paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeRetentionDesc', { days: retQuota.days, count: retQuota.count }) }),
+                  h('div', { cls: 'bz-sync-quota-sub', text: q.paid ? t('ui2.dunlimitedDesc') : t('ui2.dfreeRetentionDesc', { days: retQuota.days }) }),
                 ],
               }),
-              vSetRow({ title: t('ui2.dplanRemote'), meta: t('gsum.storageSummaryConfigured', { n: (host.settings.storages ?? []).length }), valueText: paid ? t('ui2.dallOpen') : t('ui2.dhubRowLabel') }),
+              vSetRow({
+                title: t('ui2.dplanStorage'),
+                meta: t('gsum.storageSummaryConfigured', { n: storageCount }),
+                valueText: q.storageMax === null ? t('quota.storageValPro', { used: storageCount }) : t('quota.storageValFree', { used: storageCount, max: q.storageMax }),
+              }),
+              vSetRow({
+                title: t('ui2.dplanBackup'),
+                meta: q.paid ? t('quota.proOnly') : t('quota.backupAutoOff'),
+                valueText: q.paid ? t('quota.autoKeepVal', { n: q.backupKeep }) : t('quota.keepFreeVal', { n: q.backupKeep }),
+              }),
               h('div', { cls: 'bz-sync-dnote', text: t('ui2.dquotaNote') }),
             ],
           }),

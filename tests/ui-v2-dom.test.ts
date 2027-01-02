@@ -187,11 +187,11 @@ describe('fold-group and about-bar DOM', () => {
 })
 
 describe('unlock plan compare table DOM 1:1 with prototype planTableHtml', () => {
-  it('renders head + 3 groups + 15 plan rows + totals row with pro column styling', () => {
+  it('renders head + 8 groups + 41 plan rows + totals row with pro column styling', () => {
     const el = buildPlanCompareTable(t)
     const model = planCompareModel(t)
     expect(el.classList.contains('bz-sync-unlock')).toBe(true)
-    expect(el.querySelectorAll('.bz-sync-plan-row:not(.is-group):not(.is-total)').length).toBe(15)
+    expect(el.querySelectorAll('.bz-sync-plan-row:not(.is-group):not(.is-total)').length).toBe(41)
     expect(el.querySelectorAll('.bz-sync-plan-row.is-group').length).toBe(model.groups.length)
     expect(el.querySelectorAll('.bz-sync-plan-row.is-total').length).toBe(1)
     expect(el.querySelectorAll('.bz-sync-plan-head .pro').length).toBe(1)

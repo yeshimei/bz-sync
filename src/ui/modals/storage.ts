@@ -39,6 +39,8 @@ import {
   storageEndpointLabel,
   storageErrorText,
 } from '../storage-ui'
+import { hostQuota } from '../quota-ui'
+import { t as uiT } from '../../i18n/index'
 
 interface StorageDraft {
   kind: 'webdav' | 's3'
@@ -224,7 +226,11 @@ export class StorageEditModal extends BzsModal {
     }
     this.saving = false
     if (!saved) {
-      this.error = t('storage.invalidConfig')
+      // 基础版直连存储额度已满：直接给额度提示，而不是笼统的「配置无效」
+      const quota = hostQuota(this.host)
+      const atLimit =
+        this.existing === null && quota.storageMax !== null && (this.host.settings.storages ?? []).length >= quota.storageMax
+      this.error = atLimit ? uiT('quota.storageLimitHint', { max: quota.storageMax ?? 1 }) : t('storage.invalidConfig')
       this.rerender()
       return
     }

@@ -80,11 +80,11 @@
 | 类别 | 功能 | 基础版 | 高级版 |
 |---|:---|:---:|:---:|
 | **同步** | 局域网直连：同一 Wi‑Fi 下设备直连 | ✓ | ✓ |
-|  | P2P 跨网直连：WebRTC DataChannel 直连，信令经 MQTT | — | ✓ |
+|  | P2P 跨网直连：WebRTC DataChannel 直连，信令经 MQTT | ✓ | ✓ |
 |  | 端到端加密：内容离开本机前加密，中转与存储只见密文 | ✓ | ✓ |
 |  | 自动同步：改动稳定后自动推送，前台定时拉取 | ✓ | ✓ |
 |  | 已配对设备 | 3 台 | 不限 |
-|  | 冲突智能合并 | — | ✓ |
+|  | 冲突智能合并 | ✓ | ✓ |
 | **配对** | 扫一扫：相机扫电脑上的配对二维码，或从相册选图 | ✓ | ✓ |
 |  | 配对码：6 位数字 + 对方局域网地址，10 分钟内有效 | ✓ | ✓ |
 |  | 附近设备：同一 Wi‑Fi 下自动发现（广播仅桌面端开启） | ✓ | ✓ |
@@ -96,15 +96,15 @@
 |  | 一端删除一端修改、两端各自新增、二进制或过大文件：整份选一边 | ✓ | ✓ |
 |  | 最近处理：本地与远端两份完整版本都保留，30 天内可查看、可撤回 | ✓ | ✓ |
 |  | 记录冲突按字段合并：不同字段同时改自动合，同一字段才登记冲突 | ✓ | ✓ |
-| **版本与恢复** | 历史版本：每次同步留下快照 | 7 天 | 自定义 |
-|  | 回收站：被替换或删除的文件副本，可还原 | 7 天 | 自定义 |
+| **版本与恢复** | 历史版本：每次同步留下快照 | 7 天 | 不限 |
+|  | 回收站：被替换或删除的文件副本，可还原 | 7 天 | 不限 |
 |  | 一键回滚：恢复某个历史版本 | ✓ | ✓ |
 |  | 版本预览：仅内容 / 内容 + 差异 | ✓ | ✓ |
 | **数据** | 数据级合并：bz 全家桶数据按条、按字段合并，不是整文件覆盖 | ✓ | ✓ |
-|  | 整库备份：数据根打成 zip，可选带上 `data.json` | 手动 | 自动轮换 20 份 |
-|  | 诊断导出：脱敏后的配置、台账与引擎状态，不含笔记内容 | — | ✓ |
-|  | 灵动岛与工作台：同步状态与冲突卡片推上 bz home | — | ✓ |
-| **存储与远端** | 直连存储：WebDAV、S3 兼容对象存储 | ✓ | ✓ |
+|  | 整库备份：数据根打成 zip，可选带上 `data.json` | 手动，保留 3 份 | 同步前自动，轮换 20 份 |
+|  | 诊断导出：脱敏后的配置、台账与引擎状态，不含笔记内容 | ✓ | ✓ |
+|  | 灵动岛与工作台：同步状态与冲突卡片推上 bz home | ✓ | ✓ |
+| **存储与远端** | 直连存储：WebDAV、S3 兼容对象存储 | 1 个 | 不限 |
 |  | 存储空间：保存存储自动生成接入二维码，其他设备扫码即加入，多设备共用一处存储 | ✓ | ✓ |
 |  | Hub 加密中继：自托管密文中继，密钥只在本机 | ✓ | ✓ |
 |  | 首次同步预检：先只读统计再上传，大目录可一键排除 | ✓ | ✓ |
@@ -113,16 +113,19 @@
 |  | 单文件上限：默认 64 MB（最高 64 MB） | ✓ | ✓ |
 |  | bz 数据同步：备忘录、归物本、剪藏本、收藏夹等，默认开 | ✓ | ✓ |
 |  | 保险库数据同步：bz 保险库的 `.ENCRYPT` 密文，默认关 | ✓ | ✓ |
-|  | bz Reader / bz Review / bz Bill / bz Home 数据同步，逐插件开关 | ✓ | ✓ |
+|  | bz Reader 数据同步：书架、划线、想法、书签按条合并 | ✓ | ✓ |
+|  | bz Review 数据同步：按条合并复习记录 | ✓ | ✓ |
+|  | bz Bill 数据同步：按笔合并账本 | ✓ | ✓ |
+|  | bz Home 数据同步：按条合并工作台数据 | ✓ | ✓ |
 |  | 保险插件写入后自动重载 | ✓ | ✓ |
 | **界面与授权** | 界面语言：简体中文、English，可跟随 Obsidian | ✓ | ✓ |
 |  | 同步台账：最近 24 小时的上传、下载、合并、冲突与失败记录 | ✓ | ✓ |
-|  | 快捷键命令：立即同步、打开同步面板、处理下一处冲突 | ✓ | ✓ |
-|  | 换机解绑：清除授权释放本机设备名额 | ✓ | ✓ |
+
+基础版 36 项全含 + 5 项有额度（已配对设备 3 台、历史版本 7 天、回收站 7 天、直连存储 1 个、备份手动保留 3 份），其余能力不打折；高级版 41 项全含。高级版「不限」保留仍受每路径 20 条、全局 100 MB 保护上限约束。
 
 ## 付费说明
 
-基础版免费。高级版需要付费购买激活码：[购买页面](https://wzyp.cn/shop/IFCEI5I3)，具体价格以该页面为准。
+基础版免费，已包含全部能力，只在 5 项上有额度：已配对设备 3 台、历史版本 7 天、回收站 7 天、直连存储 1 个、备份手动保留 3 份。高级版一次买断，解除这 5 项额度并加上同步前自动备份。高级版需要付费购买激活码：[购买页面](https://wzyp.cn/shop/IFCEI5I3)，具体价格以该页面为准。
 
 - 激活码在 **设置 → 授权** 里填入；签名在本地验算（ECDSA P-256 + SHA-256，验签公钥内嵌在插件里）。激活时先向授权服务在线核对一次（停用、过期、设备名额以服务端结论为准）；在线接口连不上时会拉取一次在线地址配置，地址换过就重试一次，仍连不上则按策略拒绝（默认要求联网激活一次），只有策略明确允许时才回退本地验签与本地停用名单。
 - 激活后离线可用；之后启动时、设置页手动核对时与按服务端策略的周期（默认 6 小时）核对一次。授权服务不可达时按服务端下发的离线宽限策略处理（0 = 不限制离线时长；正数 = 从上次核对成功起算的天数；-1 = 每次启动须联网核对），超期或当前版本低于服务端要求的最低版本时高级功能暂停，联网核对成功后自动恢复。
@@ -135,7 +138,7 @@
 - **三方合并**：每次同步都以「上次同步成功的样子」为底（base）。只有一边改 → 用改的那边；两边改成一样 → 只留一份；两边改的区间不相交 → 都保留；区间相交 → 冲突块，交给你逐块选。文件级判断只看内容哈希，不靠修改时间猜谁新。
 - **冲突块工作台**：逐块二选一（L 选本地、R 选远端，也可以直接点卡片）；页头与单文件两级「全部本地 / 全部远端」；「只看未决」；「重新扫描」重读冲突内容；相同的行自动合并折叠成一条。一端删除一端修改、两端各自新增（没有共同底稿）、二进制或过大的文件不能逐块合并，只能整份选一边；字段冲突按字段勾选。底部随时显示「已决定 x / y 块」，缺一块时应用按钮不可用。应用后立即写入本机，本地与远端两份完整版本都保留，在「最近处理」里 30 天内可查看或撤回。
 - **记录级合并（bz 全家桶数据）**：bz 备忘录、归物本、剪藏本等按条对齐、按字段合并；bz Reader 书架按书对齐，划线、想法、书签按条做三方并集，删除会随同步传播，删-改登记冲突；bz Bill 按笔对齐、按字段合并，只碰账本文件；bz Review、bz Home 同样按条合并。坏行 / 坏 JSON 原样保留、不静默丢数据。
-- **保留与防误删**：历史版本默认保留 30 天、最多 100 份（基础版生效上限 7 天 / 100 份）；回收站保留被替换或删除的文件副本；单轮删除超过 30% 且不少于 5 个文件时，自动同步暂停，需手动确认这批删除。
+- **保留与防误删**：历史版本基础版保留 7 天、高级版不限天数（两者都受每路径最近 20 条、全局 100 MB 保护上限约束）；回收站基础版保留 7 天、高级版不限天数。保留天数与份数在插件内实际生效，不是只写在对照表里：基础版即便旧配置里存了更长的值，也会按 7 天裁剪。单轮删除超过 30% 且不少于 5 个文件时，自动同步暂停，需手动确认这批删除。
 - **台账**：最近 24 小时的上传、下载、合并、冲突与失败事件，每条带动作、结果、来源设备、对象路径与详情摘要。
 
 ### 数据存在哪
@@ -161,7 +164,7 @@ bz-sync/
 
 - 备份把数据根整棵树打成 zip（不含 `backup/` 自身），可选带上 `data.json`（授权、设备身份与配对密钥随包走，换机或重装不丢配对）。
 - 恢复是「替换」不是合并：先写包里的文件，再删掉包里没有的旧文件；中途失败最多新旧混合，不会把数据清空。恢复前会二次确认。
-- 基础版手动备份；高级版在同步前自动备份数据目录，并轮换保留最近 20 份。
+- 基础版手动备份（保留最近 3 份）；高级版在每轮同步前自动备份数据目录（同一设备 6 小时内最多一次），并轮换保留最近 20 份（可在备份弹窗里调 3–20）。
 
 ## 存储与 Hub
 
@@ -326,11 +329,11 @@ While the review is pending, or if search doesn't find it, use [BRAT](https://gi
 | Group | Feature | Free | Pro |
 |---|:---|:---:|:---:|
 | **Sync** | LAN direct: devices on the same Wi‑Fi connect directly | ✓ | ✓ |
-|  | P2P across networks: WebRTC DataChannel, signaling over MQTT | — | ✓ |
+|  | P2P across networks: WebRTC DataChannel, signaling over MQTT | ✓ | ✓ |
 |  | End-to-end encryption: content is encrypted before leaving the device | ✓ | ✓ |
 |  | Auto sync: push once changes settle, pull on a timer while in the foreground | ✓ | ✓ |
 |  | Paired devices | 3 | Unlimited |
-|  | Smart conflict merge | — | ✓ |
+|  | Smart conflict merge | ✓ | ✓ |
 | **Pairing** | Scan a QR code: camera or photo library, or paste the pair link | ✓ | ✓ |
 |  | Pair code: 6 digits + the other device's LAN address, valid for 10 minutes | ✓ | ✓ |
 |  | Nearby devices: discovered on the same Wi‑Fi (broadcast is desktop only) | ✓ | ✓ |
@@ -342,15 +345,15 @@ While the review is pending, or if search doesn't find it, use [BRAT](https://gi
 |  | Delete vs modify, add vs add, binary or oversized files: pick one whole side | ✓ | ✓ |
 |  | Recently handled: both full versions kept; view or revert within 30 days | ✓ | ✓ |
 |  | Record conflicts merge by field: different fields merge, the same field is flagged | ✓ | ✓ |
-| **Versions & restore** | Version history: a snapshot on every sync | 7 days | Custom |
-|  | Trash: copies of replaced or deleted files, restorable | 7 days | Custom |
+| **Versions & restore** | Version history: a snapshot on every sync | 7 days | Unlimited |
+|  | Trash: copies of replaced or deleted files, restorable | 7 days | Unlimited |
 |  | One-click rollback: restore a snapshot | ✓ | ✓ |
 |  | Version preview: content only / content + diff | ✓ | ✓ |
 | **Data** | Data-level merge: bz suite data merges per record and per field, not whole files | ✓ | ✓ |
-|  | Full backup: the data root as a zip, optionally with `data.json` | Manual | Auto-rotated, 20 kept |
-|  | Diagnostics export: redacted config, ledger and engine state, no note content | — | ✓ |
-|  | Island & workbench: sync status and conflict cards pushed to bz home | — | ✓ |
-| **Storage & remotes** | Direct storage: WebDAV and S3-compatible object storage | ✓ | ✓ |
+|  | Full backup: the data root as a zip, optionally with `data.json` | Manual, 3 kept | Auto before sync, 20 rotated |
+|  | Diagnostics export: redacted config, ledger and engine state, no note content | ✓ | ✓ |
+|  | Island & workbench: sync status and conflict cards pushed to bz home | ✓ | ✓ |
+| **Storage & remotes** | Direct storage: WebDAV and S3-compatible object storage | 1 | Unlimited |
 |  | Storage spaces: saving a storage generates the access QR automatically; other devices join by scanning it, sharing one storage | ✓ | ✓ |
 |  | Hub encrypted relay: self-hosted relay that only holds ciphertext | ✓ | ✓ |
 |  | First-sync preflight: read-only size check first, exclude large folders in one click | ✓ | ✓ |
@@ -359,16 +362,19 @@ While the review is pending, or if search doesn't find it, use [BRAT](https://gi
 |  | Single-file limit: 64 MB by default (64 MB max) | ✓ | ✓ |
 |  | bz data sync: memos, belongings, clippings and more, on by default | ✓ | ✓ |
 |  | Safe-vault data sync: bz vault ciphertext under `.ENCRYPT`, off by default | ✓ | ✓ |
-|  | bz Reader / bz Review / bz Bill / bz Home data sync, one switch each | ✓ | ✓ |
+|  | bz Reader data sync: shelf, highlights, thoughts and bookmarks merge per record | ✓ | ✓ |
+|  | bz Review data sync: card reviews merge per record | ✓ | ✓ |
+|  | bz Bill data sync: ledger entries merge per entry | ✓ | ✓ |
+|  | bz Home data sync: workbench data merges per record | ✓ | ✓ |
 |  | Auto-reload after bill writes | ✓ | ✓ |
 | **Interface & license** | Interface language: Simplified Chinese and English, or follow Obsidian | ✓ | ✓ |
 |  | Sync ledger: the last 24 hours of uploads, downloads, merges, conflicts and failures | ✓ | ✓ |
-|  | Hotkey commands: Sync now, Open sync panel, Resolve next conflict | ✓ | ✓ |
-|  | Deactivate to free a device slot | ✓ | ✓ |
+
+The free edition includes 36 capabilities in full plus 5 quota items (3 paired devices, 7-day version history, 7-day trash, 1 direct storage, manual backups keeping 3 copies); Pro includes all 41. Pro's “Unlimited” retention is still bounded by the hard guard of 20 versions per path and 100 MB in total.
 
 ### Paid features
 
-The free edition covers everyday syncing. Pro features require a paid license key; see the [purchase page](https://wzyp.cn/shop/IFCEI5I3) for the current price.
+The free edition covers everyday syncing and includes every capability, with quotas on 5 items: 3 paired devices, 7-day version history, 7-day trash, 1 direct storage, and manual backups keeping 3 copies. Pro is a one-time purchase that lifts those 5 quotas and adds auto backup before sync. Pro requires a paid license key; see the [purchase page](https://wzyp.cn/shop/IFCEI5I3) for the current price.
 
 - Enter the key under **Settings → License**. The signature is verified locally (ECDSA P-256 + SHA-256, verification public keys are bundled in the plugin). When the license service is reachable, activation registers this device online and checks revocation and expiry; when it is not, the plugin falls back to local verification and the local revoked list.
 - After that the plugin checks at startup and every 24 hours. If the service is unreachable it enters an offline grace period (14 days by default) during which Pro keeps working; past the grace period Pro pauses until an online check succeeds.
@@ -381,7 +387,7 @@ The free edition covers everyday syncing. Pro features require a paid license ke
 - **Three-way merge**: every sync uses the last successful sync as the base. Changed on one side only → take that side; both changed to the same content → keep one; both changed non-overlapping ranges → keep both; overlapping ranges → a conflict block handed to you. File-level decisions use content hashes, not timestamps.
 - **Conflict workbench**: pick local or remote per block (press L / R, or click the card); two levels of select all (page header and each file); “Undecided only”; “Rescan” reloads the conflict content; identical lines merge into collapsible gaps. Delete-vs-modify, add-vs-add (no common base), binary or oversized files cannot be merged block by block — pick one whole side; field conflicts are ticked field by field. The footer always shows “x / y blocks decided” and Apply stays disabled until nothing is missing. Applying writes to this device immediately and keeps both full versions for 30 days under “Recently handled”, where you can inspect or revert.
 - **Record-level merge (bz suite data)**: bz memos, belongings, clippings and so on align per record and merge by field; bz Reader aligns the shelf per book and unions highlights, thoughts and bookmarks per item, propagating deletions and flagging delete-modify as conflicts; bz Bill merges ledger records per entry by field and never touches non-ledger files; bz Review and bz Home merge per record too. Bad lines or broken JSON are preserved verbatim rather than dropped silently.
-- **Retention and delete guard**: history keeps 30 days and up to 100 snapshots by default (7 days / 100 on the free edition); Trash keeps copies of replaced or deleted files; when a single round would delete more than 30% and at least 5 files, auto sync pauses and waits for manual confirmation.
+- **Retention and delete guard**: history keeps 7 days on Free and has no day limit on Pro (both bounded by 20 versions per path and 100 MB total); Trash keeps copies for 7 days on Free and has no day limit on Pro. These quotas are enforced in the plugin, not just listed: Free prunes to 7 days even if an older settings file still holds a larger value. When a single round would delete more than 30% and at least 5 files, auto sync pauses and waits for manual confirmation.
 - **Ledger**: the last 24 hours of uploads, downloads, merges, conflicts and failures, each with action, result, origin device, object path and detail summary.
 
 #### Where data lives
@@ -407,7 +413,7 @@ bz-sync/
 
 - A backup zips the whole data root (excluding `backup/` itself) and optionally includes `data.json` (license, device identity and pairing secrets travel with the package, so a reinstall keeps its pairings).
 - Restore replaces rather than merges: files in the package are written first, then old files not in the package are removed; a failure midway at worst leaves a mix of old and new, never empty data. Restore asks for confirmation first.
-- Manual backup on the free edition; Pro backs up the data folder automatically before syncing and rotates the latest 20 copies.
+- Manual backup on the free edition (the latest 3 copies kept); Pro backs up the data folder automatically before each sync round (at most once every 6 hours per device) and rotates the latest 20 copies (adjustable 3–20 in the backup dialog).
 
 ### Storage and Hub
 

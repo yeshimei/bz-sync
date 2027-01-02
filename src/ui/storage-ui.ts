@@ -89,6 +89,7 @@ const STORAGE_ERROR_KEYS: Record<string, I18nKey> = {
   'remote-rollback': 'storage.err.rollback',
   'delete-guard': 'storage.err.deleteGuard',
   'quota-guard': 'storage.err.quotaGuard',
+  'storage-limit': 'storage.err.limit',
   busy: 'storage.err.busy',
   'peer-busy': 'storage.err.busy',
   'storage-missing': 'storage.err.storageMissing',

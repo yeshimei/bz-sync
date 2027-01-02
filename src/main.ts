@@ -150,6 +150,7 @@ import {
   currentLicensePolicy,
   rememberLicensePolicy as rememberPolicyStored,
   licenseRecord,
+  isPaid,
   type EntitlementSnapshot,
   type ActivateResult,
   type FailReason,
@@ -202,8 +203,14 @@ import { createLicenseApiHttp, createTextHttp } from './platform/license-http'
 import { ensureDataRoot, summarizeUsage } from './platform/data-root'
 import { migrateLegacyStoreIfNeeded } from './platform/store-migration'
 import { relocateRoot, resolveDataRoot } from './platform/data-root-move'
-import { createBackup, restoreBackup, listBackups, type BackupFile } from './platform/backup-archive'
+import { createBackup, restoreBackup, listBackups, pruneBackups, type BackupFile } from './platform/backup-archive'
 import { runRetention } from './platform/retention'
+import { backupDirOf, rootOf } from './platform/data-root'
+import { FREE_QUOTA } from './license/plan'
+import { canAddPairedDevice, canAddStorage, quotaFor, type QuotaLimits } from './license/quota'
+
+/** 同步前自动备份的最小间隔：同一设备 6 小时内只自动备一次，避免频繁同步把 20 份轮换挤满 */
+const AUTO_BACKUP_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000
 import { createSyncApi, type SyncApi } from './api/sync-api'
 import { createThrottledDomainEmitter } from './api/events'
 import { SyncSurface } from './integration/surface'
@@ -340,6 +347,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   private licenseNoticeBusy = false
   /** 插件已卸载：异步授权回调不再动状态 / 弹通知 */
   private unloaded = false
+  /** 同步前自动备份节流与重入锁（仅高级版生效） */
+  private lastAutoBackupAt = 0
+  private autoBackupBusy = false
+  /** 基础版已配对超限提示：同一会话只弹一次 */
+  private peersOverWarned = false
 
 
   override async onload(): Promise<void> {
@@ -403,7 +415,8 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       port: this.port,
       store: this.store,
       configDir: this.app.vault.configDir,
-      settings: () => this.settings,
+      settings: () => this.engineSettings(),
+      beforeSync: () => this.autoBackupBeforeSync(),
       state: this.state,
       saveState: () => this.saveState(),
       // 引擎自己写的诊断时间戳/自愈地址按内部保存：不触发“设置变化解除停止”
@@ -490,6 +503,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     }
     await this.restartServer()
     await this.autoStartP2P()
+    this.warnPeersOverQuota()
     this.updateStatus()
     /* 授权：先按缓存策略算离线宽限（-1 时首屏不先锁，等在线核对结果）与最低版本锁；
        1.5 秒后后台在线核对一次（不 await），2 秒后补发待释放的设备名额；
@@ -655,6 +669,75 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private emitLicenseChanged(): void {
     this.emitDomain()
+    this.enforceQuotaAfterLicenseChange()
+  }
+
+  // ─────────────────────────── 档位与配额（基础版额度真正拦截） ───────────────────────────
+
+  /** 当前是否高级版（付费档 pro / patron） */
+  private isPro(): boolean {
+    return isPaid()
+  }
+
+  /** 当前生效配额：唯一折算口径（基础版 3 台 / 历史 7 天 / 回收站 7 天 / 1 个直连存储 / 备份 3 份 / 不自动备份） */
+  quota(): QuotaLimits {
+    return quotaFor(this.isPro(), this.settings)
+  }
+
+  /** 当前授权下真正参与同步的设备；基础版超出上限的旧设备只暂停同步，不删配对 */
+  private activePeers(): PeerConfig[] {
+    const limit = this.quota().pairedDevices
+    const peers = this.settings.peers
+    return limit === null ? peers : peers.slice(0, limit)
+  }
+
+  /** 交给引擎的有效设置：保留天数、备份份数与自动备份按档位折算，设备列表按上限截断 */
+  private engineSettings(): Settings {
+    const quota = this.quota()
+    const peers = this.activePeers()
+    if (
+      quota.historyDays === this.settings.versionRetentionDays &&
+      quota.trashDays === this.settings.trashRetentionDays &&
+      quota.backupKeep === this.settings.backupKeep &&
+      quota.autoBackup === (this.settings.backupAuto !== false) &&
+      peers.length === this.settings.peers.length
+    ) {
+      return this.settings
+    }
+    return {
+      ...this.settings,
+      peers,
+      versionRetentionDays: quota.historyDays,
+      trashRetentionDays: quota.trashDays,
+      backupKeep: quota.backupKeep,
+      backupAuto: quota.autoBackup,
+    }
+  }
+
+  /** 还能不能再加一台已配对设备（设备已在列表里是重配，不受限） */
+  private canAddPeerId(deviceId: string): boolean {
+    return canAddPairedDevice(this.isPro(), this.settings.peers.map((peer) => peer.id), deviceId)
+  }
+
+  /** 基础版已配对设备超过上限：同一会话提示一次（多出的设备暂停同步，不删配对） */
+  private warnPeersOverQuota(): void {
+    if (this.peersOverWarned) return
+    const limit = this.quota().pairedDevices
+    if (limit === null) return
+    const extra = this.settings.peers.length - limit
+    if (extra <= 0) return
+    this.peersOverWarned = true
+    this.notify(this.t('quota.peersOver', { max: limit, n: extra }), 9000)
+  }
+
+  /** 授权变化后立刻按新档位收紧：保留天数回 7 天、旧备份轮换到 3 份、多余设备暂停同步 */
+  private enforceQuotaAfterLicenseChange(): void {
+    if (!this.engine || !this.port || !this.currentRoot) return
+    this.warnPeersOverQuota()
+    void this.runRetention()
+    void this.engine.gcBlobs()
+    const keep = this.quota().backupKeep
+    void pruneBackups(this.port, backupDirOf(rootOf(this.currentRoot)), keep).catch(() => undefined)
   }
 
   private ensureLicenseVaultId(): string {
@@ -1287,9 +1370,36 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     const dataJsonBytes = utf8Encode(JSON.stringify({ version: 1, ...this.dataJson, settings: this.settings }))
     const result = await createBackup(this.port, this.currentRoot, {
       dataJson: dataJsonBytes,
-      keep: this.settings.backupKeep,
+      keep: this.quota().backupKeep,
     })
     return { file: result.path, bytes: result.bytes }
+  }
+
+  /**
+   * 高级版权益：同步前自动备份数据目录并轮换保留（引擎每轮 syncAll 前调用）。
+   * 同设备 6 小时内最多自动备一次；基础版或关闭 backupAuto 时直接跳过。
+   */
+  private async autoBackupBeforeSync(): Promise<void> {
+    const quota = this.quota()
+    if (!quota.autoBackup || this.autoBackupBusy) return
+    const now = Date.now()
+    if (now - this.lastAutoBackupAt < AUTO_BACKUP_MIN_INTERVAL_MS) return
+    this.autoBackupBusy = true
+    try {
+      const existing = await listBackups(this.port, this.currentRoot)
+      const latest = existing[0]?.mtime ?? 0
+      if (latest > 0 && now - latest < AUTO_BACKUP_MIN_INTERVAL_MS) {
+        this.lastAutoBackupAt = latest
+        return
+      }
+      const result = await this.backupNow()
+      this.lastAutoBackupAt = now
+      console.debug(`[bz sync] auto backup before sync: ${result.file} (keep ${quota.backupKeep})`)
+    } catch (error) {
+      console.warn('[bz sync] auto backup before sync failed', error)
+    } finally {
+      this.autoBackupBusy = false
+    }
   }
 
   async restoreBackup(file?: string): Promise<{ restored: number }> {
@@ -1440,19 +1550,22 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private async runRetention(): Promise<void> {
     try {
+      // 保留天数与备份份数按档位折算：基础版历史 / 回收站 7 天、备份 3 份；高级版不限天数
+      const quota = this.quota()
       await runRetention(
         this.port,
         this.currentRoot,
         {
-          versionRetentionDays: this.settings.versionRetentionDays,
+          versionRetentionDays: quota.historyDays,
           versionRetentionCount: this.settings.versionRetentionCount,
           conflictRetentionDays: this.settings.conflictRetentionDays,
-          trashRetentionDays: this.settings.trashRetentionDays,
-          backupKeep: this.settings.backupKeep,
+          trashRetentionDays: quota.trashDays,
+          backupKeep: quota.backupKeep,
         },
         Date.now(),
         (message) => console.debug(`[bz sync] retention: ${message}`),
       )
+      await this.engine.gcBlobs()
     } catch (error) {
       console.warn('[bz sync] retention failed', error)
     }
@@ -2140,6 +2253,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   }
 
   async addPeer(peer: PeerConfig): Promise<void> {
+    if (!this.canAddPeerId(peer.id)) {
+      const message = this.t('quota.deviceLimit', { max: FREE_QUOTA.devices })
+      this.notify(message, 8000)
+      throw new SyncHttpError('quota-device-limit')
+    }
     this.settings.peers = [...this.settings.peers.filter((item) => item.id !== peer.id), peer]
     this.engine.resetPeerBase(peer.id)
     await this.saveSettings()
@@ -2172,6 +2290,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   async saveStorage(input: Partial<StorageConfig>): Promise<StorageConfig | null> {
     const previous = this.settings.storages ?? []
     const existing = input.id ? previous.find((item) => item.id === input.id) : undefined
+    // 基础版额度：直连存储最多 1 个（编辑已有存储不受限；超出直接拒绝，不写配置）
+    if (!canAddStorage(this.isPro(), previous.map((item) => item.id), existing?.id)) {
+      this.notify(this.t('quota.storageLimit', { max: FREE_QUOTA.storageMax }), 8000)
+      return null
+    }
     // 入参是完整归一后的配置（UI 用 normalizeStorages 生成）；整条替换，才能把 allowInsecureHttp / prefix 等清掉。
     // 密码留空由 normalizeStorages 的 previous 继承处理；spaceCode 等未改字段由 UI 从旧配置带上。
     const raw: Record<string, unknown> = { ...input, kind: input.kind === 's3' ? 's3' : 'webdav' }
@@ -2346,6 +2469,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       target = mergeAccessIntoStorage(same, draft)
       this.settings.storages = list.map((item) => (item.id === same.id ? target : item))
     } else {
+      // 基础版额度：直连存储最多 1 个；接入码新增第二个直连存储直接拒绝
+      if (!canAddStorage(this.isPro(), list.map((item) => item.id))) {
+        const message = this.t('quota.storageLimit', { max: FREE_QUOTA.storageMax })
+        this.notify(message, 8000)
+        return { ok: false, code: 'storage-limit' }
+      }
       let id = randomHex(8)
       while (list.some((item) => item.id === id)) id = randomHex(8)
       target = { ...draft, id }
@@ -2930,6 +3059,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       this.notify(error)
       return { ok: false, error }
     }
+    // 基础版额度：配对前先卡设备数，超限不发起配对、不落 peer
+    if (!this.canAddPeerId(payload.deviceId)) {
+      const error = this.t('quota.deviceLimit', { max: FREE_QUOTA.devices })
+      this.notify(error, 8000)
+      return { ok: false, error }
+    }
 
     const platform = this.isMobile ? 'mobile' : 'desktop'
     let paired: { token: string; peerId: string; deviceId: string; deviceName: string; platform: 'desktop' | 'mobile' }
@@ -3085,7 +3220,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   /** 已配对的 P2P 设备重载后自动回连；超过一台 P2P 设备时 fail-closed，不挑第一台。 */
   private async autoStartP2P(): Promise<void> {
     if (this.p2pLink || this.p2pStopped || !this.settings.p2pAutoReconnect) return
-    const peers = this.settings.peers.filter(
+    const peers = this.activePeers().filter(
       (peer) => peer.transport === 'p2p' || peer.address.startsWith('p2p:'),
     )
     if (peers.length > 1) {
@@ -3162,6 +3297,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
   /** 首次配对：对端作主机，本机填六位码经 P2P 完成配对 v2。 */
   async joinP2P(code: string): Promise<void> {
     if (!/^\d{6}$/.test(code)) throw new Error('p2p-code-invalid')
+    // 基础版额度：已配对数已到上限时不再发起新的 P2P 配对
+    const quota = this.quota()
+    if (quota.pairedDevices !== null && this.settings.peers.length >= quota.pairedDevices) {
+      const message = this.t('quota.deviceLimit', { max: quota.pairedDevices })
+      this.notify(message, 8000)
+      throw new Error(message)
+    }
     this.stopP2P()
     this.p2pStopped = false
     this.p2pRole = 'client'
@@ -3174,6 +3316,12 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       const peerId = await link.waitForPeer(15_000)
       const http = link.http()
       const hello = await helloPeer({ address: `p2p:${peerId}`, http, timeoutMs: 8_000 })
+      // 对端身份已知后再卡一次额度（超限不继续配对、不落 peer）
+      if (!this.canAddPeerId(hello.deviceId)) {
+        const message = this.t('quota.deviceLimit', { max: FREE_QUOTA.devices })
+        this.notify(message, 8000)
+        throw new Error(message)
+      }
       link.bindDevice(hello.deviceId, peerId)
       this.p2pPeerId = peerId
       const paired = await pairWithPeer({
@@ -3270,9 +3418,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         this.emitDomain()
       },
       getPairCode: () => this.ensurePairCode(),
-      hasPeer: (deviceId) => this.settings.peers.some((peer) => peer.id === deviceId),
+      hasPeer: (deviceId) => this.activePeers().some((peer) => peer.id === deviceId),
       pair: async (info) => {
         const existing = this.settings.peers.find((peer) => peer.id === info.deviceId)
+        // 基础版额度：对端来配对也要卡设备数（超出上限直接拒绝，不落 peer）
+        if (!this.canAddPeerId(info.deviceId)) {
+          throw new SyncHttpError('quota-device-limit')
+        }
         const token = existing?.token ?? randomHex(24)
         let record = existing
         if (!record) {
@@ -3305,7 +3457,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
         return { token, peerId: this.state.deviceId }
       },
       findPeerByKey: (key, encrypted) => {
-        for (const peer of this.settings.peers) {
+        for (const peer of this.activePeers()) {
           const expected = encrypted ? keyIdOf(peer.token) : peer.token
           if (timingSafeEqual(expected, key)) return { id: peer.id, token: peer.token }
         }
@@ -3566,6 +3718,11 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     if (this.activeLanPair) throw new SyncHttpError('pair-busy')
     if (peer.deviceId === this.state.deviceId) throw new SyncHttpError('pair-self')
     if (this.settings.peers.some((item) => item.id === peer.deviceId)) throw new SyncHttpError('already-paired')
+    // 基础版额度：发现配对前先卡设备数，超限不发起配对、不落 peer
+    if (!this.canAddPeerId(peer.deviceId)) {
+      this.notify(this.t('quota.deviceLimit', { max: FREE_QUOTA.devices }), 8000)
+      throw new SyncHttpError('quota-device-limit')
+    }
     this.activeLanPair = true
     try {
       // 手机端同样支持 S7 发现配对：作为请求方走 HTTP + WebCrypto ECDH，对端桌面弹确认码。

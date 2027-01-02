@@ -170,22 +170,38 @@ describe('ui-v2 licGrp reader model', () => {
 })
 
 describe('ui-v2 plan compare and settings summaries', () => {
-  it('renders prototype 3 groups with 15 PLAN_TABLE rows, compact part notes and 7/15 totals', () => {
+  it('renders 8 groups with 41 PLAN_TABLE rows, quota notes and 36/41 totals', () => {
     setLocale('zh')
     const m = planCompareModel(t)
-    expect(m.groups.map((g) => g.title)).toEqual(['连接与通道', '版本与冲突合并', '设备与高级权益'])
-    expect(m.rows.length).toBe(15)
-    expect(m.groups.map((g) => g.rows.length)).toEqual([4, 6, 5])
+    expect(m.groups.map((g) => g.title)).toEqual(['同步', '配对', '冲突处理', '版本与恢复', '数据', '存储与远端', '同步范围', '界面与授权'])
+    expect(m.rows.length).toBe(41)
+    expect(m.groups.map((g) => g.rows.length)).toEqual([6, 5, 6, 4, 4, 5, 9, 2])
     const devices = m.rows.find((r) => r.key === 'devices')
     expect(devices?.freeCell).toBe('part')
     expect(devices?.note).toBe('3 台 / 不限')
     const history = m.rows.find((r) => r.key === 'history')
-    expect(history?.note).toBe('7 天 / 自定义')
+    expect(history?.note).toBe('7 天 / 不限')
+    const backup = m.rows.find((r) => r.key === 'backup')
+    expect(backup?.note).toBe('手动保留 3 份 / 同步前自动，轮换 20 份')
+    const storage = m.rows.find((r) => r.key === 'storageDirect')
+    expect(storage?.freeCell).toBe('part')
+    expect(storage?.note).toBe('1 个 / 不限')
+    // 下放后 P2P / 智能合并 / 诊断导出 / 灵动岛两边都是 ✓
+    for (const key of ['p2p', 'merge', 'diagnostics', 'island']) {
+      const row = m.rows.find((r) => r.key === key)
+      expect(row?.freeCell).toBe('yes')
+      expect(row?.proCell).toBe('yes')
+    }
     expect(m.totals).toEqual(planTotals())
-    expect(m.totals).toEqual({ free: 7, pro: 15 })
+    expect(m.totals).toEqual({ free: 36, pro: 41 })
 
     setLocale('en')
-    expect(planCompareModel(t).rows.find((r) => r.key === 'devices')?.note).toBe('3 devices / Unlimited')
+    const en = planCompareModel(t)
+    expect(en.rows.find((r) => r.key === 'devices')?.note).toBe('3 devices / Unlimited')
+    expect(en.rows.find((r) => r.key === 'history')?.note).toBe('7 days / Unlimited')
+    expect(en.rows.find((r) => r.key === 'backup')?.note).toBe('Manual, keep 3 / Auto before sync, rotate 20')
+    expect(en.rows.find((r) => r.key === 'storageDirect')?.note).toBe('1 / Unlimited')
+    expect(en.rows.find((r) => r.key === 'adapters')?.title).toContain('Data-level merge')
   })
 
   it('builds current-value summaries and row counts for all 10 settings groups', () => {

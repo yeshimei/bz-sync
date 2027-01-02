@@ -13,6 +13,7 @@ import type { BackupFile } from '../../platform/backup-archive'
 import { listBackups } from '../../platform/backup-archive'
 import { backupDirOf, rootOf } from '../../platform/data-root'
 import { formatBytes, formatDateTime } from '../common'
+import { hostQuota } from '../quota-ui'
 import type { PageCtx } from '../contract'
 import {
   BzsModal,
@@ -80,8 +81,10 @@ export class BackupModal extends BzsModal {
 
   private commitKeep(raw: string): void {
     const { host } = this.ctx
+    const q = hostQuota(host)
     const n = Number.parseInt(raw, 10)
-    host.settings.backupKeep = Number.isFinite(n) ? Math.min(1000, Math.max(1, n)) : 20
+    // 保留份数按档位封顶：高级版最多 20 份，基础版固定 3 份（设置值再大也按配额折算）
+    host.settings.backupKeep = Number.isFinite(n) ? Math.min(20, Math.max(1, n)) : q.backupKeep
     this.persist()
   }
 
@@ -89,10 +92,11 @@ export class BackupModal extends BzsModal {
     clear(this.bodyEl)
     const { host, t } = this.ctx
     const settings = host.settings
+    const quota = hostQuota(host)
 
     /* ── 备份保留策略 ── */
     const keepField = field({
-      value: String(settings.backupKeep),
+      value: String(quota.backupKeep),
       mono: true,
       type: 'number',
       onChange: () => undefined,
@@ -105,7 +109,8 @@ export class BackupModal extends BzsModal {
         settingRow({
           title: t('settings.backupAuto'),
           control: switchControl({
-            checked: settings.backupAuto,
+            checked: quota.paid ? quota.autoBackup : false,
+            disabled: !quota.paid,
             onChange: (next) => {
               settings.backupAuto = next
               this.persist()
@@ -114,8 +119,11 @@ export class BackupModal extends BzsModal {
         }),
         settingRow({
           title: t('settings.backupKeep'),
-          control: keepField.root,
+          control: quota.paid
+            ? keepField.root
+            : h('span', { cls: 'bz-sync-row-meta', text: t('quota.keepFreeVal', { n: quota.backupKeep }) }),
         }),
+        quota.paid ? null : h('div', { cls: 'bz-sync-row-meta', text: t('quota.backupAutoOff') }),
       ]),
     )
 
