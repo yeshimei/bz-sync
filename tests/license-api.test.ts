@@ -50,12 +50,13 @@ describe('策略归一', () => {
     expect(normalizePolicy('x')).toBeUndefined()
   })
 
-  it('缺省值补齐，非法间隔回默认', () => {
+  it('缺省值补齐（与 bz Reader asPolicy 同口径）：间隔 0 回 6 小时，宽限缺省 0', () => {
     const p = normalizePolicy({ checkIntervalHours: 0, offlineGraceDays: -1 })
-    expect(p?.checkIntervalHours).toBe(24)
+    expect(p?.checkIntervalHours).toBe(6)
     expect(p?.offlineGraceDays).toBe(-1)
     expect(p?.requireOnlineActivation).toBe(true)
     expect(p?.enforceRevocation).toBe(true)
+    expect(normalizePolicy({})?.offlineGraceDays).toBe(0)
   })
 })
 
@@ -122,5 +123,31 @@ describe('在线接口分支', () => {
     expect((await checkOnline('BZS2.x.y', meta)).error).toBe('offline')
     expect((await healthOnline()).error).toBe('offline')
     expect((await policyOnline()).error).toBe('offline')
+  })
+
+  it('非 2xx 无错误码与坏 JSON 都归类成错误，不当成功', async () => {
+    const http = fakeHttp()
+    setLicenseApiHttp(http)
+    http.post.mockResolvedValueOnce({ status: 403, json: null })
+    const denied = await checkOnline('BZS2.x.y', meta)
+    expect(denied.ok).toBe(false)
+    expect(denied.error).toBe('http_403')
+
+    http.post.mockResolvedValueOnce({ status: 502, json: {} })
+    expect((await checkOnline('BZS2.x.y', meta)).error).toBe('server_error')
+
+    http.post.mockResolvedValueOnce({ status: 200, json: { hello: 'world' } })
+    const bad = await checkOnline('BZS2.x.y', meta)
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toBe('server_error')
+  })
+
+  it('回包 known=false 原样带回（调用方据此走回填）', async () => {
+    const http = fakeHttp()
+    http.post.mockResolvedValue({ status: 200, json: { ok: true, known: false } })
+    setLicenseApiHttp(http)
+    const res = await checkOnline('BZS2.x.y', meta)
+    expect(res.ok).toBe(true)
+    expect(res.known).toBe(false)
   })
 })

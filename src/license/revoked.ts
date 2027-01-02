@@ -52,6 +52,21 @@ let cache: RevokedCache | null = null
 let loaded = false
 let hitCode = ''
 let checkedAt = 0
+/** 上次核对失败的原因（内存态，设置页「核对失败」分文案用）；核对成功即清零 */
+let lastFailure: 'offline' | 'source' | null = null
+
+function offlineNow(): boolean {
+  try {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+  } catch {
+    return false
+  }
+}
+
+/** 上次核对失败的原因：offline = 本机没网；source = 源回了但不可用 / 超时；null = 没失败 */
+export function revokedLastFailure(): 'offline' | 'source' | null {
+  return lastFailure
+}
 
 const EMPTY_CACHE: RevokedCache = { fetchedAt: 0, updatedAt: 0, ids: [], hashes: [], sig: '' }
 
@@ -164,14 +179,25 @@ export async function refreshRevokedList(opts: { force?: boolean; now?: number }
   const current = loadCache()
   const stale = now - current.fetchedAt >= REVOKED_CACHE_TTL_MS
   if (!opts.force && !stale && current.fetchedAt > 0) return true
-  if (!http) return false
+  if (!http) {
+    lastFailure = offlineNow() ? 'offline' : 'source'
+    return false
+  }
   const picked = await fetchFirstValid(
     async (source, timeoutMs) => http!(revokedUrls(source), timeoutMs),
     (text) => text.includes('"sig"'),
   )
-  if (!picked) return false
+  if (!picked) {
+    lastFailure = offlineNow() ? 'offline' : 'source'
+    return false
+  }
   const next = await parseRevokedDoc(picked.text)
-  if (!next) return false
+  if (!next) {
+    /* 拿到了正文但验签 / 解析不过：按源不可用处理，不拿旧缓存结果当「这次成功」 */
+    lastFailure = 'source'
+    return false
+  }
+  lastFailure = null
   cache = next
   persistCache()
   return true
@@ -214,20 +240,23 @@ export async function checkRevoked(
   return verdict
 }
 
-/** 服务端明确回了 revoked：直接记为停用（不等名单） */
+/**
+ * 判停用：记下这枚码已停用（来源：服务端在线结论 / 旧停用名单）。
+ *
+ * 只动内存标记，**不往名单缓存里塞 id**——服务端封禁是可逆的（解封后
+ * 在线核对确认即恢复），塞进缓存会变成永远清不掉的本地黑名单。
+ * 落盘的停用标记由 entitlement（licenseRevoked）负责。
+ */
 export function markRevoked(code: string, now: number = Date.now()): void {
   if (!code.trim()) return
-  hitCode = code
+  hitCode = code.trim()
   checkedAt = now
-  const cacheData = loadCache()
-  const parsed = parseLicense(code)
-  if (parsed?.payload.id) {
-    const id = String(parsed.payload.id).toUpperCase()
-    if (!cacheData.ids.includes(id)) {
-      cache = { ...cacheData, ids: [...cacheData.ids, id] }
-      persistCache()
-    }
-  }
+}
+
+/** 在线 / 名单核对成功：记核对时刻，清上次失败原因 */
+export function markRevokedChecked(now: number = Date.now()): void {
+  checkedAt = Number.isFinite(now) && now > 0 ? now : Date.now()
+  lastFailure = null
 }
 
 /** 清除停用标记（换码 / 解除绑定走测试路径） */
@@ -259,4 +288,5 @@ export function _resetRevokedForTests(): void {
   loaded = false
   hitCode = ''
   checkedAt = 0
+  lastFailure = null
 }

@@ -87,22 +87,23 @@ export interface LicensePolicy {
   minPluginVersion: string
 }
 
-/** 策略归一：缺字段补默认；非对象返回 undefined */
+/**
+ * 策略归一：缺字段补默认；非对象返回 undefined。
+ *
+ * 默认口径与 bz Reader 的 asPolicy 完全一致：offlineGraceDays 缺省 / 非法 = 0
+ * （不限制离线时长），checkIntervalHours 缺省 / 非法 = 6 小时。
+ */
 export function normalizePolicy(raw: unknown): LicensePolicy | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const p = raw as Partial<LicensePolicy>
-  const int = (v: unknown, d: number): number => {
-    const n = Number(v)
-    return Number.isFinite(n) ? n : d
-  }
   return {
-    version: int(p.version, 1),
+    version: Number(p.version) || 1,
     requireOnlineActivation: p.requireOnlineActivation !== false,
-    offlineGraceDays: int(p.offlineGraceDays, 14),
+    offlineGraceDays: Number(p.offlineGraceDays) || 0,
     enforceRevocation: p.enforceRevocation !== false,
     announcementsEnabled: p.announcementsEnabled !== false,
     backfillEnabled: p.backfillEnabled !== false,
-    checkIntervalHours: Number(p.checkIntervalHours) > 0 ? Number(p.checkIntervalHours) : 24,
+    checkIntervalHours: Number(p.checkIntervalHours) || 6,
     minPluginVersion: typeof p.minPluginVersion === 'string' ? p.minPluginVersion : '',
   }
 }
@@ -188,10 +189,19 @@ function readJson(status: number, json: unknown): LicenseApiResult {
   const policy = normalizePolicy(data.policy)
   const notices = normalizeNotices(data.notices)
   const notice = normalizeNotice(data.notice)
-  const ok = status >= 200 && status < 300 && data.ok === true
+  const ok2xx = status >= 200 && status < 300
+  /* 与 bz Reader 的 post() 同一套错误归类：
+     · 业务错误码（data.error）原样保留；
+     · 非 2xx 且没给错误码：5xx → server_error，其余 → http_<状态码>；
+     · 2xx 但 ok !== true（坏 JSON / 反代错误页 / 无关 JSON）→ server_error，
+       不能把「没有结论」当成成功。 */
+  let error = safeStr(data.error)
+  if (!error && !ok2xx) error = status >= 500 ? 'server_error' : `http_${status}`
+  if (!error && data.ok !== true) error = 'server_error'
+  const ok = ok2xx && data.ok === true && !error
   return {
     ok,
-    error: safeStr(data.error),
+    error: error || undefined,
     status: safeStr(data.status) || undefined,
     known: typeof data.known === 'boolean' ? data.known : undefined,
     activated: typeof data.activated === 'boolean' ? data.activated : undefined,
@@ -214,26 +224,34 @@ function offlineResult(): LicenseApiResult {
   return { ok: false, error: 'offline' }
 }
 
+/** 通道抛错归类：平台层用 `new Error('timeout')` 区分超时，其余一律算离线 */
+function transportError(error: unknown): LicenseApiResult {
+  const msg = error instanceof Error ? error.message : ''
+  return { ok: false, error: msg === 'timeout' ? 'timeout' : 'offline' }
+}
+
 async function postJson(path: string, body: Record<string, unknown>): Promise<LicenseApiResult> {
   if (!http) return offlineResult()
+  let res: { status: number; json: unknown } | null
   try {
-    const res = await http.post(baseUrl(path), body, API_TIMEOUT_MS)
-    if (!res) return offlineResult()
-    return readJson(res.status, res.json)
-  } catch {
-    return offlineResult()
+    res = await http.post(baseUrl(path), body, API_TIMEOUT_MS)
+  } catch (error) {
+    return transportError(error)
   }
+  if (!res) return offlineResult()
+  return readJson(res.status, res.json)
 }
 
 async function getJson(path: string): Promise<LicenseApiResult> {
   if (!http) return offlineResult()
+  let res: { status: number; json: unknown } | null
   try {
-    const res = await http.get(baseUrl(path), API_TIMEOUT_MS)
-    if (!res) return offlineResult()
-    return readJson(res.status, res.json)
-  } catch {
-    return offlineResult()
+    res = await http.get(baseUrl(path), API_TIMEOUT_MS)
+  } catch (error) {
+    return transportError(error)
   }
+  if (!res) return offlineResult()
+  return readJson(res.status, res.json)
 }
 
 /** 激活：POST /v1/activate。码本地验签通过后再调 */

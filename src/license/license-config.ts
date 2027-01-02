@@ -30,6 +30,7 @@ export type LicenseConfigHttp = (url: string, timeoutMs: number) => Promise<stri
 let http: LicenseConfigHttp | null = null
 let current = normalizeApiBase(DEFAULT_LICENSE_API_BASE)
 let fetchedAt = 0
+let lastAttemptAt = 0
 let inflight: Promise<{ ok: boolean; apiBase: string }> | null = null
 
 /** 规整一个候选地址：只收 https，去掉末尾斜杠；不合法返回空串 */
@@ -86,35 +87,72 @@ function configUrls(source: 'github' | 'proxy' | 'gitee'): string {
   }
 }
 
+export interface RefreshConfigOpts {
+  /** 距上次尝试不足该间隔（毫秒）就跳过；0 = 每次都拉。缺省 60 秒 */
+  gapMs?: number
+  /** 单源超时，缺省 15 秒 */
+  timeoutMs?: number
+  /** 整个功能的总预算，缺省 45 秒 */
+  budgetMs?: number
+  /** 当前时刻（测试注入），缺省 Date.now() */
+  now?: number
+}
+
 /**
- * 拉取并切换生效地址。
+ * 拉取并切换生效地址（口径对齐 bz Reader 的 refreshLicenseApiConfig）。
  *
- * 24h TTL：T+1 直接返回当前；60s 内并发共享同一次在飞请求。
+ * - gapMs > 0：距上次**尝试**不足间隔就跳过，返回 ok:false（没拉，不算失败）；
+ * - gapMs = 0：强制刷新；若上一次还在路上，最多等 budgetMs（缺省 6 秒）就先返回，
+ *   迟到的结果仍会在模块里生效（激活流程不能被配置请求卡死）；
+ * - 单源超时 / 总预算按 opts 传给三源取数，激活重试用 4s / 6s 档。
  * 拉不到保留上一条（或默认）——授权不可达走离线宽限，不该因为配置拉不到
  * 就把地址清空。
  */
-export async function refreshLicenseApiConfig(opts: { gapMs?: number; now?: number } = {}): Promise<{
+export async function refreshLicenseApiConfig(opts: RefreshConfigOpts = {}): Promise<{
   ok: boolean
   apiBase: string
 }> {
   const now = opts.now ?? Date.now()
-  const gapMs = opts.gapMs ?? CONFIG_RECHECK_GAP_MS
-  if (http && fetchedAt && now - fetchedAt < gapMs) {
-    return { ok: true, apiBase: current }
+  const gap = opts.gapMs ?? CONFIG_RECHECK_GAP_MS
+  if (gap > 0 && lastAttemptAt > 0 && now - lastAttemptAt < gap) {
+    return { ok: false, apiBase: current }
   }
-  if (inflight) return inflight
+  if (inflight) {
+    if (gap > 0) return inflight
+    const currentFlight = inflight
+    const wait = opts.budgetMs ?? 6000
+    /* gap=0 的强制刷新撞上在飞：最多等 budgetMs 就先返回（迟到的结果仍会在模块里生效）。
+       没有 window 的环境（node 单测）不等，直接放行。 */
+    if (typeof window === 'undefined') return { ok: false, apiBase: current }
+    return await new Promise((resolve) => {
+      const timer = window.setTimeout(() => resolve({ ok: false, apiBase: current }), wait)
+      currentFlight.then(
+        (r) => {
+          window.clearTimeout(timer)
+          resolve(r)
+        },
+        () => {
+          window.clearTimeout(timer)
+          resolve({ ok: false, apiBase: current })
+        },
+      )
+    })
+  }
   if (!http) return { ok: false, apiBase: current }
+  lastAttemptAt = now
+  const fetchHttp = http
 
   inflight = (async () => {
     const picked = await fetchFirstValid(
-      async (source, timeoutMs) => http!(configUrls(source), timeoutMs),
+      async (source, timeoutMs) => fetchHttp(configUrls(source), timeoutMs),
       (text) => Boolean(parseLicenseConfig(text)),
+      { timeoutMs: opts.timeoutMs, budgetMs: opts.budgetMs },
     )
     if (picked) {
       const base = parseLicenseConfig(picked.text)
       if (base) {
         current = base
-        fetchedAt = now
+        fetchedAt = Date.now()
         return { ok: true, apiBase: current }
       }
     }
@@ -137,6 +175,7 @@ export function licenseConfigFetchedAt(): number {
 export function _resetLicenseConfigForTests(): void {
   current = normalizeApiBase(DEFAULT_LICENSE_API_BASE)
   fetchedAt = 0
+  lastAttemptAt = 0
   inflight = null
   http = null
 }

@@ -44,6 +44,7 @@ export function setUpdateHttp(fn: UpdateHttp | null): void {
 
 export function setUpdateBackend(b: UpdateBackend | null): void {
   backend = b
+  loaded = false
 }
 
 function num(v: unknown): number {

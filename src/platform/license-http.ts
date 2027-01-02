@@ -110,16 +110,27 @@ export async function httpPost(
   return requestWithRetry(url, 'POST', body, timeoutMs)
 }
 
-/** 实现 license-api 的 LicenseApiHttp 接口（平台层注入用） */
+/** 通道失败的归类：明确断网 → offline，其余（超时 / 域名不可达 / 被墙）→ timeout */
+function transportFailure(): Error {
+  return new Error(offline() ? 'offline' : 'timeout')
+}
+
+/**
+ * 实现 license-api 的 LicenseApiHttp 接口（平台层注入用）。
+ * 通道彻底不可用时抛错（message = offline / timeout），由 license-api 归一成
+ * `{ ok:false, error:'offline'|'timeout' }`——与 bz Reader 的错误分类口径一致。
+ */
 export function createLicenseApiHttp() {
   return {
     async get(url: string, timeoutMs: number) {
       const res = await httpGet(url, timeoutMs)
-      return res ? { status: res.status, json: res.json } : null
+      if (!res) throw transportFailure()
+      return { status: res.status, json: res.json }
     },
     async post(url: string, body: Record<string, unknown>, timeoutMs: number) {
       const res = await httpPost(url, body, timeoutMs)
-      return res ? { status: res.status, json: res.json } : null
+      if (!res) throw transportFailure()
+      return { status: res.status, json: res.json }
     },
   }
 }
