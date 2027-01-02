@@ -194,7 +194,8 @@ function normalizePeer(raw: unknown, translate?: TranslateFn): PeerConfig | null
   }
 }
 
-const STORAGE_LIMITS = {
+/** 存储配置各字段的长度上限（归一与接入码校验共用这一份） */
+export const STORAGE_LIMITS = {
   name: 128,
   endpoint: 2048,
   prefix: 256,

@@ -1,7 +1,7 @@
 /**
  * 直连存储「接入码」：把网盘配置 + 空间码打包、用 6 位口令派生密钥（PBKDF2-SHA256）加密，
- * 生成可放进二维码 / 深链的一次性接入令牌，让另一台设备扫码 + 输口令即可一次完成
- * 「添加存储配置 + 加入空间」。
+ * 生成可放进二维码 / 深链的接入令牌（无过期字段，可重复使用；换口令会生成新令牌），
+ * 让另一台设备扫码 + 输口令即可一次完成「添加存储配置 + 加入空间」。
  *
  * 口径：
  * - 令牌 `BZA1.<b64url(salt 16B)>.<b64url(iv 12B + AES-GCM 密文+tag)>`；
@@ -12,8 +12,10 @@
  */
 import { deflateSync, inflateSync } from 'fflate'
 
-import { fromBase64, toBase64, utf8Decode, utf8Encode } from '../core/bytes'
-import { aesGcmDecrypt, aesGcmEncrypt, randomBytes, sixDigitCode } from '../core/crypto'
+import { utf8Decode, utf8Encode } from '../core/bytes'
+import { aesGcmDecrypt, aesGcmEncrypt, pbkdf2Sha256, randomBytes } from '../core/crypto'
+import { fromBase64Url, toBase64Url } from '../core/hub-protocol'
+import { STORAGE_LIMITS } from '../core/settings'
 import type { StorageConfig } from '../core/types'
 import { parseSpaceCode } from './storage-crypto'
 
@@ -24,6 +26,8 @@ export const ACCESS_PIN_LENGTH = 6
 export const ACCESS_PIN_ITERATIONS = 200_000
 /** 令牌长度上限（防异常超长输入） */
 export const ACCESS_TOKEN_MAX_CHARS = 4096
+/** 接入二维码可稳定扫描的链接长度上限（224/256px、QR 纠错 M；超出改用复制链接） */
+export const ACCESS_QR_MAX_CHARS = 1200
 const SALT_BYTES = 16
 const MAX_PAYLOAD_BYTES = 8192
 
@@ -72,31 +76,10 @@ export type ParsedStorageInput =
 const PIN_RE = new RegExp(`^\\d{${ACCESS_PIN_LENGTH}}$`)
 const TOKEN_RE = new RegExp(`^${ACCESS_TOKEN_PREFIX}\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]+$`)
 
-function encodeB64Url(bytes: Uint8Array): string {
-  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-function decodeB64Url(text: string): Uint8Array | null {
-  if (typeof text !== 'string' || text.length === 0 || !/^[A-Za-z0-9_-]+$/.test(text)) return null
-  if (text.length % 4 === 1) return null
-  const standard = text.replace(/-/g, '+').replace(/_/g, '/')
-  const padded = standard + '='.repeat((4 - (standard.length % 4)) % 4)
-  try {
-    return fromBase64(padded)
-  } catch {
-    return null
-  }
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.length)
-  copy.set(bytes)
-  return copy.buffer
-}
-
-/** 生成 6 位数字接入口令 */
-export function generateAccessPin(): string {
-  return sixDigitCode()
+/** 用户输入的接入口令：只保留数字并截到 6 位（不保留空格、连字符等） */
+export function sanitizeAccessPin(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/\D/g, '').slice(0, ACCESS_PIN_LENGTH)
 }
 
 export function isValidAccessPin(pin: unknown): pin is string {
@@ -108,20 +91,30 @@ export function isValidAccessToken(token: unknown): token is string {
 }
 
 async function deriveKey(pin: string, salt: Uint8Array): Promise<Uint8Array> {
-  const subtle = typeof window !== 'undefined' ? window.crypto?.subtle : undefined
-  if (!subtle) throw new StorageAccessError('crypto-unavailable', 'WebCrypto subtle is unavailable')
   try {
-    const base = await subtle.importKey('raw', toArrayBuffer(utf8Encode(pin)), 'PBKDF2', false, ['deriveBits'])
-    const bits = await subtle.deriveBits(
-      { name: 'PBKDF2', salt: toArrayBuffer(salt), iterations: ACCESS_PIN_ITERATIONS, hash: 'SHA-256' },
-      base,
-      256,
-    )
-    return new Uint8Array(bits)
+    return await pbkdf2Sha256(pin, salt, ACCESS_PIN_ITERATIONS, 256)
   } catch {
     throw new StorageAccessError('crypto-unavailable', 'PBKDF2 is unavailable')
   }
 }
+
+/** 接入链接是否适合放进二维码（过长时二维码模块过密，改走复制链接） */
+export function fitsAccessQr(link: string): boolean {
+  return typeof link === 'string' && link.length > 0 && link.length <= ACCESS_QR_MAX_CHARS && /^[\x21-\x7e]+$/.test(link)
+}
+
+/** 可随接入码迁移的白名单字符串字段（长度上限与设置归一共用 STORAGE_LIMITS） */
+const PROFILE_STRING_FIELDS = [
+  ['name', STORAGE_LIMITS.name],
+  ['prefix', STORAGE_LIMITS.prefix],
+  ['username', STORAGE_LIMITS.username],
+  ['password', STORAGE_LIMITS.password],
+  ['bucket', STORAGE_LIMITS.bucket],
+  ['region', STORAGE_LIMITS.region],
+  ['accessKeyId', STORAGE_LIMITS.key],
+  ['secretAccessKey', STORAGE_LIMITS.secret],
+  ['sessionToken', STORAGE_LIMITS.token],
+] as const
 
 /** 把一份存储配置摘成可迁移的白名单字段（不带动 synced/错误等本机状态） */
 export function profileFromStorageConfig(cfg: StorageConfig): StorageAccessProfile {
@@ -129,16 +122,13 @@ export function profileFromStorageConfig(cfg: StorageConfig): StorageAccessProfi
     kind: cfg.kind === 's3' ? 's3' : 'webdav',
     endpoint: cfg.endpoint,
   }
-  if (cfg.name) profile.name = cfg.name
-  if (cfg.prefix) profile.prefix = cfg.prefix
-  if (cfg.username) profile.username = cfg.username
-  if (cfg.password) profile.password = cfg.password
-  if (cfg.bucket) profile.bucket = cfg.bucket
-  if (cfg.region) profile.region = cfg.region
+  for (const [key] of PROFILE_STRING_FIELDS) {
+    const value = cfg[key]
+    if (typeof value === 'string' && value.length > 0) {
+      ;(profile as unknown as Record<string, unknown>)[key] = value
+    }
+  }
   if (cfg.urlStyle === 'virtual' || cfg.urlStyle === 'path') profile.urlStyle = cfg.urlStyle
-  if (cfg.accessKeyId) profile.accessKeyId = cfg.accessKeyId
-  if (cfg.secretAccessKey) profile.secretAccessKey = cfg.secretAccessKey
-  if (cfg.sessionToken) profile.sessionToken = cfg.sessionToken
   if (cfg.allowInsecureHttp === true) profile.allowInsecureHttp = true
   if (typeof cfg.maxFileMB === 'number' && Number.isFinite(cfg.maxFileMB)) profile.maxFileMB = cfg.maxFileMB
   if (typeof cfg.quotaMB === 'number' && Number.isFinite(cfg.quotaMB)) profile.quotaMB = cfg.quotaMB
@@ -155,15 +145,10 @@ export function accessConfigDraft(payload: StorageAccessPayload): Record<string,
     autoSync: true,
     spaceCode: payload.spaceCode,
   }
-  if (p.prefix !== undefined) raw.prefix = p.prefix
-  if (p.username !== undefined) raw.username = p.username
-  if (p.password !== undefined) raw.password = p.password
-  if (p.bucket !== undefined) raw.bucket = p.bucket
-  if (p.region !== undefined) raw.region = p.region
+  for (const [key] of PROFILE_STRING_FIELDS) {
+    if (p[key] !== undefined) raw[key] = p[key]
+  }
   if (p.urlStyle !== undefined) raw.urlStyle = p.urlStyle
-  if (p.accessKeyId !== undefined) raw.accessKeyId = p.accessKeyId
-  if (p.secretAccessKey !== undefined) raw.secretAccessKey = p.secretAccessKey
-  if (p.sessionToken !== undefined) raw.sessionToken = p.sessionToken
   if (p.allowInsecureHttp === true) raw.allowInsecureHttp = true
   if (p.maxFileMB !== undefined) raw.maxFileMB = p.maxFileMB
   if (p.quotaMB !== undefined) raw.quotaMB = p.quotaMB
@@ -174,23 +159,16 @@ function sanitizeProfile(raw: unknown): StorageAccessProfile | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const item = raw as Record<string, unknown>
   if (item.kind !== 'webdav' && item.kind !== 's3') return null
-  if (typeof item.endpoint !== 'string' || item.endpoint.length === 0 || item.endpoint.length > 2048) return null
+  if (typeof item.endpoint !== 'string' || item.endpoint.length === 0 || item.endpoint.length > STORAGE_LIMITS.endpoint) {
+    return null
+  }
   const out: StorageAccessProfile = { kind: item.kind, endpoint: item.endpoint }
-  const str = (key: keyof StorageAccessProfile, max: number): void => {
+  for (const [key, max] of PROFILE_STRING_FIELDS) {
     const value = item[key]
     if (typeof value === 'string' && value.length > 0 && value.length <= max) {
       ;(out as unknown as Record<string, unknown>)[key] = value
     }
   }
-  str('name', 128)
-  str('prefix', 256)
-  str('username', 256)
-  str('password', 1024)
-  str('bucket', 256)
-  str('region', 64)
-  str('accessKeyId', 512)
-  str('secretAccessKey', 1024)
-  str('sessionToken', 2048)
   if (item.urlStyle === 'path' || item.urlStyle === 'virtual') out.urlStyle = item.urlStyle
   if (item.allowInsecureHttp === true) out.allowInsecureHttp = true
   if (typeof item.maxFileMB === 'number' && Number.isFinite(item.maxFileMB)) out.maxFileMB = item.maxFileMB
@@ -209,7 +187,12 @@ export async function sealAccessToken(payload: StorageAccessPayload, pin: string
     throw new StorageAccessError('access-invalid', 'payload cannot be encoded')
   }
   if (compressed.length > MAX_PAYLOAD_BYTES) throw new StorageAccessError('access-invalid', 'payload too large')
-  const salt = randomBytes(SALT_BYTES)
+  let salt: Uint8Array
+  try {
+    salt = randomBytes(SALT_BYTES)
+  } catch {
+    throw new StorageAccessError('crypto-unavailable', 'WebCrypto random source is unavailable')
+  }
   const key = await deriveKey(pin, salt)
   let sealed: Uint8Array
   try {
@@ -217,7 +200,7 @@ export async function sealAccessToken(payload: StorageAccessPayload, pin: string
   } catch {
     throw new StorageAccessError('crypto-unavailable', 'AES-GCM unavailable')
   }
-  const token = `${ACCESS_TOKEN_PREFIX}.${encodeB64Url(salt)}.${encodeB64Url(sealed)}`
+  const token = `${ACCESS_TOKEN_PREFIX}.${toBase64Url(salt)}.${toBase64Url(sealed)}`
   if (token.length > ACCESS_TOKEN_MAX_CHARS) throw new StorageAccessError('access-invalid', 'token too large')
   return token
 }
@@ -226,8 +209,8 @@ export async function sealAccessToken(payload: StorageAccessPayload, pin: string
 export async function openAccessToken(token: string, pin: string): Promise<StorageAccessPayload> {
   if (!isValidAccessToken(token)) throw new StorageAccessError('access-invalid', 'token shape is invalid')
   const parts = token.split('.')
-  const salt = decodeB64Url(parts[1] ?? '')
-  const sealed = decodeB64Url(parts[2] ?? '')
+  const salt = fromBase64Url(parts[1] ?? '')
+  const sealed = fromBase64Url(parts[2] ?? '')
   if (!salt || salt.length !== SALT_BYTES || !sealed || sealed.length <= 12) {
     throw new StorageAccessError('access-invalid', 'token is malformed')
   }
@@ -343,7 +326,20 @@ function parseSpaceInput(candidate: string): ParsedStorageInput | null {
   }
 }
 
-/** 接入令牌是否等价（用于判断预览结果是否还对应当前输入） */
-export function accessPreviewKey(token: string, pin: string): string {
-  return `${token}|${pin}`
+/**
+ * 同落点同空间已有存储时，把新接入码里的配置与凭据并进去（保留本机同步进度，更新网盘凭据/名称/限制）。
+ * 不修改原对象。
+ */
+export function mergeAccessIntoStorage(existing: StorageConfig, draft: StorageConfig): StorageConfig {
+  const merged: StorageConfig = {
+    ...existing,
+    ...draft,
+    id: existing.id,
+    kind: existing.kind,
+    endpoint: existing.endpoint,
+    prefix: existing.prefix,
+    spaceCode: draft.spaceCode,
+  }
+  if (draft.prefix === undefined) delete merged.prefix
+  return merged
 }

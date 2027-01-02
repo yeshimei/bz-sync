@@ -69,6 +69,24 @@ export async function aesGcmDecrypt(key: Uint8Array, sealed: Uint8Array): Promis
   return new Uint8Array(plain)
 }
 
+/** PBKDF2-SHA256 派生密钥比特（一次性口令加密用）；WebCrypto 不可用时抛 webcrypto-unavailable。 */
+export async function pbkdf2Sha256(
+  secret: string,
+  salt: Uint8Array,
+  iterations: number,
+  bits = 256,
+): Promise<Uint8Array> {
+  const subtle = webCrypto()?.subtle
+  if (!subtle) throw new Error('webcrypto-unavailable')
+  const base = await subtle.importKey('raw', arrayBufferOf(utf8Encode(secret)), 'PBKDF2', false, ['deriveBits'])
+  const derived = await subtle.deriveBits(
+    { name: 'PBKDF2', salt: arrayBufferOf(salt), iterations, hash: 'SHA-256' },
+    base,
+    bits,
+  )
+  return new Uint8Array(derived)
+}
+
 /** 常量时间比较（令牌鉴权用；长度不同直接判否） */
 export function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false

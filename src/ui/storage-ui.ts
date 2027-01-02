@@ -1,46 +1,17 @@
-/** 直连存储 UI 的纯辅助（不依赖 DOM，可单测）：空间码/深链/掩码/指纹、错误码→文案键、地址显示。 */
+/** 直连存储 UI 的纯辅助（不依赖 DOM，可单测）：空间码/深链解析、指纹、错误码→文案键、地址显示。 */
 import type { I18nKey } from '../i18n/strings'
 import type { StorageConfig } from '../core/types'
+import { parseStorageInput } from '../platform/storage-access'
 import { parseSpaceCode } from '../platform/storage-crypto'
 import type { T } from './common'
 
-export const SPACE_LINK_PREFIX = 'obsidian://bz-sync-space'
-
-/** 空间码深链：`obsidian://bz-sync-space?c=<encodeURIComponent(spaceCode)>` */
-export function storageSpaceLink(spaceCode: string): string {
-  return `${SPACE_LINK_PREFIX}?c=${encodeURIComponent(spaceCode)}`
-}
-
 /**
  * 解析用户粘贴的空间码：支持纯空间码（允许首尾空白）、`obsidian://bz-sync-space?c=…` 链接、
- * `c=…`/`code=…` 参数串。非法返回 null；不打印输入内容。
+ * `c=…`/`code=…` 参数串；接入链接（v2）返回 null。非法返回 null；不打印输入内容。
  */
 export function parseSpaceCodeInput(raw: string): string | null {
-  const text = raw.trim()
-  if (!text) return null
-  if (/^obsidian:\/\//i.test(text)) {
-    try {
-      const url = new URL(text)
-      if (url.hostname.toLowerCase() !== 'bz-sync-space') return null
-      const candidate = url.searchParams.get('c') ?? url.searchParams.get('code') ?? ''
-      return parseSpaceCodeInput(candidate)
-    } catch {
-      return null
-    }
-  }
-  if (/^(c|code)=/i.test(text)) {
-    try {
-      return parseSpaceCodeInput(decodeURIComponent(text.slice(text.indexOf('=') + 1)))
-    } catch {
-      return null
-    }
-  }
-  try {
-    parseSpaceCode(text)
-    return text
-  } catch {
-    return null
-  }
+  const parsed = parseStorageInput(raw)
+  return parsed?.kind === 'space' ? parsed.spaceCode : null
 }
 
 /** 6 位指纹 = spaceId 前 6 位 hex 大写（与设计一致；用于人工核对对端） */
@@ -50,14 +21,6 @@ export function spaceFingerprint(spaceCode: string): string {
   } catch {
     return '------'
   }
-}
-
-/** 空间码默认掩码显示（不暴露完整 key）；点击「显示」才展示全文。 */
-export function maskSpaceCode(spaceCode: string): string {
-  const parts = spaceCode.split('.')
-  if (parts.length !== 3) return '••••••'
-  const [head, id, key] = parts
-  return `${head}.${id!.slice(0, 4)}…${id!.slice(-4)}.${key!.slice(0, 2)}…${key!.slice(-2)}`
 }
 
 /** 列表里显示的地址：host + path（去掉末尾斜杠）；解析失败原样返回 */

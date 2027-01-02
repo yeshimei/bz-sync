@@ -6,7 +6,6 @@ import type { T } from '../src/ui/common'
 import * as storageUi from '../src/ui/storage-ui'
 import {
   isInsecureHttpEndpoint,
-  maskSpaceCode,
   parseSpaceCodeInput,
   spaceFingerprint,
   storageErrorKey,
@@ -14,21 +13,20 @@ import {
   storageEndpointLabel,
   storageHostLabel,
   storageKindLabel,
-  storageSpaceLink,
 } from '../src/ui/storage-ui'
 
 const t: T = (key) => key
 
-describe('直连存储 UI 纯辅助：空间码/深链/掩码/指纹', () => {
-  it('空间码深链往返；纯空间码、链接、c=/code= 参数串都能解析；非法输入 → null', () => {
+describe('直连存储 UI 纯辅助：空间码/深链/指纹', () => {
+  it('旧空间码、?c= 链接、c=/code= 参数串都能解析；接入链接不走旧解析；非法输入 → null', () => {
     const { spaceCode } = createSpace()
-    const link = storageSpaceLink(spaceCode)
-    expect(link).toBe(`obsidian://bz-sync-space?c=${encodeURIComponent(spaceCode)}`)
+    const link = `obsidian://bz-sync-space?c=${encodeURIComponent(spaceCode)}`
     expect(parseSpaceCodeInput(spaceCode)).toBe(spaceCode)
     expect(parseSpaceCodeInput(`  ${spaceCode}\n`)).toBe(spaceCode)
     expect(parseSpaceCodeInput(link)).toBe(spaceCode)
     expect(parseSpaceCodeInput(`c=${encodeURIComponent(spaceCode)}`)).toBe(spaceCode)
     expect(parseSpaceCodeInput(`code=${encodeURIComponent(spaceCode)}`)).toBe(spaceCode)
+    expect(parseSpaceCodeInput('obsidian://bz-sync-space?v=2&a=BZA1.' + 'A'.repeat(22) + '.BBB')).toBeNull()
     for (const bad of [
       '',
       '   ',
@@ -43,16 +41,10 @@ describe('直连存储 UI 纯辅助：空间码/深链/掩码/指纹', () => {
     }
   })
 
-  it('指纹 = spaceId 前 6 位大写；掩码不暴露完整空间码/密钥', () => {
+  it('指纹 = spaceId 前 6 位大写；非法空间码回占位', () => {
     const { spaceCode, spaceId } = createSpace()
     expect(spaceFingerprint(spaceCode)).toBe(spaceId.slice(0, 6).toUpperCase())
     expect(spaceFingerprint(spaceCode)).toMatch(/^[A-Z0-9_-]{6}$/)
-    const masked = maskSpaceCode(spaceCode)
-    expect(masked).not.toBe(spaceCode)
-    expect(masked).not.toContain(spaceCode)
-    expect(masked.startsWith('BZS1.')).toBe(true)
-    expect(masked).toContain('…')
-    expect(maskSpaceCode('nope')).toBe('••••••')
     expect(spaceFingerprint('nope')).toBe('------')
   })
 })

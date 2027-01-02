@@ -2,21 +2,23 @@
  * bz sync · 直连存储弹窗（接入新壳 BzsModal 体系）
  *
  * StorageEditModal：WebDAV / S3 配置编辑、密钥遮罩切换、测试连接（成功/失败态）、保存。
- * StorageSpaceModal：空间码掩码与二维码、创建空间、加入预览（竖向卡片）与确认加入、回退处理。
+ * StorageSpaceModal：接入二维码 + 6 位口令、设备与回退状态、用接入链接/旧空间码加入其他设备的空间。
+ * StorageJoinAccessModal：收到 obsidian://bz-sync-space?v=2&a=… 深链时的确认弹窗。
  *
  * 配置与密钥只经 host.saveStorage 写入插件 data.json（configDir 内，不参与库内同步）；
  * 本地空间状态由 StorageStateStore 写入插件 storages.json，同样不在同步范围。
  * ============================================================ */
 import type { StorageConfig } from '../../core/types'
 import { normalizeStorages } from '../../core/settings'
+import { sixDigitCode } from '../../core/crypto'
 import { qrElement } from '../../platform/qr-code'
 import {
   accessLinkForConfig,
-  accessPreviewKey,
-  generateAccessPin,
-  isValidAccessPin,
+  fitsAccessQr,
   parseStorageInput,
+  StorageAccessError,
 } from '../../platform/storage-access'
+import { AccessJoinFlow } from '../access-join'
 import type { StorageAccessPreview, StorageJoinPreview, SyncHost } from '../host'
 import {
   button,
@@ -228,10 +230,12 @@ export class StorageEditModal extends BzsModal {
     }
     this.host.notify(t('storage.saved'))
     this.close()
-    this.onDone()
-    // 首次保存（或之前还没有空间密钥）→ 自动生成接入码并直接亮出二维码，省掉「创建空间」这一步
+    // 首次保存（或之前还没有空间密钥）→ 自动生成接入码并直接亮出二维码，省掉「创建空间」这一步。
+    // 新弹窗关闭时统一回调一次 onDone；没有后续弹窗则这里直接回调。
     if (!hadSpace && saved.spaceCode) {
       new StorageSpaceModal(this.host, saved.id, this.onDone).open()
+    } else {
+      this.onDone()
     }
   }
 
@@ -426,7 +430,7 @@ function accessPreviewCard(host: SyncHost, preview: StorageAccessPreview): HTMLE
       h('div', {
         cls: 'bz-sync-row-meta',
         text: t('storage.space.accessPreviewSummary', {
-          fp: spaceFingerprint(preview.spaceCode ?? ''),
+          fp: preview.fingerprint ?? '------',
           devices: String(preview.devices ?? 0),
           files: String(preview.files ?? 0),
         }),
@@ -441,20 +445,20 @@ export class StorageSpaceModal extends BzsModal {
   private readonly host: SyncHost
   private readonly storageId: string
   private readonly onDone: () => void
+  private readonly flow: AccessJoinFlow
   private joinInput: string
-  private joinPin = ''
   private preview: StorageJoinPreview | null = null
   private previewRaw = ''
-  private accessPreview: StorageAccessPreview | null = null
-  private accessPreviewMatch = ''
   private pin = ''
   private accessLink = ''
   private activeSpaceCode = ''
   private linkBuilding = false
-  private linkError = false
+  private linkError: '' | 'no-space' | 'crypto' | 'too-large' | 'failed' = ''
+  private qrAvailable = true
   private linkSeq = 0
   private busy = false
   private error = ''
+  private doneNotified = false
 
   constructor(host: SyncHost, storageId: string, onDone: () => void, prefill = '') {
     super(host.app, { heading: host.t('storage.space.title'), size: 'md', fullMobile: true, className: 'bz-sync-v2-modal bz-sync-v2-form-modal bz-sync-space-modal' })
@@ -462,12 +466,39 @@ export class StorageSpaceModal extends BzsModal {
     this.storageId = storageId
     this.onDone = onDone
     this.joinInput = prefill
+    this.flow = new AccessJoinFlow(
+      {
+        previewStorageAccess: (token, pin) =>
+          host.previewStorageAccess
+            ? host.previewStorageAccess(token, pin)
+            : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+        joinStorageAccess: (token, pin) =>
+          host.joinStorageAccess
+            ? host.joinStorageAccess(token, pin)
+            : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+        errorText: (code) => storageErrorText(host.t, code),
+        needPinText: host.t('storage.space.needPin'),
+        onChange: () => this.rerender(),
+      },
+    )
   }
 
   override onOpen(): void {
     super.onOpen()
     this.setHeading(this.host.t('storage.space.title'))
     void this.prepareLink()
+  }
+
+  override onClose(): void {
+    super.onClose()
+    this.notifyDone()
+  }
+
+  /** 关闭时统一只通知一次外层刷新（加入成功也走这里，避免重复回调） */
+  private notifyDone(): void {
+    if (this.doneNotified) return
+    this.doneNotified = true
+    this.onDone()
   }
 
   private rerender(): void {
@@ -481,46 +512,66 @@ export class StorageSpaceModal extends BzsModal {
     return (this.host.settings.storages ?? []).find((item) => item.id === this.storageId)
   }
 
-  /** 生成接入链接：优先用已有空间码；旧数据没有空间码时自动补生成（不再有手动「创建空间」） */
+  /** 生成接入链接：优先用已有空间码；旧数据没有空间码时纯本地补生成（不再有手动「创建空间」） */
   private async prepareLink(): Promise<void> {
     const cfg = this.current()
     if (!cfg) return
     const seq = ++this.linkSeq
     this.linkBuilding = true
-    this.linkError = false
+    this.linkError = ''
+    this.qrAvailable = true
     if (this.bodyEl) this.rerender()
     let spaceCode = cfg.spaceCode ?? ''
-    if (!spaceCode && this.host.createStorageSpace) {
-      const info = await this.host.createStorageSpace(cfg.id)
-      spaceCode = info?.spaceCode ?? ''
+    if (!spaceCode && this.host.ensureStorageSpace) {
+      try {
+        spaceCode = (await this.host.ensureStorageSpace(cfg.id)) ?? ''
+      } catch {
+        spaceCode = ''
+      }
     }
     if (seq !== this.linkSeq) return
     if (!spaceCode) {
       this.linkBuilding = false
-      this.linkError = true
+      this.linkError = 'no-space'
       this.rerender()
       return
     }
-    const pin = generateAccessPin()
+    const pin = sixDigitCode()
     try {
-      const link = await accessLinkForConfig({ ...cfg, spaceCode }, pin)
+      const latest = this.current() ?? cfg
+      const link = await accessLinkForConfig({ ...latest, spaceCode }, pin)
       if (seq !== this.linkSeq) return
       this.activeSpaceCode = spaceCode
       this.pin = pin
       this.accessLink = link
-    } catch {
+      this.qrAvailable = fitsAccessQr(link)
+    } catch (error) {
       if (seq !== this.linkSeq) return
       this.accessLink = ''
-      this.linkError = true
+      this.pin = ''
+      this.activeSpaceCode = ''
+      const code = error instanceof StorageAccessError ? error.code : ''
+      this.linkError = code === 'crypto-unavailable' ? 'crypto' : code === 'access-invalid' ? 'too-large' : 'failed'
     }
     this.linkBuilding = false
     this.rerender()
   }
 
+  private linkErrorText(): string {
+    const key =
+      this.linkError === 'no-space'
+        ? 'storage.space.linkNoSpace'
+        : this.linkError === 'crypto'
+          ? 'storage.space.linkCrypto'
+          : this.linkError === 'too-large'
+            ? 'storage.space.linkTooLarge'
+            : 'storage.space.linkFailed'
+    return this.host.t(key)
+  }
+
   private accessPreviewReady(): boolean {
     const parsed = parseStorageInput(this.joinInput)
-    if (parsed?.kind !== 'access' || !this.accessPreview?.ok) return false
-    return this.accessPreviewMatch === accessPreviewKey(parsed.token, this.joinPin)
+    return parsed?.kind === 'access' && this.flow.isPreviewReady(parsed.token) && Boolean(this.flow.preview)
   }
 
   private legacyPreviewReady(): boolean {
@@ -529,7 +580,7 @@ export class StorageSpaceModal extends BzsModal {
   }
 
   private async runPreview(): Promise<void> {
-    if (this.busy) return
+    if (this.busy || this.flow.busy) return
     const t = this.host.t
     this.error = ''
     const parsed = parseStorageInput(this.joinInput)
@@ -539,24 +590,7 @@ export class StorageSpaceModal extends BzsModal {
       return
     }
     if (parsed.kind === 'access') {
-      if (!isValidAccessPin(this.joinPin)) {
-        this.error = t('storage.space.needPin')
-        this.rerender()
-        return
-      }
-      this.busy = true
-      this.rerender()
-      const result = (await this.host.previewStorageAccess?.(parsed.token, this.joinPin)) ?? { ok: false, code: 'raw-http-unavailable' }
-      this.busy = false
-      if (result.ok) {
-        this.accessPreview = result
-        this.accessPreviewMatch = accessPreviewKey(parsed.token, this.joinPin)
-        this.preview = null
-      } else {
-        this.accessPreview = null
-        this.error = storageErrorText(t, result.code)
-      }
-      this.rerender()
+      await this.flow.runPreview(parsed.token)
       return
     }
     this.busy = true
@@ -566,7 +600,6 @@ export class StorageSpaceModal extends BzsModal {
     if (result.ok) {
       this.preview = { ...result, spaceCode: result.spaceCode ?? parsed.spaceCode }
       this.previewRaw = this.joinInput.trim()
-      this.accessPreview = null
     } else {
       this.error = storageErrorText(t, result.code)
     }
@@ -574,7 +607,7 @@ export class StorageSpaceModal extends BzsModal {
   }
 
   private async confirmJoin(): Promise<void> {
-    if (this.busy) return
+    if (this.busy || this.flow.busy) return
     const t = this.host.t
     const parsed = parseStorageInput(this.joinInput)
     if (!parsed) {
@@ -582,34 +615,28 @@ export class StorageSpaceModal extends BzsModal {
       this.rerender()
       return
     }
-    if (parsed.kind === 'access' && !isValidAccessPin(this.joinPin)) {
-      this.error = t('storage.space.needPin')
-      this.rerender()
+    if (parsed.kind === 'access') {
+      // 口令改过但界面还是旧预览时，先按新口令重新预览，不直接加入
+      if (!this.accessPreviewReady()) {
+        await this.runPreview()
+        return
+      }
+      const ok = await this.flow.runJoin(parsed.token)
+      if (!ok) return
+      this.host.notify(t('storage.space.accessJoined'))
+      this.preview = null
+      this.notifyDone()
+      this.close()
       return
     }
     this.busy = true
     this.error = ''
     this.rerender()
-    if (parsed.kind === 'access') {
-      const res = (await this.host.joinStorageAccess?.(parsed.token, this.joinPin)) ?? { ok: false, code: 'raw-http-unavailable' }
-      this.busy = false
-      if (res.ok) {
-        this.host.notify(t('storage.space.accessJoined'))
-        this.preview = null
-        this.accessPreview = null
-        this.onDone()
-        this.close()
-        return
-      }
-      this.error = storageErrorText(t, res.code)
-      this.rerender()
-      return
-    }
     const ok = (await this.host.joinStorageSpace?.(this.storageId, parsed.spaceCode)) ?? false
     this.busy = false
     if (ok) {
       this.preview = null
-      this.onDone()
+      this.notifyDone()
       this.close()
     } else {
       this.error = t('storage.space.badCode')
@@ -628,6 +655,8 @@ export class StorageSpaceModal extends BzsModal {
       return
     }
     const status = this.host.engine.status().storages?.find((item) => item.storage.id === cfg.id)
+    const busy = this.busy || this.flow.busy
+    const error = this.flow.error || this.error
     const nodes: HTMLElement[] = [h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.desc') })]
 
     // 1. 接入二维码（含网盘配置 + 空间码，口令加密）
@@ -636,9 +665,21 @@ export class StorageSpaceModal extends BzsModal {
       h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.accessDesc') }),
     ]
     if (this.accessLink) {
-      const qrBox = h('div', { cls: 'bz-sync-storage-qr' })
-      qrBox.append(qrElement(this.accessLink, 224))
-      accessChildren.push(qrBox)
+      let qrNode: ReturnType<typeof qrElement> | null = null
+      if (this.qrAvailable) {
+        try {
+          qrNode = qrElement(this.accessLink, 256)
+        } catch {
+          this.qrAvailable = false
+        }
+      }
+      if (qrNode) {
+        const qrBox = h('div', { cls: 'bz-sync-storage-qr' })
+        qrBox.append(qrNode)
+        accessChildren.push(qrBox)
+      } else {
+        accessChildren.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.qrTooLong') }))
+      }
       accessChildren.push(h('div', { cls: 'bz-sync-storage-code', text: `${t('storage.space.pinLabel')} ${this.pin}` }))
       accessChildren.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.pinHint') }))
       accessChildren.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.qrHint') }))
@@ -676,7 +717,7 @@ export class StorageSpaceModal extends BzsModal {
       )
       accessChildren.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.securityNote') }))
     } else if (this.linkError) {
-      accessChildren.push(h('div', { cls: 'bz-sync-error-text', text: t('storage.space.linkFailed') }))
+      accessChildren.push(h('div', { cls: 'bz-sync-error-text', text: this.linkErrorText() }))
     } else {
       accessChildren.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.linkBuilding') }))
     }
@@ -741,37 +782,36 @@ export class StorageSpaceModal extends BzsModal {
         onChange: (v) => {
           this.joinInput = v
           this.preview = null
-          this.accessPreview = null
+          this.flow.clearPreview()
           this.error = ''
         },
       }).root,
       field({
         label: t('storage.space.pinFieldLabel'),
-        value: this.joinPin,
+        value: this.flow.pin,
         mono: true,
         placeholder: t('storage.space.pinPlaceholder'),
         attr: { inputmode: 'numeric', maxlength: '6', autocomplete: 'off' },
         onChange: (v) => {
-          this.joinPin = v.replace(/\D/g, '').slice(0, 6)
-          this.accessPreview = null
+          this.flow.setPin(v)
           this.error = ''
         },
       }).root,
     ]
-    if (this.accessPreviewReady() && this.accessPreview) {
-      joinBody.push(accessPreviewCard(this.host, this.accessPreview))
+    if (this.accessPreviewReady() && this.flow.preview) {
+      joinBody.push(accessPreviewCard(this.host, this.flow.preview))
       joinBody.push(
         h('div', { cls: 'bz-sync-settings-actions' }, [
           button('primary', {
-            label: this.busy ? t('storage.space.joining') : t('storage.space.confirmJoin'),
-            disabled: this.busy,
+            label: busy ? t('storage.space.joining') : t('storage.space.confirmJoin'),
+            disabled: busy,
             onClick: () => void this.confirmJoin(),
           }),
           button('ghost', {
             label: t('storage.space.changeCode'),
-            disabled: this.busy,
+            disabled: busy,
             onClick: () => {
-              this.accessPreview = null
+              this.flow.clearPreview()
               this.rerender()
             },
           }),
@@ -786,13 +826,13 @@ export class StorageSpaceModal extends BzsModal {
         h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.previewHint') }),
         h('div', { cls: 'bz-sync-settings-actions' }, [
           button('primary', {
-            label: this.busy ? t('storage.space.joining') : t('storage.space.confirmJoin'),
-            disabled: this.busy,
+            label: busy ? t('storage.space.joining') : t('storage.space.confirmJoin'),
+            disabled: busy,
             onClick: () => void this.confirmJoin(),
           }),
           button('ghost', {
             label: t('storage.space.changeCode'),
-            disabled: this.busy,
+            disabled: busy,
             onClick: () => {
               this.preview = null
               this.rerender()
@@ -803,15 +843,15 @@ export class StorageSpaceModal extends BzsModal {
     } else {
       joinBody.push(
         button('ink', {
-          label: this.busy ? t('storage.space.previewing') : t('storage.space.preview'),
-          disabled: this.busy,
+          label: busy ? t('storage.space.previewing') : t('storage.space.preview'),
+          disabled: busy,
           onClick: () => void this.runPreview(),
         }),
       )
     }
     nodes.push(card({ children: joinBody }))
 
-    if (this.error) nodes.push(h('div', { cls: 'bz-sync-error-text', text: this.error }))
+    if (error) nodes.push(h('div', { cls: 'bz-sync-error-text', text: error }))
     this.bodyEl.append(stack(nodes, 'bz-sync-storage-form'))
   }
 }
@@ -821,11 +861,7 @@ export class StorageJoinAccessModal extends BzsModal {
   private readonly host: SyncHost
   private readonly token: string
   private readonly onDone?: () => void
-  private pin: string
-  private preview: StorageAccessPreview | null = null
-  private previewMatch = ''
-  private busy = false
-  private error = ''
+  private readonly flow: AccessJoinFlow
 
   constructor(host: SyncHost, token: string, prefillPin = '', onDone?: () => void) {
     super(host.app, {
@@ -836,8 +872,23 @@ export class StorageJoinAccessModal extends BzsModal {
     })
     this.host = host
     this.token = token
-    this.pin = prefillPin
     this.onDone = onDone
+    this.flow = new AccessJoinFlow(
+      {
+        previewStorageAccess: (token, pin) =>
+          host.previewStorageAccess
+            ? host.previewStorageAccess(token, pin)
+            : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+        joinStorageAccess: (token, pin) =>
+          host.joinStorageAccess
+            ? host.joinStorageAccess(token, pin)
+            : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+        errorText: (code) => storageErrorText(host.t, code),
+        needPinText: host.t('storage.space.needPin'),
+        onChange: () => this.rerender(),
+      },
+      prefillPin,
+    )
   }
 
   private rerender(): void {
@@ -848,91 +899,59 @@ export class StorageJoinAccessModal extends BzsModal {
   }
 
   private previewReady(): boolean {
-    return Boolean(this.preview?.ok && this.previewMatch === accessPreviewKey(this.token, this.pin))
+    return this.flow.isPreviewReady(this.token)
   }
 
-  private async runPreview(): Promise<void> {
-    if (this.busy) return
-    const t = this.host.t
-    this.error = ''
-    if (!isValidAccessPin(this.pin)) {
-      this.error = t('storage.space.needPin')
-      this.rerender()
-      return
-    }
-    this.busy = true
-    this.rerender()
-    const result = (await this.host.previewStorageAccess?.(this.token, this.pin)) ?? { ok: false, code: 'raw-http-unavailable' }
-    this.busy = false
-    if (result.ok) {
-      this.preview = result
-      this.previewMatch = accessPreviewKey(this.token, this.pin)
-    } else {
-      this.preview = null
-      this.error = storageErrorText(t, result.code)
-    }
-    this.rerender()
-  }
-
-  private async confirmJoin(): Promise<void> {
-    if (this.busy) return
-    const t = this.host.t
-    if (!isValidAccessPin(this.pin)) {
-      this.error = t('storage.space.needPin')
-      this.rerender()
-      return
-    }
-    this.busy = true
-    this.error = ''
-    this.rerender()
-    const res = (await this.host.joinStorageAccess?.(this.token, this.pin)) ?? { ok: false, code: 'raw-http-unavailable' }
-    this.busy = false
-    if (res.ok) {
-      this.host.notify(t('storage.space.accessJoined'))
-      this.onDone?.()
-      this.close()
-      return
-    }
-    this.error = storageErrorText(t, res.code)
-    this.rerender()
-  }
-
-  protected override fillBody(): void {
+  private renderFooter(): void {
     const t = this.host.t
     const ready = this.previewReady()
+    const busy = this.flow.busy
     this.setFooter([
       button('ghost', { label: t('storage.close'), onClick: () => this.close() }),
       button(ready ? 'primary' : 'ink', {
-        label: this.busy
+        label: busy
           ? ready
             ? t('storage.space.joining')
             : t('storage.space.previewing')
           : ready
             ? t('storage.space.confirmJoin')
             : t('storage.access.previewBtn'),
-        disabled: this.busy,
-        onClick: () => void (ready ? this.confirmJoin() : this.runPreview()),
+        disabled: busy,
+        onClick: () => void (ready ? this.confirmJoin() : this.flow.runPreview(this.token)),
       }),
     ])
+  }
+
+  private async confirmJoin(): Promise<void> {
+    const ok = await this.flow.runJoin(this.token)
+    if (!ok) return
+    this.host.notify(this.host.t('storage.space.accessJoined'))
+    this.onDone?.()
+    this.close()
+  }
+
+  protected override fillBody(): void {
+    const t = this.host.t
+    const ready = this.previewReady()
+    this.renderFooter()
     const nodes: HTMLElement[] = [
       h('div', { cls: 'bz-sync-row-meta', text: t('storage.access.desc') }),
       field({
         label: t('storage.space.pinLabel'),
-        value: this.pin,
+        value: this.flow.pin,
         mono: true,
         placeholder: t('storage.space.pinPlaceholder'),
         attr: { inputmode: 'numeric', maxlength: '6', autocomplete: 'off' },
         onChange: (v) => {
-          this.pin = v.replace(/\D/g, '').slice(0, 6)
-          this.preview = null
-          this.error = ''
+          this.flow.setPin(v)
+          this.renderFooter()
         },
-        onEnter: () => void (this.previewReady() ? this.confirmJoin() : this.runPreview()),
+        onEnter: () => void (this.previewReady() ? this.confirmJoin() : this.flow.runPreview(this.token)),
       }).root,
       h('div', { cls: 'bz-sync-row-meta', text: t('storage.space.pinHint') }),
     ]
-    if (ready && this.preview) nodes.push(accessPreviewCard(this.host, this.preview))
-    if (this.error) nodes.push(h('div', { cls: 'bz-sync-error-text', text: this.error }))
+    if (ready && this.flow.preview) nodes.push(accessPreviewCard(this.host, this.flow.preview))
+    if (this.flow.error) nodes.push(h('div', { cls: 'bz-sync-error-text', text: this.flow.error }))
     nodes.push(h('div', { cls: 'bz-sync-row-meta', text: t('storage.localOnlyHint') }))
     this.bodyEl.append(stack(nodes, 'bz-sync-storage-form'))
   }

@@ -35,11 +35,6 @@ export interface StorageTestResult {
   code?: string
 }
 
-export interface StorageSpaceInfo {
-  spaceCode: string
-  fingerprint: string
-}
-
 export interface StorageJoinPreview {
   ok: boolean
   spaceCode?: string
@@ -60,8 +55,8 @@ export interface StorageAccessPreview {
   name?: string
   endpoint?: string
   bucket?: string
-  /** 空间指纹/空间码（用于显示指纹与核对；不含密钥以外的信息） */
-  spaceCode?: string
+  /** 空间指纹（spaceId 前 6 位；仅用于核对，不回传空间密钥） */
+  fingerprint?: string
   devices?: number
   files?: number
   code?: string
@@ -226,7 +221,8 @@ export interface SyncHost {
   testStorage?(id: string): Promise<StorageTestResult>
   testStorageConfig?(config: StorageConfig): Promise<StorageTestResult>
   syncStorage?(id: string): Promise<void>
-  createStorageSpace?(id: string): Promise<StorageSpaceInfo | null>
+  /** 旧数据缺空间密钥时纯本地补生成（不轮换、不清同步状态）；返回空间码，失败 null */
+  ensureStorageSpace?(id: string): Promise<string | null>
   previewStorageJoin?(id: string, rawCode: string): Promise<StorageJoinPreview>
   joinStorageSpace?(id: string, rawCode: string): Promise<boolean>
   /** 接入码只读预览：解密 token（口令 pin）并读取远端设备/文件数，不写设置、不保存凭据 */

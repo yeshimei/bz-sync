@@ -21,12 +21,8 @@ import type { DiscoveredPeer } from '../../platform/discovery'
 import type { PageCtx } from '../contract'
 import { diagnosisText, formatDateTime, platformLabel } from '../common'
 import { parseSpaceCodeInput, spaceFingerprint, storageErrorText, storageHostLabel } from '../storage-ui'
-import {
-  accessPreviewKey,
-  isValidAccessPin,
-  parseStorageInput,
-} from '../../platform/storage-access'
-import type { StorageAccessPreview } from '../host'
+import { parseStorageInput } from '../../platform/storage-access'
+import { AccessJoinFlow } from '../access-join'
 import { LanPairModal } from '../lan-pair'
 import { vBtn } from '../v2-widgets'
 import {
@@ -82,9 +78,7 @@ export class AddDeviceModal extends BzsModal {
   private storageInput = ''
   private storagePreview: { ok: boolean; spaceCode?: string; devices?: number; files?: number; code?: string } | null = null
   private storagePreviewRaw = ''
-  private accessPin = ''
-  private accessPreview: StorageAccessPreview | null = null
-  private accessPreviewMatch = ''
+  private readonly accessFlow: AccessJoinFlow
   private busy = false
   private status: { kind: StatusKind; text: string } | null = null
   private done: DoneInfo | null = null
@@ -101,6 +95,19 @@ export class AddDeviceModal extends BzsModal {
     })
     this.ctx = ctx
     this.opts = options
+    this.accessFlow = new AccessJoinFlow({
+      previewStorageAccess: (token, pin) =>
+        ctx.host.previewStorageAccess
+          ? ctx.host.previewStorageAccess(token, pin)
+          : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+      joinStorageAccess: (token, pin) =>
+        ctx.host.joinStorageAccess
+          ? ctx.host.joinStorageAccess(token, pin)
+          : Promise.resolve({ ok: false, code: 'raw-http-unavailable' }),
+      errorText: (code) => storageErrorText(ctx.t, code),
+      needPinText: ctx.t('storage.space.needPin'),
+      onChange: () => this.render(),
+    })
   }
 
   override onOpen(): void {
@@ -222,7 +229,7 @@ export class AddDeviceModal extends BzsModal {
   }
 
   private finishStorage(
-    previewCode: string,
+    fingerprint: string,
     devices: number | undefined,
     files: number | undefined,
     override?: { storageId: string; storageName: string },
@@ -234,7 +241,7 @@ export class AddDeviceModal extends BzsModal {
       kind: 'storage',
       storageId,
       storageName,
-      fingerprint: spaceFingerprint(previewCode),
+      fingerprint,
       devices,
       files,
       autoSync: cfg ? cfg.autoSync !== false : true,
@@ -368,24 +375,38 @@ export class AddDeviceModal extends BzsModal {
     else if (this.method === 'code') this.renderCode()
     else if (this.method === 'hub') this.renderHub()
     else this.renderStorage()
-    if (this.status) this.appendStatus()
+    const status = this.displayStatus()
+    if (status) this.appendStatus(status)
   }
 
-  private appendStatus(): void {
-    if (!this.status) return
+  /** 接入链接路径的状态由 AccessJoinFlow 提供（进行中/错误），其余方式沿用 this.status */
+  private displayStatus(): { kind: StatusKind; text: string } | null {
+    if (this.step === 2 && this.method === 'storage') {
+      const parsed = parseStorageInput(this.storageInput)
+      if (parsed?.kind === 'access') {
+        if (this.accessFlow.phase === 'preview') return { kind: 'muted', text: this.ctx.t('storage.space.previewing') }
+        if (this.accessFlow.phase === 'join') return { kind: 'muted', text: this.ctx.t('storage.space.joining') }
+        if (this.accessFlow.error) return { kind: 'error', text: this.accessFlow.error }
+        return null
+      }
+    }
+    return this.status
+  }
+
+  private appendStatus(status: { kind: StatusKind; text: string }): void {
     const { t } = this.ctx
     this.bodyEl.append(
       h('div', {
         cls: [
           'bz-sync-status-line',
-          this.status.kind === 'error' ? 'bz-sync-status-error' : this.status.kind === 'ok'
+          status.kind === 'error' ? 'bz-sync-status-error' : status.kind === 'ok'
             ? 'bz-sync-status-ok'
             : 'bz-sync-status-muted',
         ],
-        text: this.status.text,
+        text: status.text,
       }),
     )
-    if (this.status.kind === 'error' && this.ctx.host.isMobile) {
+    if (status.kind === 'error' && this.ctx.host.isMobile) {
       this.bodyEl.append(h('div', { cls: 'bz-sync-row-meta bz-sync-note-line', text: t('lanPair.localNetworkHint') }))
     }
   }
@@ -598,6 +619,7 @@ export class AddDeviceModal extends BzsModal {
       events: {
         input: (event) => {
           this.storageInput = (event.target as HTMLTextAreaElement).value
+          this.accessFlow.clearPreview()
           this.renderFooter()
         },
       },
@@ -617,23 +639,22 @@ export class AddDeviceModal extends BzsModal {
       },
       events: {
         input: (event) => {
-          const raw = (event.target as HTMLInputElement).value
-          this.accessPin = raw.replace(/\D/g, '').slice(0, 6)
+          this.accessFlow.setPin((event.target as HTMLInputElement).value)
           this.renderFooter()
         },
       },
     })
-    pinInput.value = this.accessPin
+    pinInput.value = this.accessFlow.pin
     this.bodyEl.append(this.textField(t('addWizard.storagePinLabel'), pinInput))
     this.bodyEl.append(h('p', { cls: 'bz-sync-add-hint', text: t('addWizard.storagePinDesc') }))
 
     if (parsed?.kind === 'access') {
-      if (this.accessPreviewReady() && this.accessPreview) {
-        const p = this.accessPreview
+      if (this.accessPreviewReady() && this.accessFlow.preview) {
+        const p = this.accessFlow.preview
         const rows = [
           this.kvRow(t('addWizard.storageType'), p.kind === 's3' ? 'S3' : 'WebDAV'),
           this.kvRow(t('addWizard.storageEndpoint'), storageHostLabel(p.endpoint ?? ''), 'bz-sync-mono'),
-          this.kvRow(t('addWizard.storageFingerprint'), spaceFingerprint(p.spaceCode ?? ''), 'bz-sync-mono'),
+          this.kvRow(t('addWizard.storageFingerprint'), p.fingerprint ?? '------', 'bz-sync-mono'),
           this.kvRow(t('addWizard.storageDevices'), t('addWizard.storageCountDevices', { n: p.devices ?? 0 })),
           this.kvRow(t('addWizard.storageFiles'), t('addWizard.storageCountFiles', { n: p.files ?? 0 })),
         ]
@@ -798,8 +819,7 @@ export class AddDeviceModal extends BzsModal {
 
   private accessPreviewReady(): boolean {
     const parsed = parseStorageInput(this.storageInput)
-    if (parsed?.kind !== 'access' || !this.accessPreview?.ok) return false
-    return this.accessPreviewMatch === accessPreviewKey(parsed.token, this.accessPin)
+    return parsed?.kind === 'access' && this.accessFlow.isPreviewReady(parsed.token)
   }
 
   private renderFooter(): void {
@@ -867,8 +887,9 @@ export class AddDeviceModal extends BzsModal {
     const parsedInput = parseStorageInput(this.storageInput)
     if (parsedInput?.kind === 'access') {
       const ready = this.accessPreviewReady()
-      const label = this.busy
-        ? t(ready ? 'storage.space.joining' : 'storage.space.previewing')
+      const busy = this.accessFlow.busy
+      const label = busy
+        ? t(this.accessFlow.phase === 'join' ? 'storage.space.joining' : 'storage.space.previewing')
         : ready
           ? t('addWizard.storageJoin')
           : t('addWizard.storagePreview')
@@ -876,7 +897,7 @@ export class AddDeviceModal extends BzsModal {
         vBtn(label, {
           kind: 'pri',
           grow: true,
-          disabled: this.busy,
+          disabled: busy,
           onClick: () => void this.storagePrimary(),
         }),
       ])
@@ -954,12 +975,7 @@ export class AddDeviceModal extends BzsModal {
   private async storagePrimary(): Promise<void> {
     const parsed = parseStorageInput(this.storageInput)
     if (parsed?.kind === 'access') {
-      if (!isValidAccessPin(this.accessPin)) {
-        this.status = { kind: 'error', text: this.ctx.t('storage.space.needPin') }
-        this.render()
-        return
-      }
-      if (this.accessPreviewReady()) await this.joinStorageAccess()
+      if (this.accessFlow.isPreviewReady(parsed.token)) await this.joinStorageAccess()
       else await this.previewStorageAccess()
       return
     }
@@ -969,61 +985,24 @@ export class AddDeviceModal extends BzsModal {
 
   /** 接入链接预览：解密（口令）后读取将连接的网盘与远端设备/文件数，不保存任何配置 */
   private async previewStorageAccess(): Promise<void> {
-    const { host, t } = this.ctx
     const parsed = parseStorageInput(this.storageInput)
-    if (this.busy || parsed?.kind !== 'access') return
-    if (!isValidAccessPin(this.accessPin)) {
-      this.status = { kind: 'error', text: t('storage.space.needPin') }
-      this.render()
-      return
-    }
-    this.busy = true
-    this.status = { kind: 'muted', text: t('storage.space.previewing') }
-    this.accessPreview = null
-    this.accessPreviewMatch = ''
-    this.render()
-    let result: StorageAccessPreview
-    try {
-      result = (await host.previewStorageAccess?.(parsed.token, this.accessPin)) ?? { ok: false, code: 'raw-http-unavailable' }
-    } finally {
-      this.busy = false
-    }
-    if (result.ok) {
-      this.accessPreview = result
-      this.accessPreviewMatch = accessPreviewKey(parsed.token, this.accessPin)
-      this.status = null
-    } else {
-      this.status = { kind: 'error', text: storageErrorText(t, result.code) }
-    }
-    this.render()
+    if (this.accessFlow.busy || parsed?.kind !== 'access') return
+    await this.accessFlow.runPreview(parsed.token)
   }
 
   /** 接入链接加入：保存网盘配置 + 空间码并开始同步 */
   private async joinStorageAccess(): Promise<void> {
-    const { host, t } = this.ctx
     const parsed = parseStorageInput(this.storageInput)
-    if (this.busy || parsed?.kind !== 'access' || !this.accessPreview?.ok) return
-    this.busy = true
-    this.status = { kind: 'muted', text: t('storage.space.joining') }
-    this.render()
-    let res: { ok: boolean; storageId?: string; code?: string } = { ok: false }
-    try {
-      res = (await host.joinStorageAccess?.(parsed.token, this.accessPin)) ?? { ok: false, code: 'raw-http-unavailable' }
-    } finally {
-      this.busy = false
-    }
-    if (res.ok) {
-      const p = this.accessPreview
-      const storageId = res.storageId ?? this.storageId
-      this.storageId = storageId
-      this.finishStorage(p.spaceCode ?? '', p.devices, p.files, {
-        storageId,
-        storageName: p.name || storageHostLabel(p.endpoint ?? '') || storageId,
-      })
-      return
-    }
-    this.status = { kind: 'error', text: storageErrorText(t, res.code) }
-    this.render()
+    if (this.accessFlow.busy || parsed?.kind !== 'access' || !this.accessFlow.isPreviewReady(parsed.token)) return
+    const ok = await this.accessFlow.runJoin(parsed.token)
+    if (!ok) return
+    const p = this.accessFlow.preview
+    const storageId = this.accessFlow.joinedStorageId || this.storageId
+    this.storageId = storageId
+    this.finishStorage(p?.fingerprint ?? '------', p?.devices, p?.files, {
+      storageId,
+      storageName: p?.name || storageHostLabel(p?.endpoint ?? '') || storageId,
+    })
   }
 
   private async runStoragePreview(): Promise<void> {
@@ -1071,7 +1050,7 @@ export class AddDeviceModal extends BzsModal {
     }
     if (ok) {
       const code = this.storagePreview.spaceCode ?? parseSpaceCodeInput(this.storageInput) ?? ''
-      this.finishStorage(code, this.storagePreview.devices, this.storagePreview.files)
+      this.finishStorage(spaceFingerprint(code), this.storagePreview.devices, this.storagePreview.files)
       return
     }
     this.status = { kind: 'error', text: t('storage.space.badCode') }

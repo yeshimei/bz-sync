@@ -1,22 +1,25 @@
 import { describe, expect, it } from 'vitest'
 
+import { sixDigitCode } from '../src/core/crypto'
 import { normalizeStorages } from '../src/core/settings'
 import type { StorageConfig } from '../src/core/types'
 import { createSpace } from '../src/platform/storage-crypto'
 import {
   ACCESS_PIN_LENGTH,
+  ACCESS_QR_MAX_CHARS,
   ACCESS_TOKEN_PREFIX,
   StorageAccessError,
   accessConfigDraft,
   accessLinkForConfig,
-  accessPreviewKey,
   buildAccessLink,
-  generateAccessPin,
+  fitsAccessQr,
   isValidAccessPin,
   isValidAccessToken,
+  mergeAccessIntoStorage,
   openAccessToken,
   parseStorageInput,
   profileFromStorageConfig,
+  sanitizeAccessPin,
   sealAccessToken,
   type StorageAccessPayload,
 } from '../src/platform/storage-access'
@@ -68,12 +71,14 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<void
 
 describe('存储接入码：口令与令牌格式', () => {
   it('生成 6 位数字口令并校验格式', () => {
-    const pin = generateAccessPin()
+    const pin = sixDigitCode()
     expect(pin).toMatch(new RegExp(`^\\d{${ACCESS_PIN_LENGTH}}$`))
     expect(isValidAccessPin(pin)).toBe(true)
     expect(isValidAccessPin('12345')).toBe(false)
     expect(isValidAccessPin('1234567')).toBe(false)
     expect(isValidAccessPin('12a456')).toBe(false)
+    expect(sanitizeAccessPin(' 48-29 10abc7 ')).toBe('482910')
+    expect(sanitizeAccessPin(undefined)).toBe('')
   })
 
   it('seal/open 往返：拿回同一份网盘配置与空间码；口令错 / 篡改 / 形状坏分别报码', async () => {
@@ -156,10 +161,44 @@ describe('存储接入码：口令与令牌格式', () => {
     const noSpace = { ...cfg, spaceCode: undefined } as StorageConfig
     await expectCode(accessLinkForConfig(noSpace, '123456'), 'access-invalid')
 
-    // 预览匹配键由 token + pin 决定
-    expect(accessPreviewKey('t', '123456')).toBe('t|123456')
     // buildAccessLink 与解析互逆
     const token = await sealAccessToken({ v: 2, profile: profileFromStorageConfig(cfg), spaceCode: cfg.spaceCode!, issuedAt: 1 }, '123456')
     expect(parseStorageInput(buildAccessLink(token))).toEqual({ kind: 'access', token })
+
+    // 二维码容量：常规配置可放进二维码；明显超过上限的链接改走复制链接，不抛错
+    expect(fitsAccessQr(buildAccessLink(token))).toBe(true)
+    expect(fitsAccessQr('obsidian://bz-sync-space?v=2&a=' + 'A'.repeat(ACCESS_QR_MAX_CHARS))).toBe(false)
+    expect(fitsAccessQr('')).toBe(false)
+    const longLink = buildAccessLink(`${ACCESS_TOKEN_PREFIX}.${'A'.repeat(22)}.${'B'.repeat(1300)}`)
+    expect(longLink.length).toBeGreaterThan(ACCESS_QR_MAX_CHARS)
+    expect(fitsAccessQr(longLink)).toBe(false)
+  })
+
+  it('同落点同空间复用已有存储时并入新凭据，保留原 id 与本机进度', () => {
+    const spaceCode = createSpace().spaceCode
+    const existing = normalizeStorages([{ ...sampleConfig(spaceCode), id: 'local-1', password: 'old-pass' }], [])[0]!
+    const draft = normalizeStorages(
+      [
+        {
+          kind: 'webdav',
+          name: '新名字',
+          endpoint: existing.endpoint,
+          prefix: existing.prefix,
+          username: 'me@example.com',
+          password: 'new-pass',
+          autoSync: true,
+          spaceCode,
+          maxFileMB: 50,
+        },
+      ],
+      [],
+    )[0]!
+    const merged = mergeAccessIntoStorage(existing, draft)
+    expect(merged.id).toBe('local-1')
+    expect(merged.password).toBe('new-pass')
+    expect(merged.name).toBe('新名字')
+    expect(merged.maxFileMB).toBe(50)
+    // 不修改原对象
+    expect(existing.password).toBe('old-pass')
   })
 })

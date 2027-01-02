@@ -93,7 +93,6 @@ import type {
   StorageAccessJoinResult,
   StorageAccessPreview,
   StorageJoinPreview,
-  StorageSpaceInfo,
   StorageTestResult,
   StorageUploadPreview,
 } from './ui/host'
@@ -106,8 +105,10 @@ import { createRemoteStore } from './platform/storage-store'
 import { createSpace, parseSpaceCode } from './platform/storage-crypto'
 import { newStorageDeviceState, storageErrorCode, StorageSpace } from './platform/storage-space'
 import {
+  ACCESS_LINK_ACTION,
   accessConfigDraft,
   isValidAccessToken,
+  mergeAccessIntoStorage,
   openAccessToken,
   type StorageAccessPayload,
 } from './platform/storage-access'
@@ -354,7 +355,7 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.registerObsidianProtocolHandler('bz-sync-pair', (params) => {
       void this.handlePairParams(params)
     })
-    this.registerObsidianProtocolHandler('bz-sync-space', (params) => {
+    this.registerObsidianProtocolHandler(ACCESS_LINK_ACTION, (params) => {
       void this.handleSpaceParams(params)
     })
     this.registerObsidianProtocolHandler('bz-sync-hub', (params) => {
@@ -2243,22 +2244,19 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     this.notifyPeersChanged()
   }
 
-  /** 创建新空间：生成新空间码并保存；若之前属于别的空间，先清掉旧空间的本机同步状态（不动文件） */
-  async createStorageSpace(id: string): Promise<StorageSpaceInfo | null> {
+  /** 旧数据缺空间密钥时纯本地补生成（只填空，不轮换、不清本机同步状态、不主动联网） */
+  async ensureStorageSpace(id: string): Promise<string | null> {
     const cfg = (this.settings.storages ?? []).find((item) => item.id === id)
     if (!cfg) return null
-    if (cfg.spaceCode) {
-      await this.engine.forgetStorage(id)
+    if (cfg.spaceCode) return cfg.spaceCode
+    try {
+      cfg.spaceCode = createSpace().spaceCode
+    } catch {
+      return null
     }
-    const space = createSpace()
-    cfg.spaceCode = space.spaceCode
-    delete cfg.lastError
-    delete cfg.preflightAt
-    cfg.lastSyncAt = undefined
     await this.saveSettings()
     this.notifyPeersChanged()
-    window.setTimeout(() => void this.syncStorage(id).then(() => this.updateStatus()), 200)
-    return { spaceCode: space.spaceCode, fingerprint: spaceFingerprint(space.spaceCode) }
+    return cfg.spaceCode
   }
 
   /** 只读预览：解析空间码，列远端设备并统计存活文件路径并集；不写本机状态、不保存空间码 */
@@ -2324,13 +2322,13 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
       name: opened.cfg.name,
       endpoint: opened.cfg.endpoint,
       ...(opened.cfg.bucket ? { bucket: opened.cfg.bucket } : {}),
-      spaceCode: opened.payload.spaceCode,
+      fingerprint: spaceFingerprint(opened.payload.spaceCode),
       devices: preview.devices,
       files: preview.files,
     }
   }
 
-  /** 接入码加入：解密后保存存储配置与空间码并开始同步；同落点同空间已存在则复用原配置 */
+  /** 接入码加入：解密后保存存储配置与空间码并开始同步；同落点同空间已存在则复用原配置并并入新凭据 */
   async joinStorageAccess(token: string, pin: string): Promise<StorageAccessJoinResult> {
     const opened = await this.openStorageAccess(token, pin)
     if (!opened.ok) return { ok: false, code: opened.code }
@@ -2345,14 +2343,14 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
     )
     let target: StorageConfig
     if (same) {
-      target = same
+      target = mergeAccessIntoStorage(same, draft)
+      this.settings.storages = list.map((item) => (item.id === same.id ? target : item))
     } else {
       let id = randomHex(8)
       while (list.some((item) => item.id === id)) id = randomHex(8)
       target = { ...draft, id }
       this.settings.storages = [...list, target]
     }
-    target.spaceCode = payload.spaceCode
     delete target.lastError
     delete target.preflightAt
     target.lastSyncAt = undefined

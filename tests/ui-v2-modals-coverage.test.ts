@@ -4,7 +4,7 @@ import { BzsModal, ConfirmDangerModal, h } from '../src/ui/kit'
 import type { TFn } from '../src/i18n'
 import { t as i18nT } from '../src/i18n'
 import type { PageCtx } from '../src/ui/contract'
-import type { SyncHost } from '../src/ui/host'
+import type { StorageAccessPreview, SyncHost } from '../src/ui/host'
 import type { ConflictRecord, PeerConfig, StorageConfig, VersionEntry } from '../src/core/types'
 import type { EntitlementSnapshot } from '../src/license/entitlement'
 import type { Announcement, ChangelogRelease } from '../src/data/changelog'
@@ -170,7 +170,7 @@ function makeHost(overrides: Record<string, unknown> = {}): SyncHost {
     testStorageConfig: vi.fn(async () => ({ ok: true })),
     syncStorage: vi.fn(async () => undefined),
     syncAll: vi.fn(async () => ({ ok: true })),
-    createStorageSpace: vi.fn(async () => ({ spaceCode: 'BZS1.space123.secretkey', fingerprint: 'fp-1' })),
+    ensureStorageSpace: vi.fn(async () => 'BZS1.space123.secretkey'),
     previewStorageJoin: vi.fn(async () => ({ ok: true, spaceCode: 'BZS1.space123.secretkey', devices: 2, files: 42 })),
     joinStorageSpace: vi.fn(async () => true),
     acceptStorageRollback: vi.fn(async () => true),
@@ -601,7 +601,7 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
       kind: 'webdav' as const,
       name: '坚果云',
       endpoint: 'https://dav.example.com',
-      spaceCode: 'BZS1.space123.secretkey',
+      fingerprint: 'ABC123',
       devices: 1,
       files: 9,
     }))
@@ -612,7 +612,7 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
     const m = new StorageSpaceModal(host, 'st1', onDone)
     const { el, close } = mountModal(m)
     await flush()
-    expect(host.createStorageSpace).toHaveBeenCalledWith('st1')
+    expect(host.ensureStorageSpace).toHaveBeenCalledWith('st1')
     expect(el.textContent).toContain(uiT('storage.space.accessTitle' as never))
     const createRe = /创建(新)?空间|Create new space/i
     expect(Array.from(el.querySelectorAll('button')).some((b) => createRe.test(b.textContent || ''))).toBe(false)
@@ -642,13 +642,131 @@ describe('AddDeviceModal & HubModal full tab and action branches', () => {
     mounted2.close()
   })
 
+  it('StorageJoinAccessModal shows need-PIN / wrong-PIN errors and recovers on next preview', async () => {
+    const token = 'BZA1.' + 'A'.repeat(22) + '.' + 'B'.repeat(60)
+    const previewStorageAccess = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, code: 'access-pin' })
+      .mockResolvedValueOnce({
+        ok: true,
+        kind: 'webdav',
+        name: '坚果云',
+        endpoint: 'https://dav.example.com',
+        fingerprint: 'ABC123',
+        devices: 1,
+        files: 3,
+      })
+    const host = makeHost({ previewStorageAccess })
+    const jm = new StorageJoinAccessModal(host, token, '', vi.fn())
+    const mounted = mountModal(jm)
+    await flush()
+    // 空口令直接点预览 → 显示需要 6 位口令
+    await mounted.clickBtn(uiT('storage.access.previewBtn'))
+    await flush()
+    expect(mounted.el.textContent).toContain(uiT('storage.space.needPin'))
+    expect(previewStorageAccess).not.toHaveBeenCalled()
+    // 输错口令 → 显示安全错误文案，不抛异常
+    const pinInput = mounted.el.querySelector('input') as HTMLInputElement
+    pinInput.value = '111111'
+    pinInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await mounted.clickBtn(uiT('storage.access.previewBtn'))
+    await flush()
+    expect(previewStorageAccess).toHaveBeenCalledWith(token, '111111')
+    expect(mounted.el.textContent).toContain(uiT('storage.err.accessPin'))
+    // 改成正确口令再预览 → 出确认卡
+    pinInput.value = '482910'
+    pinInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await mounted.clickBtn(uiT('storage.access.previewBtn'))
+    await flush()
+    expect(previewStorageAccess).toHaveBeenLastCalledWith(token, '482910')
+    expect(mounted.el.textContent).toContain(uiT('storage.space.accessPreviewTitle'))
+    mounted.close()
+  })
+
+  it('AddDeviceModal renders access-link PIN and join errors instead of failing silently', async () => {
+    const token = 'BZA1.' + 'A'.repeat(22) + '.' + 'B'.repeat(60)
+    const link = `obsidian://bz-sync-space?v=2&a=${encodeURIComponent(token)}`
+    const previewStorageAccess = vi.fn(
+      async (): Promise<StorageAccessPreview> => ({
+        ok: true,
+        kind: 'webdav',
+        name: '坚果云',
+        endpoint: 'https://dav.example.com',
+        fingerprint: 'ABC123',
+        devices: 1,
+        files: 2,
+      }),
+    )
+    const joinStorageAccess = vi.fn(async () => ({ ok: false, code: 'network' }))
+    const host = makeHost({ previewStorageAccess, joinStorageAccess })
+    host.settings.storages = []
+    const m = new AddDeviceModal(makeCtx(host), { initialMethod: 'storage' })
+    const { el, close } = mountModal(m)
+    await flush()
+    const area = el.querySelector('textarea') as HTMLTextAreaElement
+    area.value = link
+    area.dispatchEvent(new Event('input', { bubbles: true }))
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    // 空口令：显示需要 6 位口令
+    expect(el.textContent).toContain(uiT('storage.space.needPin'))
+    expect(previewStorageAccess).not.toHaveBeenCalled()
+    // 预览失败（口令错）
+    previewStorageAccess.mockResolvedValueOnce({ ok: false, code: 'access-pin' })
+    const pin = el.querySelector('input.bz-sync-add-otp') as HTMLInputElement
+    pin.value = '111111'
+    pin.dispatchEvent(new Event('input', { bubbles: true }))
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    expect(el.textContent).toContain(uiT('storage.err.accessPin'))
+    // 预览成功但加入失败：显示安全错误文案，仍停在预览卡
+    pin.value = '482910'
+    pin.dispatchEvent(new Event('input', { bubbles: true }))
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    await (m as unknown as { storagePrimary(): Promise<void> }).storagePrimary()
+    await flush()
+    expect(joinStorageAccess).toHaveBeenCalledWith(token, '482910')
+    expect(el.textContent).toContain(uiT('storage.err.network'))
+    close()
+  })
+
+  it('StorageSpaceModal handles an oversized access link without throwing and hides QR', async () => {
+    let seed = 7
+    const rnd = Array.from({ length: 1000 }, () => {
+      seed = (seed * 48271) % 2147483647
+      return String.fromCharCode(33 + (seed % 94))
+    }).join('')
+    const huge: StorageConfig = {
+      ...WEBDAV,
+      id: 'st-long',
+      name: rnd.slice(0, 120),
+      password: rnd,
+      spaceCode: 'BZS1.space123.secretkey',
+    } as StorageConfig
+    const host = makeHost({
+      ensureStorageSpace: vi.fn(async () => 'BZS1.space123.secretkey'),
+      previewStorageJoin: vi.fn(async () => ({ ok: true })),
+      joinStorageSpace: vi.fn(async () => true),
+    })
+    host.settings.storages = [huge]
+    const m = new StorageSpaceModal(host, 'st-long', vi.fn())
+    const mounted = mountModal(m)
+    await vi.waitFor(() => {
+      expect(mounted.el.textContent).toContain(uiT('storage.space.qrTooLong'))
+    }, { timeout: 5000 })
+    expect(mounted.el.querySelector('.bz-sync-storage-qr')).toBeNull()
+    expect(mounted.el.textContent).toContain(uiT('storage.space.pinLabel'))
+    mounted.close()
+  })
+
   it('AddDeviceModal storage method joins via access link with PIN and brings settings along', async () => {
     const previewStorageAccess = vi.fn(async () => ({
       ok: true,
       kind: 'webdav' as const,
       name: '坚果云',
       endpoint: 'https://dav.example.com',
-      spaceCode: 'BZS1.space123.secretkey',
+      fingerprint: 'ABC123',
       devices: 2,
       files: 42,
     }))
