@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { MemoryCredentialStore, type CredentialStore } from '../src/core/secret-store'
+import {
+  LayeredCredentialStore,
+  MemoryCredentialStore,
+  ObsidianSecretStore,
+  type CredentialStore,
+} from '../src/core/secret-store'
 import { normalizeSettings } from '../src/core/settings'
 import type { PeerConfig, Settings, StorageConfig } from '../src/core/types'
 import {
@@ -128,5 +133,61 @@ describe('credential wiring (audit 14)', () => {
     await persistSecretsToStore(settings, store)
     expect(await store.list()).not.toContain(peerTokenKey('peer-1'))
     expect(await store.list()).not.toContain(hubSecretKey('token'))
+  })
+
+  it('凭据 key 符合 Obsidian SecretStorage ID 规则，落盘后重新加载仍能回读凭据', async () => {
+    // Obsidian app.secretStorage 实际校验：仅小写字母、数字、连字符，1–64 字符
+    const OBSIDIAN_SECRET_ID = /^[a-z0-9-]{1,64}$/
+    const weirdStorageId = 'A_b-C.'.repeat(12)
+    const keys = [
+      peerTokenKey('peer-1'),
+      peerTokenKey('UPPER.Peer:1'),
+      storageSecretKey('stor-1', 'password'),
+      storageSecretKey('stor-1', 'secretAccessKey'),
+      storageSecretKey('stor-1', 'sessionToken'),
+      storageSecretKey('stor-1', 'spaceCode'),
+      storageSecretKey(weirdStorageId, 'secretAccessKey'),
+      hubSecretKey('token'),
+      hubSecretKey('vk'),
+      turnSecretKey('username'),
+      turnSecretKey('credential'),
+    ]
+    for (const key of keys) expect(key, key).toMatch(OBSIDIAN_SECRET_ID)
+
+    const backing = new Map<string, string>()
+    const strictAdapter = {
+      getSecret: async (key: string) => {
+        if (!OBSIDIAN_SECRET_ID.test(key)) throw new Error('invalid secret id')
+        return backing.get(key) ?? ''
+      },
+      setSecret: async (key: string, value: string) => {
+        if (!OBSIDIAN_SECRET_ID.test(key)) throw new Error('invalid secret id')
+        backing.set(key, value)
+      },
+      clearSecret: async (key: string) => {
+        backing.delete(key)
+      },
+    }
+    const store = new LayeredCredentialStore(new ObsidianSecretStore(strictAdapter))
+
+    await persistSecretsToStore(fixture(), store)
+    expect(backing.has(storageSecretKey('stor-1', 'password'))).toBe(true)
+
+    // 模拟重启：新 settings 只剩非敏感字段，安全存储读回全部凭据
+    const fresh = normalizeSettings({ peers: [], storages: [] })
+    fresh.peers = [{ ...PEER, token: '' }]
+    fresh.storages = [{ ...STORAGE, password: undefined, spaceCode: undefined }]
+    fresh.hub = { hubUrl: 'https://hub.example.com', vaultId: 'vault-id', token: '', vk: '', deviceId: 'dev-1', autoSync: true }
+    fresh.turn = { urls: ['turns:turn.example.com:3478'], username: '', credential: '' }
+
+    await readSecretsIntoSettings(fresh, store)
+
+    expect(fresh.peers[0]?.token).toBe('peer-secret-token')
+    expect(fresh.storages?.[0]?.password).toBe('webdav-password')
+    expect(fresh.storages?.[0]?.spaceCode).toBe('BZS1.spaceId.spaceKey')
+    expect(fresh.hub?.token).toBe('hub-device-token')
+    expect(fresh.hub?.vk).toBe('hub-vk-recovery')
+    expect(fresh.turn?.username).toBe('turn-user')
+    expect(fresh.turn?.credential).toBe('turn-secret')
   })
 })

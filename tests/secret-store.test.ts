@@ -93,6 +93,6 @@ describe('旧明文迁移（审计项 14）', () => {
     expect(scopes).toContain('storage')
     expect(scopes).toContain('hub')
     expect(scopes).toContain('turn')
-    expect(credentialKey('turn', 'credential')).toBe('bz-sync:turn:credential')
+    expect(credentialKey('turn', 'credential')).toBe('bz-sync-turn-credential')
   })
 })

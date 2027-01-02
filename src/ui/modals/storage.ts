@@ -16,6 +16,7 @@ import {
   card,
   field,
   h,
+  secretField,
   settingRow,
   stack,
   switchControl,
@@ -54,42 +55,6 @@ interface StorageDraft {
   quotaGB: string
 }
 
-function secretField(opts: {
-  label: string
-  desc?: string
-  value: string
-  placeholder?: string
-  showLabel: string
-  hideLabel: string
-  onChange: (next: string) => void
-}): { root: HTMLElement; input: HTMLInputElement } {
-  const f = field({
-    label: opts.label,
-    value: opts.value,
-    placeholder: opts.placeholder,
-    mono: true,
-    type: 'password',
-    onChange: opts.onChange,
-  })
-  let shown = false
-  const toggle = button('ink', {
-    label: '👁',
-    cls: 'bz-sync-storage-secret-toggle',
-    onClick: () => {
-      shown = !shown
-      f.input.type = shown ? 'text' : 'password'
-      toggle.replaceChildren(h('span', { text: shown ? opts.hideLabel : opts.showLabel }))
-    },
-  })
-  toggle.replaceChildren(h('span', { text: opts.showLabel }))
-  const wrap = h('div', { cls: 'bz-sync-storage-secret-row' })
-  const inputParent = f.input.parentNode
-  if (inputParent) inputParent.insertBefore(wrap, f.input)
-  wrap.append(f.input, toggle)
-  if (opts.desc) f.root.append(h('div', { cls: 'bz-sync-row-meta', text: opts.desc }))
-  return { root: f.root, input: f.input }
-}
-
 export class StorageEditModal extends BzsModal {
   private readonly host: SyncHost
   private readonly existing: StorageConfig | null
@@ -120,13 +85,14 @@ export class StorageEditModal extends BzsModal {
       name: existing?.name ?? '',
       endpoint: existing?.endpoint ?? '',
       username: existing?.username ?? '',
-      password: '',
+      // 回填已保存密钥：默认以圆点遮掩，点「显示」看明文；不回填会让用户以为密码丢了又重填
+      password: existing?.password ?? '',
       bucket: existing?.bucket ?? '',
       region: existing?.region ?? 'us-east-1',
       urlStyle: existing?.urlStyle === 'virtual' ? 'virtual' : 'path',
       accessKeyId: existing?.accessKeyId ?? '',
-      secretAccessKey: '',
-      sessionToken: '',
+      secretAccessKey: existing?.secretAccessKey ?? '',
+      sessionToken: existing?.sessionToken ?? '',
       prefix: existing?.prefix ?? '',
       autoSync: existing?.autoSync !== false,
       allowInsecureHttp: existing?.allowInsecureHttp === true,

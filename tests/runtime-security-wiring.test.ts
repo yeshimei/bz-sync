@@ -9,6 +9,7 @@ import type { JoinRoomFn } from '../src/platform/p2p-link'
 import { TransportSecurityError } from '../src/core/transport-security'
 import { isMdnsHost } from '../src/platform/discovery-memory'
 import { buildSamplePacket } from './mdns-discovery.test'
+import { hubSecretKey, peerTokenKey, turnSecretKey } from '../src/core/credential-wiring'
 
 const PEER: PeerConfig = {
   id: 'peer-1',
@@ -120,9 +121,9 @@ describe('runtime secret persistence (audit 14)', () => {
     expect(snapshot.settings?.turn?.credential).toBe('')
 
     const store = priv(plugin).getCredentialStore()
-    expect(await store.get('bz-sync:peer:peer-1:token')).toBe('peer-secret-token')
-    expect(await store.get('bz-sync:hub:token')).toBe('hub-token')
-    expect(await store.get('bz-sync:turn:credential')).toBe('turn-c')
+    expect(await store.get(peerTokenKey('peer-1'))).toBe('peer-secret-token')
+    expect(await store.get(hubSecretKey('token'))).toBe('hub-token')
+    expect(await store.get(turnSecretKey('credential'))).toBe('turn-c')
 
     saveData.mockRestore()
   })
@@ -147,7 +148,7 @@ describe('runtime secret persistence (audit 14)', () => {
     const snapshot = snapshots.at(-1) as { settings?: { peers?: Array<{ token?: string }>; hub?: { token?: string } } }
     expect(snapshot.settings?.peers?.[0]?.token).toBe('peer-secret-token')
     expect(snapshot.settings?.hub?.token).toBe('hub-token')
-    expect(await priv(plugin).getCredentialStore().get('bz-sync:hub:token')).toBe('hub-token')
+    expect(await priv(plugin).getCredentialStore().get(hubSecretKey('token'))).toBe('hub-token')
     saveData.mockRestore()
   })
 })

@@ -36,8 +36,9 @@ export const CREDENTIAL_FIELDS: ReadonlyArray<{ scope: CredentialScope; name: st
   { scope: 'space', name: 'code', label: '同步空间码' },
 ]
 
+/** 凭据 key 必须符合 Obsidian secretStorage 的 ID 规则（小写字母 / 数字 / 连字符，≤64）。 */
 export function credentialKey(scope: CredentialScope, name: string): string {
-  return `bz-sync:${scope}:${name}`
+  return `bz-sync-${scope}-${name}`.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 64)
 }
 
 /** 内存存储（测试 / 无安全存储环境降级）。 */

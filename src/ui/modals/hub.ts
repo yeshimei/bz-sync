@@ -18,6 +18,7 @@ import {
   card,
   field,
   h,
+  secretField,
   segmentedTabs,
   settingRow,
   stack,
@@ -314,11 +315,11 @@ export class HubModal extends BzsModal {
         children: [
           h('div', { cls: 'bz-sync-card-title', text: uiT('hub.admin.title') }),
           h('div', { cls: 'bz-sync-row-meta', text: uiT('hub.admin.hint') }),
-          field({
+          secretField({
             label: uiT('hub.admin.tokenLabel'),
             value: this.adminToken,
-            mono: true,
-            type: 'password',
+            showLabel: uiT('storage.space.show'),
+            hideLabel: uiT('storage.space.hide'),
             onChange: (v) => (this.adminToken = v),
           }).root,
           button('plain', {
@@ -350,18 +351,18 @@ export class HubModal extends BzsModal {
               mono: true,
               onChange: (v) => (this.tokenVaultId = v),
             }).root,
-            field({
+            secretField({
               label: uiT('hub.field.token'),
               value: this.tokenValue,
-              mono: true,
-              type: 'password',
+              showLabel: uiT('storage.space.show'),
+              hideLabel: uiT('storage.space.hide'),
               onChange: (v) => (this.tokenValue = v),
             }).root,
-            field({
+            secretField({
               label: uiT('hub.field.vk'),
               value: this.tokenVk,
-              mono: true,
-              type: 'password',
+              showLabel: uiT('storage.space.show'),
+              hideLabel: uiT('storage.space.hide'),
               onChange: (v) => (this.tokenVk = v),
             }).root,
             button('plain', {

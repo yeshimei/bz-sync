@@ -13,24 +13,49 @@
 import type { Settings, StorageConfig } from './types'
 import type { CredentialStore } from './secret-store'
 
+/**
+ * Obsidian app.secretStorage 只接受「小写字母 + 数字 + 连字符、1–64 字符」的 ID；
+ * 带冒号 / 大写 / 下划线的 key 会让 setSecret 抛错（被适配层静默吞掉），凭据只落进内存兜底，
+ * 重启后丢失。所有 key 一律用 `bz-sync-<scope>-[稳定短哈希-]<名称>` 的合法 ID。
+ */
+
+/** 对任意原始 id 取稳定的 16 位十六进制短哈希（FNV-1a 64-bit），保证 key 只含小写字母数字。 */
+function stableIdHash(text: string): string {
+  let hash = 0xcbf29ce484222325n
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= BigInt(text.charCodeAt(i))
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n)
+  }
+  return hash.toString(16).padStart(16, '0')
+}
+
+/** 直连存储敏感字段 → 合法的 key 片段（全小写 + 连字符）。 */
+const STORAGE_SECRET_SLUG: Record<string, string> = {
+  password: 'password',
+  secretAccessKey: 'secret-access-key',
+  sessionToken: 'session-token',
+  spaceCode: 'space-code',
+}
+
 /** 配对设备令牌的存储 key。 */
 export function peerTokenKey(peerId: string): string {
-  return `bz-sync:peer:${peerId}:token`
+  return `bz-sync-peer-${stableIdHash(peerId)}-token`
 }
 
 /** 直连存储凭据字段的存储 key。 */
 export function storageSecretKey(storageId: string, field: string): string {
-  return `bz-sync:storage:${storageId}:${field}`
+  const slug = STORAGE_SECRET_SLUG[field] ?? field.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return `bz-sync-storage-${stableIdHash(storageId)}-${slug || 'secret'}`
 }
 
 /** Hub 凭据字段的存储 key。 */
 export function hubSecretKey(field: 'token' | 'vk'): string {
-  return `bz-sync:hub:${field}`
+  return `bz-sync-hub-${field}`
 }
 
 /** TURN 凭据字段的存储 key。 */
 export function turnSecretKey(field: 'username' | 'credential'): string {
-  return `bz-sync:turn:${field}`
+  return `bz-sync-turn-${field}`
 }
 
 /** 直连存储里需要迁入安全存储的敏感字段。 */
