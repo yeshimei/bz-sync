@@ -162,7 +162,7 @@ export function buildLicView(
     codeActionLabel: codeActionKind === 'relicense' ? t('lic.relicense') : t('lic.activate'),
     checkButtonLabel: checkFail ? t('lic.retry') : t('lic.recheck'),
     inputValue: relicense || !hasCode ? '' : snap.masked,
-    placeholder: 'BZS2.… 或 BZS1.…',
+    placeholder: t('unlock.codePlaceholder'),
     licenseMasked: hasCode ? snap.masked : '',
     showProUpsell,
     rowCount: totalRows,

@@ -196,7 +196,7 @@ import {
   videoTutorialUrl,
   openExternalUrl,
 } from './data/links'
-import { t as uiT, currentLocale, isChineseUI, setLocale, type UiLocale } from './i18n/index'
+import { t as uiT, currentLocale, isChineseUI, setLocale, setLocaleDetector, type UiLocale } from './i18n/index'
 
 export default class BzSyncPlugin extends Plugin implements SyncHost {
   override settings: Settings = defaultSettings()
@@ -3116,6 +3116,9 @@ export default class BzSyncPlugin extends Plugin implements SyncHost {
 
   private applyUiLang(pref: UiLocale): void {
     setLocale(pref)
+    // auto 模式下按 Obsidian 界面语言探测（与旧引擎 moment.locale() 同一来源）；
+    // 固定 zh/en 时不注入探测源，避免被环境语言覆盖。
+    setLocaleDetector(pref === 'auto' ? () => moment.locale() : null)
     this.lang = (pref === 'auto' ? moment.locale().toLowerCase().startsWith('zh') : pref === 'zh') ? 'zh' : 'en'
     this.t = createT(this.lang)
   }

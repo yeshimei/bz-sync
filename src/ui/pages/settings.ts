@@ -261,7 +261,7 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
 
   const currentLangLabel = (): string => {
     if (t('settings.langZh') === '简体中文' && isChineseUI()) return t('settings.langZh')
-    return isChineseUI() ? '中文' : 'English'
+    return isChineseUI() ? t('settings.langZh') : t('settings.langEn')
   }
 
   const foldFor = (id: Exclude<SettingsGroupId, 'licGrp'>, body: HTMLElement[]): HTMLElement => {
