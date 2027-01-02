@@ -12,6 +12,7 @@
 import { bytesEqual, utf8Encode } from '../core/bytes'
 import { atomicWriteFile } from './atomic-file'
 import type { FilePort } from './file-port'
+import type { TranslateFn } from '../i18n/strings'
 import {
   LAYOUT_MARKER,
   legacyStoreDirOf,
@@ -45,6 +46,7 @@ export async function copyLegacyStore(
   legacyDir: string,
   dataRoot: string,
   log: (message: string) => void = () => undefined,
+  translate?: TranslateFn,
 ): Promise<number> {
   const root = rootOf(dataRoot)
   const entries = await listFilesUnder(port, legacyDir)
@@ -59,7 +61,10 @@ export async function copyLegacyStore(
     // 读回逐字节比对：只比长度会漏掉同长度的损坏（目标写了别的东西）
     const copied = await port.read(target)
     if (copied.length !== source.length || !bytesEqual(source, copied)) {
-      throw new Error(`迁移校验失败：${rel} 复制后内容不一致，旧数据已保留`)
+      throw new Error(
+        translate?.('migrate.err.verify', { rel }) ??
+          `迁移校验失败：${rel} 复制后内容不一致，旧数据已保留`,
+      )
     }
     moved += 1
   }
@@ -69,7 +74,13 @@ export async function copyLegacyStore(
     try {
       await port.remove(entry.path)
     } catch (error) {
-      log(`旧文件清理失败（保留待重试）：${entry.path}（${error instanceof Error ? error.message : String(error)}）`)
+      log(
+        translate?.('migrate.log.cleanupFailed', {
+          path: entry.path,
+          reason: error instanceof Error ? error.message : String(error),
+        }) ??
+          `旧文件清理失败（保留待重试）：${entry.path}（${error instanceof Error ? error.message : String(error)}）`,
+      )
     }
   }
   return moved
@@ -98,6 +109,7 @@ export async function migrateLegacyStore(
   dataRoot: string,
   now: number = Date.now(),
   log: (message: string) => void = () => undefined,
+  translate?: TranslateFn,
 ): Promise<StoreMigrationResult> {
   const root = rootOf(dataRoot)
   if (await hasMigrationMarker(port, root)) {
@@ -107,7 +119,7 @@ export async function migrateLegacyStore(
   const legacyEntries = await listFilesUnder(port, legacyDir)
   if (legacyEntries.length === 0) return { moved: 0, alreadyMigrated: false, missingLegacy: true }
 
-  const moved = await copyLegacyStore(port, legacyDir, root, log)
+  const moved = await copyLegacyStore(port, legacyDir, root, log, translate)
   await writeMigrationMarker(port, root, now)
   return { moved, alreadyMigrated: false, missingLegacy: false }
 }
@@ -119,6 +131,7 @@ export async function migrateLegacyStoreIfNeeded(
   dataRoot: string,
   now: number = Date.now(),
   log: (message: string) => void = () => undefined,
+  translate?: TranslateFn,
 ): Promise<StoreMigrationResult> {
-  return migrateLegacyStore(port, legacyStoreDirOf(configDir), dataRoot, now, log)
+  return migrateLegacyStore(port, legacyStoreDirOf(configDir), dataRoot, now, log, translate)
 }

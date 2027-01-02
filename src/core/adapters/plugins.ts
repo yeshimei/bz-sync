@@ -10,6 +10,7 @@
  */
 import type { FilePort } from '../../platform/file-port'
 import { utf8Decode } from '../bytes'
+import type { TranslateFn } from '../../i18n/strings'
 import { JsonDocAdapter, type JsonDocFile } from './json-doc'
 import type { DataAdapter } from './bz-bill'
 
@@ -56,27 +57,27 @@ export async function resolveReviewStorageDir(port: FilePort, reviewPluginDir: s
   return normalizeRelDir(cfg?.storagePath, 'bz-review/storage')
 }
 
-const BZ_FILE_LABELS: Record<string, string> = {
-  'memo.json': '备忘录',
-  'belongings.json': '归物本',
-  'clipbook.json': '剪藏本侧写',
-  'news.json': '剪藏本',
-  'pomodoro.json': '番茄钟',
-  'smartcat.json': '小橘',
-  'smartcat-memory.json': '小橘记忆流',
-  'smartcat-behavior.json': '小橘行为流',
-  'lock-stats.json': '锁屏统计',
-  'knowledge.json': '知识盒',
-  'secondbrain.json': '第二大脑',
-  'favorites.json': '收藏夹',
-  'people.json': '人物',
-  'people-preview.json': '人物预览',
-  'people-jobs.json': '人物任务',
-  'diary.json': '日记索引',
-  'password-vault.json': '密码本',
-  'password.json': '密码本',
-  'workbench.json': '工作台',
-  'settings.json': '设置备份',
+const BZ_FILE_LABELS: Record<string, { key: string; zh: string }> = {
+  'memo.json': { key: 'adapter.bz.memo', zh: '备忘录' },
+  'belongings.json': { key: 'adapter.bz.belongings', zh: '归物本' },
+  'clipbook.json': { key: 'adapter.bz.clipbookSide', zh: '剪藏本侧写' },
+  'news.json': { key: 'adapter.bz.news', zh: '剪藏本' },
+  'pomodoro.json': { key: 'adapter.bz.pomodoro', zh: '番茄钟' },
+  'smartcat.json': { key: 'adapter.bz.smartcat', zh: '小橘' },
+  'smartcat-memory.json': { key: 'adapter.bz.smartcatMemory', zh: '小橘记忆流' },
+  'smartcat-behavior.json': { key: 'adapter.bz.smartcatBehavior', zh: '小橘行为流' },
+  'lock-stats.json': { key: 'adapter.bz.lockStats', zh: '锁屏统计' },
+  'knowledge.json': { key: 'adapter.bz.knowledge', zh: '知识盒' },
+  'secondbrain.json': { key: 'adapter.bz.secondBrain', zh: '第二大脑' },
+  'favorites.json': { key: 'adapter.bz.favorites', zh: '收藏夹' },
+  'people.json': { key: 'adapter.bz.people', zh: '人物' },
+  'people-preview.json': { key: 'adapter.bz.peoplePreview', zh: '人物预览' },
+  'people-jobs.json': { key: 'adapter.bz.peopleJobs', zh: '人物任务' },
+  'diary.json': { key: 'adapter.bz.diary', zh: '日记索引' },
+  'password-vault.json': { key: 'adapter.bz.passwordVault', zh: '密码本' },
+  'password.json': { key: 'adapter.bz.password', zh: '密码本' },
+  'workbench.json': { key: 'adapter.bz.workbench', zh: '工作台' },
+  'settings.json': { key: 'adapter.bz.settings', zh: '设置备份' },
 }
 
 function isJsonDataFile(name: string): boolean {
@@ -105,9 +106,9 @@ async function listDirectFiles(port: FilePort, dir: string): Promise<Array<{ nam
 }
 
 /** bz 主插件：数据目下所有 JSON 数据文件（不含 `.ENCRYPT` 保险库密文） */
-export function createBzAdapter(pluginDir: PluginDirResolver): DataAdapter {
+export function createBzAdapter(pluginDir: PluginDirResolver, translate?: TranslateFn): DataAdapter {
   const adapterId = 'bz'
-  const label = 'bz 数据'
+  const label = translate?.('adapter.bz.base') ?? 'bz 数据'
   const bzDir = (): string => pluginDir('bz')
   return new JsonDocAdapter({
     id: adapterId,
@@ -122,7 +123,7 @@ export function createBzAdapter(pluginDir: PluginDirResolver): DataAdapter {
         files.push({
           id: entry.name,
           path: entry.path,
-          label: nice ? `bz · ${nice}` : `${label} · ${entry.name}`,
+          label: nice ? `bz · ${translate?.(nice.key) ?? nice.zh}` : `${label} · ${entry.name}`,
         })
       }
       return files
@@ -134,21 +135,21 @@ export function createBzAdapter(pluginDir: PluginDirResolver): DataAdapter {
   })
 }
 
-const REVIEW_FILES: Array<{ id: string; label: string }> = [
-  { id: 'review.json', label: 'bz Review · 复习卡片' },
-  { id: 'review-meta.json', label: 'bz Review · 元数据' },
-  { id: 'review-fit.json', label: 'bz Review · 拟合参数' },
-  { id: 'quiz.json', label: 'bz Review · 题库' },
-  { id: 'review-trash.json', label: 'bz Review · 回收站' },
+const REVIEW_FILES: Array<{ id: string; key: string; zh: string }> = [
+  { id: 'review.json', key: 'adapter.review.review', zh: 'bz Review · 复习卡片' },
+  { id: 'review-meta.json', key: 'adapter.review.meta', zh: 'bz Review · 元数据' },
+  { id: 'review-fit.json', key: 'adapter.review.fit', zh: 'bz Review · 拟合参数' },
+  { id: 'quiz.json', key: 'adapter.review.quiz', zh: 'bz Review · 题库' },
+  { id: 'review-trash.json', key: 'adapter.review.trash', zh: 'bz Review · 回收站' },
 ]
 
 /** bz Review：数据目录下已知的 JSON 数据文件 */
-export function createReviewAdapter(pluginDir: PluginDirResolver): DataAdapter {
+export function createReviewAdapter(pluginDir: PluginDirResolver, translate?: TranslateFn): DataAdapter {
   const adapterId = 'bz-review'
   const reviewDir = (): string => pluginDir(adapterId)
   return new JsonDocAdapter({
     id: adapterId,
-    label: 'bz Review 数据',
+    label: translate?.('adapter.review.base') ?? 'bz Review 数据',
     listFiles: async (port) => {
       const dir = await resolveReviewStorageDir(port, reviewDir())
       const entries = await listDirectFiles(port, dir)
@@ -156,7 +157,7 @@ export function createReviewAdapter(pluginDir: PluginDirResolver): DataAdapter {
       const files: JsonDocFile[] = []
       for (const spec of REVIEW_FILES) {
         if (!existing.has(spec.id)) continue
-        files.push({ id: spec.id, path: `${dir}/${spec.id}`, label: spec.label })
+        files.push({ id: spec.id, path: `${dir}/${spec.id}`, label: translate?.(spec.key) ?? spec.zh })
       }
       return files
     },
@@ -168,17 +169,17 @@ export function createReviewAdapter(pluginDir: PluginDirResolver): DataAdapter {
 }
 
 /** bz Home：插件自己的 data.json（设置、副本、面板布局、工作台数据） */
-export function createHomeAdapter(pluginDir: PluginDirResolver): DataAdapter {
+export function createHomeAdapter(pluginDir: PluginDirResolver, translate?: TranslateFn): DataAdapter {
   const adapterId = 'bz-home'
   const homeDir = (): string => pluginDir(adapterId)
   return new JsonDocAdapter({
     id: adapterId,
-    label: 'bz Home 数据',
+    label: translate?.('adapter.home.base') ?? 'bz Home 数据',
     listFiles: async (port) => {
       const path = `${homeDir()}/data.json`
       const stat = await port.stat(path).catch(() => null)
       if (!stat) return []
-      return [{ id: 'data.json', path, label: 'bz Home · 设置与布局' }]
+      return [{ id: 'data.json', path, label: translate?.('adapter.home.file') ?? 'bz Home · 设置与布局' }]
     },
     resolvePath: async (id) => (id === 'data.json' ? `${homeDir()}/data.json` : null),
   })

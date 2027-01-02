@@ -7,6 +7,7 @@ import { normalizeTlsConfig } from './transport-security'
 import { normalizeCustomSegments } from '../platform/discovery-memory'
 import { normalizeWsLimits } from '../platform/ws-limits'
 import type { HubSettings, PeerConfig, Platform, PluginDataId, PluginDataSyncMap, Settings, StorageConfig } from './types'
+import type { TranslateFn } from '../i18n/strings'
 
 
 export const DEFAULT_PORT = 8747
@@ -132,7 +133,7 @@ function normalizeRetentionDays(raw: unknown, fallback: number): number {
 }
 
 
-function normalizePeer(raw: unknown): PeerConfig | null {
+function normalizePeer(raw: unknown, translate?: TranslateFn): PeerConfig | null {
   if (!raw || typeof raw !== 'object') return null
   const peer = raw as Partial<PeerConfig>
   if (!peer.id || !peer.token) return null
@@ -169,7 +170,7 @@ function normalizePeer(raw: unknown): PeerConfig | null {
   if (!hasServer && transport !== 'p2p' && !address && lastFailure?.code === 'address-invalid') lastFailure = undefined
   return {
     id: String(peer.id),
-    name: String(peer.name || peer.address || '设备'),
+    name: String(peer.name || peer.address || translate?.('settings.deviceFallback') || '设备'),
     address,
     token: String(peer.token),
     platform,
@@ -465,12 +466,13 @@ export function normalizeSettings(
   raw: unknown,
   platformName = 'bz sync',
   previous?: { storages?: StorageConfig[] },
+  translate?: TranslateFn,
 ): Settings {
   const base = defaultSettings(platformName)
   if (!raw || typeof raw !== 'object') return base
   const value = raw as Partial<Settings>
   const peers = Array.isArray(value.peers)
-    ? value.peers.map(normalizePeer).filter((peer): peer is PeerConfig => Boolean(peer))
+    ? value.peers.map((p) => normalizePeer(p, translate)).filter((peer): peer is PeerConfig => Boolean(peer))
     : []
   const port = Number(value.port)
   const normalizedHubSetting = normalizeHubSettings(value.hub)

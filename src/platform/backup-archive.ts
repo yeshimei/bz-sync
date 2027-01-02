@@ -10,6 +10,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 
 import { backupDirOf, listFilesUnder, rootOf, SUB_BACKUP } from './data-root'
 import type { FileEntry, FilePort } from './file-port'
+import type { TranslateFn } from '../i18n/strings'
 
 const BACKUP_MANIFEST = 'bz-backup.json'
 const DATA_JSON_ENTRY = 'data.json'
@@ -254,6 +255,8 @@ function incomingEntries(unpacked: Record<string, Uint8Array>): Map<string, Uint
 export interface RestoreBackupOptions {
   /** 包里的 data.json 交给调用方落盘（插件 data.json 受自身存储口径管理） */
   onDataJson?: (bytes: Uint8Array) => Promise<void>
+  /** 文案翻译注入；缺省回退中文兜底 */
+  translate?: TranslateFn
 }
 
 /**
@@ -272,18 +275,23 @@ export async function restoreBackup(
   try {
     unpacked = unzipSync(zipBytes)
   } catch {
-    throw new Error('备份包损坏或不是有效的 zip 文件')
+    throw new Error(options.translate?.('backup.err.corrupt') ?? '备份包损坏或不是有效的 zip 文件')
   }
   const identity = readIdentity(unpacked)
   if (identity === null || identity.app !== BACKUP_APP) {
-    throw new Error('这不是 bz sync 的备份包')
+    throw new Error(options.translate?.('backup.err.notOurs') ?? '这不是 bz sync 的备份包')
   }
   if (identity.version !== BACKUP_SCHEMA_VERSION) {
-    throw new Error(`备份包版本不支持（包内 v${identity.version}，当前 v${BACKUP_SCHEMA_VERSION}）`)
+    throw new Error(
+      options.translate?.('backup.err.unsupportedVersion', { incoming: identity.version, current: BACKUP_SCHEMA_VERSION }) ??
+        `备份包版本不支持（包内 v${identity.version}，当前 v${BACKUP_SCHEMA_VERSION}）`,
+    )
   }
 
   const incoming = incomingEntries(unpacked)
-  if (incoming.size === 0) throw new Error('备份包是空的，没有可恢复的数据')
+  if (incoming.size === 0) {
+    throw new Error(options.translate?.('backup.err.empty') ?? '备份包是空的，没有可恢复的数据')
+  }
 
   const normalized = rootOf(root)
   let restoredDataJson = false

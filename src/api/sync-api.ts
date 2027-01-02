@@ -9,6 +9,7 @@
  */
 
 import { buildSyncSnap, type SyncSnap } from './snapshot'
+import type { TranslateFn } from '../i18n/strings'
 import type {
   ConflictDetailView,
   ConflictView,
@@ -36,8 +37,8 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''
 }
 
-function errMessage(e: unknown): string {
-  return e instanceof Error && e.message ? e.message : '操作失败'
+function errMessage(e: unknown, translate?: TranslateFn): string {
+  return e instanceof Error && e.message ? e.message : translate?.('api.err.failed') ?? '操作失败'
 }
 
 function asRecord(payload: unknown): Record<string, unknown> {
@@ -90,12 +91,15 @@ export interface SyncApi {
 }
 
 /** 包一层：同步 / 异步都收口成 ApiResult，异常不抛到调用方。 */
-async function wrap<T>(fn: () => Promise<T> | T): Promise<ApiResult<T>> {
+async function runWrap<T>(
+  fn: () => Promise<T> | T,
+  translate?: TranslateFn,
+): Promise<ApiResult<T>> {
   try {
     const data = await fn()
     return { ok: true, data }
   } catch (e: unknown) {
-    return { ok: false, message: errMessage(e) }
+    return { ok: false, message: errMessage(e, translate) }
   }
 }
 
@@ -104,6 +108,7 @@ async function wrap<T>(fn: () => Promise<T> | T): Promise<ApiResult<T>> {
  * 同一宿主重复构造不会重复绑定，只读引用 host。
  */
 export function createSyncApi(host: SyncApiHost): SyncApi {
+  const wrap = <T>(fn: () => Promise<T> | T): Promise<ApiResult<T>> => runWrap(fn, host.translate)
   const api = {
     version: host.version,
 
@@ -274,7 +279,12 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
       const self = api as unknown as Record<string, unknown>
       const fn = self[methodName]
       if (!methodName || methodName === 'invoke' || typeof fn !== 'function') {
-        return { ok: false, message: `不支持的动作：${text(action)}` }
+        return {
+          ok: false,
+          message:
+            host.translate?.('app.unsupportedAction', { action: text(action) }) ??
+            `不支持的动作：${text(action)}`,
+        }
       }
 
       let args: unknown[]
@@ -329,11 +339,11 @@ export function createSyncApi(host: SyncApiHost): SyncApi {
               ...(r.data !== undefined ? { data: r.data } : {}),
             }
           }
-          return { ok: false, message: r.message ?? '操作失败' }
+          return { ok: false, message: r.message ?? host.translate?.('api.err.failed') ?? '操作失败' }
         }
         return value === undefined ? { ok: true } : { ok: true, data: value }
       } catch (e: unknown) {
-        return { ok: false, message: errMessage(e) }
+        return { ok: false, message: errMessage(e, host.translate) }
       }
     },
   }

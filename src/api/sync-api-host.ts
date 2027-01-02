@@ -7,6 +7,7 @@
  */
 
 import type { SnapshotSource } from './snapshot'
+import type { TranslateFn } from '../i18n/strings'
 
 /** 本机在同步里的角色：host 服务端 / client 客户端 / null 未配对 */
 export type SyncRole = 'host' | 'client' | null
@@ -65,6 +66,8 @@ export type SyncLinkKind = 'github' | 'tutorial' | 'changelog' | 'support' | 'qq
 export interface SyncApiHost {
   /** 插件版本号（manifest.version） */
   version: string
+  /** 文案翻译注入；缺省回退中文兜底 */
+  translate?: TranslateFn
   /** 插件 manifest 原样返回（id / name / version / …） */
   manifest(): Record<string, unknown>
   /** 已注册命令清单（完整 id + 名称） */

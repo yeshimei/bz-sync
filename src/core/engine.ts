@@ -271,11 +271,11 @@ export class SyncEngine {
     this.deps = deps
     const pluginDir = deps.pluginDir ?? ((id: string) => `${deps.configDir}/plugins/${id}`)
     this.adapters = [
-      createBzAdapter(pluginDir),
-      createReviewAdapter(pluginDir),
+      createBzAdapter(pluginDir, deps.translate),
+      createReviewAdapter(pluginDir, deps.translate),
       new BillAdapter(),
       new ReaderAdapter(),
-      createHomeAdapter(pluginDir),
+      createHomeAdapter(pluginDir, deps.translate),
     ]
     this.clock = deps.clock ?? {
       now: () => Date.now(),
