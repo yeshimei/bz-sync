@@ -38,7 +38,6 @@ const TIER_META: Record<EntitlementTier, TierMeta> = {
   free: { badgeKey: 'license.free', tone: 'base', descKey: 'license.tierFreeDesc', kind: 'free' },
   pro: { badgeKey: 'license.pro', tone: 'accent', descKey: 'license.tierProDesc', kind: 'paid' },
   patron: { badgeKey: 'license.patron', tone: 'ok', descKey: 'license.patronDesc', kind: 'paid' },
-  grace: { badgeKey: 'license.pro', tone: 'warn', descKey: 'license.tierProDesc', kind: 'paid' },
   expired: { badgeKey: 'license.expired', tone: 'danger', descKey: 'license.expiredDesc', kind: 'blocked' },
   revoked: { badgeKey: 'license.revoked', tone: 'danger', descKey: 'license.revokedDesc', kind: 'blocked' },
   invalid: { badgeKey: 'license.free', tone: 'base', descKey: 'license.tierFreeDesc', kind: 'free' },

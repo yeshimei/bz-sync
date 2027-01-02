@@ -293,11 +293,22 @@ describe('ledgerBadge helper matrix', () => {
   })
 })
 
-describe('grace lic tier text', () => {
-  it('shows offline grace remaining days instead of expired date', () => {
-    const v = buildLicView(snap({ tier: 'grace', codePresent: true, masked: 'BZS2.••••4F9K', exp: Date.now() - 86400000, graceRemainingMs: 4 * 86400000 }), { relicense: false }, t)
-    expect(v.tierText).toContain('宽限')
-    expect(v.tierText).not.toContain('有效期到')
-    expect(v.paid).toBe(true)
+describe('offline grace / min-version blocked lic tier text', () => {
+  it('shows offline-grace notice once the policy blocks; min-version lock has its own line', () => {
+    const blocked = buildLicView(
+      snap({ tier: 'free', codePresent: true, masked: 'BZS2.••••4F9K', offlineBlocked: true, exp: Date.now() + 86400000 }),
+      { relicense: false },
+      t,
+    )
+    expect(blocked.paid).toBe(false)
+    expect(blocked.tierText).toBe(t('lic.offlineGrace'))
+
+    const low = buildLicView(
+      snap({ tier: 'free', codePresent: true, masked: 'BZS2.••••4F9K', minVersionBlocked: true, exp: Date.now() + 86400000 }),
+      { relicense: false },
+      t,
+    )
+    expect(low.paid).toBe(false)
+    expect(low.tierText).toBe(t('lic.minVersion'))
   })
 })

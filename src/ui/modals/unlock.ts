@@ -33,6 +33,14 @@ const ERR_KEY: Record<FailReason, string> = {
   revoked: 'unlock.err.revoked',
   expired: 'unlock.err.expired',
   limit: 'unlock.err.limit',
+  deviceLimit: 'lic.limit',
+  codeNotFound: 'lic.codeNotFound',
+  needOnline: 'lic.needOnline',
+  source: 'lic.sourceUnreachable',
+  offlineGrace: 'lic.offlineGrace',
+  minVersion: 'lic.minVersion',
+  outdated: 'lic.outdated',
+  needLatest: 'lic.needLatest',
   env: 'unlock.err.env',
   busy: 'unlock.err.env',
 }
@@ -179,7 +187,7 @@ export class UnlockModal extends BzsModal {
         this.opts.onActivated?.(res.snapshot)
       } else {
         this.msgOk = false
-        this.msgText = this.ctx.t(ERR_KEY[res.fail ?? 'invalid'])
+        this.msgText = res.message ?? this.ctx.t(ERR_KEY[res.fail ?? 'invalid'], res.vars)
         this.renderBodyOnly()
       }
     } finally {

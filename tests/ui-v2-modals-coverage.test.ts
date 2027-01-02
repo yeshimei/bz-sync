@@ -913,7 +913,7 @@ describe('Unlock, Backup, Changelog, Announcement, Patrons, Support & notice mod
 
   it('GraceNoticeModal recheck success/failure and LimitNoticeModal upgrade flow', async () => {
     for (const ok of [true, false]) {
-      const host = makeHost({ checkLicenseNow: vi.fn(async () => ({ ok, error: ok ? undefined : 'offline' })), getLicenseState: vi.fn(() => ({ ...snapPro, tier: 'grace', graceRemainingMs: 2 * 86400000 })) })
+      const host = makeHost({ checkLicenseNow: vi.fn(async () => ({ ok, error: ok ? undefined : 'offline' })), getLicenseState: vi.fn(() => ({ ...snapPro, tier: 'free', offlineBlocked: true, graceRemainingMs: 2 * 86400000 })) })
       const onRechecked = vi.fn()
       const m = new GraceNoticeModal(makeCtx(host), { days: 2, onRechecked })
       const { clickBtn } = mountModal(m)

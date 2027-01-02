@@ -45,6 +45,14 @@ const FAIL_KEY: Record<FailReason, string> = {
   revoked: 'unlock.err.revoked',
   expired: 'unlock.err.expired',
   limit: 'unlock.err.limit',
+  deviceLimit: 'lic.limit',
+  codeNotFound: 'lic.codeNotFound',
+  needOnline: 'lic.needOnline',
+  source: 'lic.sourceUnreachable',
+  offlineGrace: 'lic.offlineGrace',
+  minVersion: 'lic.minVersion',
+  outdated: 'lic.outdated',
+  needLatest: 'lic.needLatest',
   env: 'unlock.err.env',
   busy: 'unlock.err.env',
 }
@@ -184,7 +192,9 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
                 checkFail = null
                 host.toast(t('unlock.successInline'))
               } else {
-                host.toast(t(FAIL_KEY[res.fail ?? 'invalid']))
+                /* 整句文案由宿主按失败原因 + 占位符翻译好（与 bz Reader 同口径）；
+                   message 缺省时再退回短句映射 */
+                host.toast(res.message ?? t(FAIL_KEY[res.fail ?? 'invalid'], res.vars))
               }
             })
             .catch(() => host.toast(t('unlock.err.offline')))
@@ -221,7 +231,12 @@ export function mountSettingsPage(ctx: PageCtx, root: HTMLElement, options?: Set
           void host
             .checkLicenseNow()
             .then((r) => {
-              checkFail = r.ok ? null : r.error === 'offline' ? 'offline' : 'source'
+              /* 核对成功（服务端确认 / 停用 / 过期 / 名单给出结论）都清掉失败提示；
+                 只有「网络没通 / 下载源不可达」才亮失败行 */
+              if (r.ok) checkFail = null
+              else if (r.error === 'offline' || r.error === 'timeout') checkFail = 'offline'
+              else if (r.error === 'source') checkFail = 'source'
+              else checkFail = null
             })
             .catch(() => {
               checkFail = 'offline'

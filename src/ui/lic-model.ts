@@ -77,8 +77,9 @@ export function buildLicView(
   const hasCode = Boolean(snap.codePresent || snap.masked)
   const tier = snap.tier
   const isTrialPlan = snap.plan === 'trial'
+  const isTrial = snap.trial === true || isTrialPlan
 
-  let paid = tier === 'pro' || tier === 'patron' || tier === 'grace'
+  let paid = tier === 'pro' || tier === 'patron'
   let patron = false
   let trial = false
   let revoked = false
@@ -88,20 +89,17 @@ export function buildLicView(
   const forever = t('lic.forever')
   const until = snap.exp > 0 ? t('lic.until', { date: formatDateOnly(snap.exp) }) : forever
 
+  /* 判定顺序与 bz Reader tierText 一致：
+     限设备数 → 有效档（试用 / 付费）→ 停用 → 过期 → 验签失败 → 离线宽限超期
+     → 最低版本 → 试用码版本（落后 / 拿不到最新版）→ 基础版。 */
   if (opts.limitReached) {
     paid = false
     tierText = t('lic.limit', { max: opts.maxDevices ?? 3 })
-  } else if (tier === 'pro' || tier === 'patron' || tier === 'grace') {
-    if (isTrialPlan && tier !== 'grace') {
+  } else if (tier === 'pro' || tier === 'patron') {
+    if (isTrial) {
       trial = true
       const days = snap.exp > 0 ? Math.max(1, Math.floor((snap.exp - now) / 86_400_000)) : 1
       tierText = t('lic.trial', { who, days })
-    } else if (tier === 'grace' && snap.offlineBlocked) {
-      paid = false
-      tierText = t('lic.offlineGrace')
-    } else if (tier === 'grace') {
-      const gDays = Math.max(1, Math.ceil((snap.graceRemainingMs || 0) / 86_400_000))
-      tierText = t('lic.graceActive', { who, days: gDays })
     } else {
       if (tier === 'patron' || snap.patron) patron = true
       tierText = patron
@@ -116,13 +114,26 @@ export function buildLicView(
   } else if (tier === 'expired') {
     paid = false
     const date = formatDateOnly(snap.exp)
-    tierText = isTrialPlan ? t('lic.trialExpired', { date }) : t('lic.expired', { date })
+    tierText = isTrial ? t('lic.trialExpired', { date }) : t('lic.expired', { date })
   } else if (tier === 'invalid') {
     paid = false
     tierText = t('lic.invalid')
   } else if (tier === 'free' && snap.offlineBlocked && hasCode) {
     paid = false
     tierText = t('lic.offlineGrace')
+  } else if (tier === 'free' && snap.minVersionBlocked === true) {
+    paid = false
+    tierText = t('lic.minVersion')
+  } else if (tier === 'free' && hasCode && isTrial) {
+    paid = false
+    if (snap.trialBlock === 'outdated') {
+      tierText = t('lic.trialOutdated', {
+        now: snap.pluginVersion ? `v${snap.pluginVersion}` : '',
+        latest: snap.latestVersion ? `v${snap.latestVersion}` : '',
+      })
+    } else if (snap.trialBlock === 'unknown') {
+      tierText = t('lic.trialNeedLatest')
+    }
   }
 
   const readonly = paid && hasCode && !relicense

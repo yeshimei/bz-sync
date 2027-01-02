@@ -57,7 +57,6 @@ const FREE_META: { tone: BadgeTone; label: string } = { tone: 'base', label: 'li
 
 const TIER_META: Record<string, { tone: BadgeTone; label: string }> = {
   free: FREE_META,
-  grace: FREE_META,
   invalid: FREE_META,
   pro: { tone: 'accent', label: 'license.pro' },
   patron: { tone: 'ok', label: 'license.patron' },
